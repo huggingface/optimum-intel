@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 
 from huggingface_hub import snapshot_download
-from transformers.generation import GenerationMixin
+from transformers.generation import GenerationConfig, GenerationMixin
 from transformers.models.speecht5.modeling_speecht5 import SpeechT5HifiGan
 from transformers.utils import is_torch_available
 
@@ -913,12 +913,17 @@ def export_from_model(
         save_config(model.config, output)
         generation_config = getattr(model, "generation_config", None)
         if generation_config is not None:
-            if not generation_config.do_sample and generation_config.temperature is not None:
-                # Qwen/Qwen3-ASR-0.6B currently sets temperature with do_sample=False, making its generation config
-                # invalid so Transformers won't save it. Remove this workaround once the checkpoint is fixed:
+            # Transformers rejects a top_k other than None or 50 with do_sample=False
+            if not generation_config.do_sample and (
+                generation_config.temperature is not None or generation_config.top_k not in (None, 50)
+            ):
+                # Qwen/Qwen3-ASR-0.6B currently sets temperature, and LiquidAI/LFM3-Omni-2B and LFM3-Audio-2B set
+                # temperature=0 and top_k=1 with do_sample=False, making their generation config invalid so
+                # Transformers won't save it. Remove this workaround once the checkpoints are fixed:
                 # https://huggingface.co/Qwen/Qwen3-ASR-0.6B/discussions/13
                 generation_config = copy.deepcopy(generation_config)
                 generation_config.temperature = None
+                generation_config.top_k = GenerationConfig().top_k
             try:
                 generation_config.save_pretrained(output)
             except Exception as exception:

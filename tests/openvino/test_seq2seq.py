@@ -1214,14 +1214,21 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
             # the default return value is the sequences, as for the other visual language models
             self.assertTrue(torch.equal(ov_model.generate(**inputs, max_new_tokens=20), ov_outputs.sequences))
 
+        self._check_lfm3_speech_output(
+            ov_model, transformers_model, preprocessors, audio_temperature=0.4, audio_repetition_penalty=1.2
+        )
+        del transformers_model
+        del ov_model
+        gc.collect()
+
+    def _check_lfm3_speech_output(self, ov_model, transformers_model, preprocessors, **speech_kwargs):
         # speech output: sampled speech frames from the depth decoder, decoded by the codec
         inputs = ov_model.preprocess_inputs(**preprocessors, text="Say hello")
         speech_kwargs = {
             "max_new_tokens": 8,
             "generation_mode": "audio",
-            "audio_temperature": 0.4,
-            "audio_repetition_penalty": 1.2,
             "return_dict_in_generate": True,
+            **speech_kwargs,
         }
         set_seed(SEED)
         ov_outputs = ov_model.generate(**inputs, **speech_kwargs)
@@ -1241,6 +1248,57 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
             torch.allclose(ov_audio, transformers_audio, atol=1e-4),
             f"Max abs diff {(ov_audio - transformers_audio).abs().max()}",
         )
+        return inputs
+
+    @pytest.mark.skipif(
+        not is_model_type_transformers_compatible("lfm3_audio"),
+        reason="lfm3_audio is not supported by the installed transformers version",
+    )
+    def test_lfm3_audio_compare_to_transformers(self):
+        from transformers import AutoModelForMultimodalLM
+
+        model_id = MODEL_NAMES["lfm3_audio"]
+        transformers_model = AutoModelForMultimodalLM.from_pretrained(
+            model_id, trust_remote_code=True, dtype=torch.float32
+        ).eval()
+        ov_model = self.OVMODEL_CLASS.from_pretrained(
+            model_id, export=True, trust_remote_code=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
+        self._check_openvino_model_attributes(ov_model, use_cache=True, stateful=True)
+        self.assertIsNone(ov_model.vision_embeddings)
+        self.assertTrue(ov_model.has_talker)
+        # the export saves the generation config, although the checkpoint sets top_k with do_sample=False
+        self.assertEqual(ov_model.generation_config.eos_token_id, transformers_model.generation_config.eos_token_id)
+        preprocessors = self.get_preprocessors("lfm3_audio")
+
+        # speech recognition: audio in, text out
+        inputs = ov_model.preprocess_inputs(
+            **preprocessors, text="Transcribe the audio", audio=self._generate_random_audio_data()
+        )
+        ov_logits = ov_model(**inputs).logits
+        with torch.no_grad():
+            transformers_logits = transformers_model(**copy.deepcopy(inputs)).logits
+        self.assertTrue(
+            torch.allclose(ov_logits, transformers_logits, atol=4e-3),
+            f"Max abs diff {(ov_logits - transformers_logits).abs().max()}",
+        )
+        gen_kwargs = {"max_new_tokens": 20, "do_sample": False, "return_dict_in_generate": True}
+        ov_outputs = ov_model.generate(**inputs, **gen_kwargs)
+        with torch.no_grad():
+            transformers_outputs = transformers_model.generate(**copy.deepcopy(inputs), **gen_kwargs)
+        self.assertTrue(torch.equal(ov_outputs.sequences, transformers_outputs.sequences))
+
+        # no speech settings passed: both take the audio_* values of the checkpoint's generation config
+        inputs = self._check_lfm3_speech_output(ov_model, transformers_model, preprocessors)
+
+        # the saved model has no vision embeddings model and loads again
+        with TemporaryDirectory() as save_dir:
+            ov_model.save_pretrained(save_dir)
+            self.assertFalse(os.path.exists(os.path.join(save_dir, "openvino_vision_embeddings_model.xml")))
+            restored = self.OVMODEL_CLASS.from_pretrained(save_dir, trust_remote_code=True, ov_config=F32_CONFIG)
+            self.assertEqual(restored.components.keys(), ov_model.components.keys())
+            self.assertTrue(torch.equal(restored(**inputs).logits, ov_model(**inputs).logits))
+            del restored
         del transformers_model
         del ov_model
         gc.collect()

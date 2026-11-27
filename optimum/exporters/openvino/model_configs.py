@@ -429,6 +429,12 @@ def init_model_configs():
             "transformers",
             "Qwen3OmniMoeForConditionalGeneration",
         )
+        # the LFM3-Audio remote code (LiquidAI/LFM3-Audio-2B) registers AutoModelForMultimodalLM, not
+        # AutoModelForImageTextToText
+        TasksManager._CUSTOM_CLASSES[("pt", "lfm3_audio", "image-text-to-text")] = (
+            "transformers",
+            "AutoModelForMultimodalLM",
+        )
 
     if is_diffusers_available() and "fill" not in TasksManager._DIFFUSERS_TASKS_TO_MODEL_LOADERS:
         TasksManager._DIFFUSERS_TASKS_TO_MODEL_LOADERS["fill"] = "FluxFillPipeline"
@@ -8206,6 +8212,15 @@ class LFM3OmniOpenVINOConfig(BaseVLMOpenVINOConfig):
         if patcher_cls is None:
             return super().patch_model_for_export(model, model_kwargs)
         return patcher_cls(self, model, model_kwargs)
+
+
+@register_in_tasks_manager("lfm3_audio", *["image-text-to-text"], library_name="transformers")
+class LFM3AudioOpenVINOConfig(LFM3OmniOpenVINOConfig):
+    # LFM3-Audio (LiquidAI/LFM3-Audio-2B) is LFM3-Omni without the vision tower, with the same submodule paths
+    SUPPORTED_BEHAVIORS = [
+        behavior.value for behavior in Lfm3OmniConfigBehavior if behavior != Lfm3OmniConfigBehavior.VISION_EMBEDDINGS
+    ]
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyLfm3AudioInputGenerator,)
 
 
 @register_in_tasks_manager(

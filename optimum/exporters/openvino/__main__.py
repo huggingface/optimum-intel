@@ -492,7 +492,7 @@ def main_export(
 
         if original_task == "auto" and model_type in {"phi4mm", "phi4_multimodal"}:
             task = "image-text-to-text"
-        elif model_type in ("qwen3_omni_moe", "lfm3_omni"):
+        elif model_type in ("qwen3_omni_moe", "lfm3_omni", "lfm3_audio"):
             task = "image-text-to-text"
 
         if model_type not in TasksManager._SUPPORTED_MODEL_TYPE:
@@ -725,10 +725,11 @@ def main_export(
             if library_name == "transformers":
                 auto_map = getattr(config, "auto_map", None)
                 has_remote_code = auto_map is not None
-                # remote code that registers only AutoModelForImageTextToText (e.g. LFM3-Omni) is loaded with it
+                # remote code that registers AutoModelForImageTextToText or AutoModelForMultimodalLM but not
+                # AutoModelForCausalLM (e.g. LFM3-Omni, LFM3-Audio) is loaded with the image-text-to-text class
                 image_text_only = (
                     isinstance(auto_map, dict)
-                    and "AutoModelForImageTextToText" in auto_map
+                    and ("AutoModelForImageTextToText" in auto_map or "AutoModelForMultimodalLM" in auto_map)
                     and "AutoModelForCausalLM" not in auto_map
                 )
                 if has_remote_code and trust_remote_code and task == "image-text-to-text" and not image_text_only:
@@ -933,7 +934,7 @@ def _main_quantize(
         # phi4mm is only misrouted by task inference, so keep its redirect limited to the auto case.
         if original_task == "auto" and model_type in ["phi4mm", "phi4_multimodal"]:
             task = "image-text-to-text"
-        elif model_type in ("qwen3_omni_moe", "lfm3_omni"):
+        elif model_type in ("qwen3_omni_moe", "lfm3_omni", "lfm3_audio"):
             task = "image-text-to-text"
 
     # Step 1. Obtain the correct OpenVINO model class

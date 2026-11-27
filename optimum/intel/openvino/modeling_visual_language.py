@@ -893,6 +893,8 @@ MODEL_PARTS_CLS_MAPPING = {
 class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, GenerationMixin):
     export_feature = "image-text-to-text"
     additional_parts = []
+    # False for models without an image input (LFM3-Audio), which have no vision embeddings model
+    has_vision_embeddings = True
     auto_model_class = AutoModelForImageTextToText
 
     @classproperty
@@ -900,8 +902,9 @@ class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, GenerationMixin
         model_paths = {
             "lm_model": OV_LANGUAGE_MODEL_NAME,
             "text_embeddings_model": OV_TEXT_EMBEDDINGS_MODEL_NAME,
-            "vision_embeddings_model": OV_VISION_EMBEDDINGS_MODEL_NAME,
         }
+        if cls.has_vision_embeddings:
+            model_paths["vision_embeddings_model"] = OV_VISION_EMBEDDINGS_MODEL_NAME
         for part in cls.additional_parts:
             model_paths[f"{part}_model"] = f"openvino_{part}_model.xml"
         return model_paths
@@ -956,7 +959,7 @@ class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, GenerationMixin
             compile=self._compile_only or enable_compilation,
             compile_only=self._compile_only,
         )
-        self.vision_embeddings = OVVisionEmbedding(vision_embeddings, self)
+        self.vision_embeddings = OVVisionEmbedding(vision_embeddings, self) if self.has_vision_embeddings else None
         for part in self.additional_parts:
             model_part = getattr(self, f"{part}_model", None)
             if model_part is not None:
@@ -1084,7 +1087,9 @@ class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, GenerationMixin
         if not compile_only:
             language_model = model_cls.load_model(file_names["lm_model"])
             text_embeddings = model_cls.load_model(file_names["text_embeddings_model"])
-            vision_embeddings = model_cls.load_model(file_names["vision_embeddings_model"])
+            vision_embeddings = None
+            if model_cls.has_vision_embeddings:
+                vision_embeddings = model_cls.load_model(file_names["vision_embeddings_model"])
             for part in model_cls.additional_parts:
                 part_file = file_names.get(f"{part}_model")
                 if part_file and os.path.exists(part_file):
@@ -1105,12 +1110,14 @@ class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, GenerationMixin
                 kwargs.get("ov_config"),
                 model_save_dir,
             )
-            vision_embeddings = model_cls._compile_model(
-                file_names["vision_embeddings_model"],
-                kwargs.get("device", "CPU"),
-                kwargs.get("ov_config"),
-                model_save_dir,
-            )
+            vision_embeddings = None
+            if model_cls.has_vision_embeddings:
+                vision_embeddings = model_cls._compile_model(
+                    file_names["vision_embeddings_model"],
+                    kwargs.get("device", "CPU"),
+                    kwargs.get("ov_config"),
+                    model_save_dir,
+                )
             for part in model_cls.additional_parts:
                 part_file = file_names.get(f"{part}_model")
                 if part_file and os.path.exists(part_file):
@@ -1238,7 +1245,7 @@ class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, GenerationMixin
 
     @property
     def _component_names(self) -> List[str]:
-        base_components = ["language_model", "vision_embeddings"]
+        base_components = ["language_model", "vision_embeddings"] if self.has_vision_embeddings else ["language_model"]
         additional_components = [
             part for part in self.additional_parts if hasattr(self, part) and getattr(self, part) is not None
         ]
@@ -1247,7 +1254,9 @@ class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, GenerationMixin
     @property
     def _ov_model_names(self):
         # TODO (nikita.savelyevv): Consider deprecating `lm_model` in favor of `language_model`
-        model_names = ["lm_model", "text_embeddings_model", "vision_embeddings_model"]
+        model_names = ["lm_model", "text_embeddings_model"]
+        if self.has_vision_embeddings:
+            model_names.append("vision_embeddings_model")
         for part in self.additional_parts:
             if hasattr(self, part) and getattr(self, part) is not None:
                 model_names.append(part + "_model")
@@ -5436,7 +5445,7 @@ class _OVQwen3OmniMoeForCausalLM(OVModelForVisualCausalLM):
 
 
 # any-to-any models (text, image, video, audio in; text and speech out) served by OVModelForMultimodalLM
-MULTIMODAL_LM_MODEL_TYPES = ("qwen3_omni_moe", "lfm3_omni")
+MULTIMODAL_LM_MODEL_TYPES = ("qwen3_omni_moe", "lfm3_omni", "lfm3_audio")
 
 
 class OVModelForMultimodalLM(OVBaseModel, GenerationMixin):
@@ -8661,12 +8670,13 @@ class _OVLfm3VlForCausalLM(OVModelForVisualCausalLM):
         inputs_embeds = kwargs.pop("inputs_embeds", None)
         if inputs_embeds is None:
             inputs_embeds = torch.from_numpy(self.get_text_embeddings(input_ids))
-        for values, grid_thw, token_id in (
-            (pixel_values, image_grid_thw, self.config.image_token_id),
-            (pixel_values_videos, video_grid_thw, self.config.video_token_id),
+        for values, grid_thw, token_name in (
+            (pixel_values, image_grid_thw, "image_token_id"),
+            (pixel_values_videos, video_grid_thw, "video_token_id"),
         ):
             if values is None:
                 continue
+            token_id = getattr(self.config, token_name)
             visual_embeds = self.get_vision_embeddings(values, grid_thw)
             visual_mask = input_ids == token_id
             if int(visual_mask.sum()) != visual_embeds.shape[0]:
@@ -8918,8 +8928,8 @@ class _OVLfm3OmniForCausalLM(_OVLfm3VlForCausalLM):
         audio_temperature: Optional[float] = None,
         audio_top_k: Optional[int] = None,
         audio_repetition_penalty: Optional[float] = None,
-        audio_repetition_window: int = 64,
-        text_repetition_window: int = 32,
+        audio_repetition_window: Optional[int] = None,
+        text_repetition_window: Optional[int] = None,
         suppress_mixed: bool = False,
         suppress_audio_out: bool = False,
         return_audio_eos: bool = False,
@@ -8937,17 +8947,14 @@ class _OVLfm3OmniForCausalLM(_OVLfm3VlForCausalLM):
         (`"audio"` for speech only, e.g. TTS), the 24 kHz waveform of shape `(1, 1, num_samples)` or `None` without
         speech. Speech is then sampled as recommended by the model card unless set: `audio_temperature=0.4`,
         `audio_repetition_penalty=1.2`.
+
+        As in the remote code, the speech settings left as `None` come from the generation config
+        (`audio_temperature`, `audio_top_k`, `audio_repetition_penalty`, `audio_repetition_window`,
+        `text_repetition_window`), and the windows default to 64 and 32.
         """
         if input_ids.ndim != 2 or input_ids.shape[0] != 1:
             raise ValueError("LFM3-Omni OpenVINO generation supports a single prompt (batch size 1)")
         return_audio = kwargs.pop("return_audio", False)
-        if return_audio:
-            if not self.has_talker:
-                raise ValueError("return_audio=True needs the depth decoder and audio decoder models")
-            generation_mode = generation_mode if generation_mode is not None else "interleaved"
-            # greedy speech decoding degenerates
-            audio_temperature = audio_temperature if audio_temperature is not None else 0.4
-            audio_repetition_penalty = audio_repetition_penalty if audio_repetition_penalty is not None else 1.2
         return_dict = kwargs.pop("return_dict_in_generate", None)
         if return_dict is None and generation_config is not None:
             return_dict = generation_config.return_dict_in_generate
@@ -8956,6 +8963,24 @@ class _OVLfm3OmniForCausalLM(_OVLfm3VlForCausalLM):
             generation_config if generation_config is not None else self.generation_config
         )
         generation_config.update(**kwargs)
+
+        def speech_setting(name, value, default=None):
+            if value is None:
+                value = getattr(generation_config, name, None)
+            return default if value is None else value
+
+        audio_temperature = speech_setting("audio_temperature", audio_temperature)
+        audio_top_k = speech_setting("audio_top_k", audio_top_k)
+        audio_repetition_penalty = speech_setting("audio_repetition_penalty", audio_repetition_penalty)
+        audio_repetition_window = speech_setting("audio_repetition_window", audio_repetition_window, 64)
+        text_repetition_window = speech_setting("text_repetition_window", text_repetition_window, 32)
+        if return_audio:
+            if not self.has_talker:
+                raise ValueError("return_audio=True needs the depth decoder and audio decoder models")
+            generation_mode = generation_mode if generation_mode is not None else "interleaved"
+            # greedy speech decoding degenerates
+            audio_temperature = audio_temperature if audio_temperature is not None else 0.4
+            audio_repetition_penalty = audio_repetition_penalty if audio_repetition_penalty is not None else 1.2
         if (generation_config.num_beams or 1) != 1 or (generation_config.num_return_sequences or 1) != 1:
             raise ValueError("LFM3-Omni supports one greedy or sampled continuation per prompt")
         config = self.config
@@ -8978,7 +9003,9 @@ class _OVLfm3OmniForCausalLM(_OVLfm3VlForCausalLM):
             pad_token_id = (
                 config.text_config.pad_token_id if config.text_config.pad_token_id is not None else eos_ids[0]
             )
-        suppress = [config.audio_token_id, config.audio_out_token_id, config.image_token_id, config.video_token_id]
+        suppress = [config.audio_token_id, config.audio_out_token_id]
+        # LFM3-Audio has no image and video tokens
+        suppress += [getattr(config, name) for name in ("image_token_id", "video_token_id") if hasattr(config, name)]
         suppress += [
             token
             for flag, token in (
@@ -9163,6 +9190,12 @@ class _OVLfm3OmniForCausalLM(_OVLfm3VlForCausalLM):
         )
 
 
+class _OVLfm3AudioForCausalLM(_OVLfm3OmniForCausalLM):
+    """LFM3-Audio (remote code, LiquidAI/LFM3-Audio-2B): LFM3-Omni without the vision tower."""
+
+    has_vision_embeddings = False
+
+
 MODEL_TYPE_TO_CLS_MAPPING = {
     "muse_glimmer": _OVMuseGlimmerForCausalLM,
     "llava": _OVLlavaForCausalLM,
@@ -9201,6 +9234,7 @@ MODEL_TYPE_TO_CLS_MAPPING = {
     "deepseek_ocr2": _OVDeepseekOCR2ForCausalLM,
     "lfm3_vl": _OVLfm3VlForCausalLM,
     "lfm3_omni": _OVLfm3OmniForCausalLM,
+    "lfm3_audio": _OVLfm3AudioForCausalLM,
 }
 
 SEQUENCE_CLASSIFICATION_MODEL_TYPE_TO_CLS_MAPPING = {
