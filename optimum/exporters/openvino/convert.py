@@ -144,7 +144,7 @@ def _set_runtime_options(
         # Qwen3-TTS decoder stacks are stateful, but that is decided per model in
         # `_get_submodels_and_export_configs` rather than on the export config, so the check above
         # misses them. Without the scale the code predictor logits overflow fp16 on GPU.
-        if library_name == "qwen3_tts" and model_name in ("talker_model", "code_predictor_model"):
+        if library_name == "qwen3_tts" and model_name in ("talker_model", "code_predictor_model", "code_predictor_fused"):
             sub_export_config.runtime_options["ACTIVATIONS_SCALE_FACTOR"] = "8.0"
         # The Fun-ASR-Nano decoder overflows fp16 on GPU and only emits token 0 without activation
         # scaling. The GPU plugin ignores the default 8.0 written above for LLM-like (KV-cache) models,
@@ -677,7 +677,7 @@ def _save_qwen3_tts_config_and_assets(model, output: Path):
 
     # Repository bookkeeping and any IR a source directory already holds (so a freshly exported
     # graph is not clobbered) are not part of the export.
-    skip_names = {".git", ".gitattributes", ".cache", "openvino_talker_model.xml", "openvino_talker_model.bin"}
+    skip_names = {".git", ".gitattributes", ".cache"}
     ignore_weights = shutil.ignore_patterns(*weight_patterns)
 
     # Exporting a directory onto itself: the assets are already in place, and copying would
@@ -686,7 +686,11 @@ def _save_qwen3_tts_config_and_assets(model, output: Path):
         return
 
     for item in src.iterdir():
-        if item.name in skip_names or ignore_weights(str(src), [item.name]):
+        if (
+            item.name in skip_names
+            or (item.name.startswith("openvino_") and item.suffix in (".xml", ".bin"))
+            or ignore_weights(str(src), [item.name])
+        ):
             continue
         dest = output / item.name
         if item.is_dir():
@@ -843,7 +847,7 @@ def export_from_model(
     if library_name == "qwen3_tts":
         custom_architecture = True
         custom_export_configs, fn_get_submodels = _get_qwen3_tts_submodels_fn_and_export_configs(
-            model, library_name, task, preprocessors, custom_export_configs, fn_get_submodels
+            model, library_name, task, preprocessors, custom_export_configs, fn_get_submodels, model_kwargs=model_kwargs
         )
 
     is_sensevoice = library_name == "funasr" and getattr(model.config, "export_model_type", None) == "sense_voice"

@@ -363,6 +363,65 @@ class OVQwen3TTSEmbedding(_OVQwen3TTSPart):
         return lambda input_ids: self.forward(input_ids, step=step)
 
 
+class OVQwen3TTSSubcodeFused(_OVQwen3TTSPart):
+    """Single-dispatch cached Qwen3-TTS code predictor (all residual codebooks + next embed)."""
+
+    def __init__(
+        self,
+        model: openvino.Model,
+        parent_model: OVBaseModel,
+        model_name: str = "code_predictor_fused",
+        ov_config: Optional[Dict[str, str]] = None,
+    ) -> None:
+        super().__init__(model, parent_model, ov_config=ov_config, model_name=model_name)
+        self.input_names = {port.get_any_name() for port in self.model.inputs}
+        self.is_sampled = "uniform_noise" in self.input_names
+
+    def forward(
+        self,
+        past_hidden,
+        first_code,
+        tts_pad_embed=None,
+        uniform_noise=None,
+        temperature: float = 0.9,
+    ):
+        self.compile()
+        past_hidden_np = self._as_float32(past_hidden)
+        first_code_np = (
+            np.ascontiguousarray(first_code, dtype=np.int64)
+            if isinstance(first_code, np.ndarray)
+            else np.ascontiguousarray(first_code.detach().cpu().to(torch.int64).numpy())
+        )
+        if tts_pad_embed is None:
+            tts_pad_np = np.zeros((1, 1, past_hidden_np.shape[-1]), dtype=np.float32)
+        else:
+            tts_pad_np = self._as_float32(tts_pad_embed)
+
+        inputs = {
+            "past_hidden": past_hidden_np,
+            "first_code": first_code_np,
+            "tts_pad_embed": tts_pad_np,
+        }
+        if self.is_sampled:
+            if uniform_noise is None:
+                noise_port = self.model.input("uniform_noise")
+                partial_shape = noise_port.get_partial_shape()
+                num_sub = int(partial_shape[1].get_length())
+                vocab_size = int(partial_shape[2].get_length())
+                uniform_noise_np = np.random.uniform(1e-6, 0.999999, size=(past_hidden_np.shape[0], num_sub, vocab_size)).astype(
+                    np.float32
+                )
+            else:
+                uniform_noise_np = self._as_float32(uniform_noise)
+            inputs["uniform_noise"] = uniform_noise_np
+            inputs["temperature"] = np.array([float(temperature)], dtype=np.float32)
+
+        outputs = self.request(inputs)
+        codes = torch.from_numpy(outputs[0]).clone().to(torch.int64)
+        next_embed = torch.from_numpy(outputs[1]).clone()
+        return codes, next_embed
+
+
 class OVQwen3TTSSpeakerEncoder(_OVQwen3TTSPart):
     """The ECAPA-TDNN speaker encoder: mel spectrogram -> x-vector, once per reference audio."""
 
@@ -1178,6 +1237,7 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
         return {
             "talker_model": "openvino_talker_model.xml",
             "code_predictor_model": "openvino_code_predictor_model.xml",
+            "code_predictor_fused": "openvino_code_predictor_fused.xml",
             "text_embeddings": "openvino_text_embeddings.xml",
             "talker_embeddings": "openvino_talker_embeddings.xml",
             "code_predictor_embeddings": "openvino_code_predictor_embeddings.xml",
@@ -1428,7 +1488,16 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
         directory = Path(directory)
         if not (directory / "config.json").is_file():
             return False
-        return all((directory / cls._all_ov_model_paths[name]).is_file() for name in cls._MANDATORY_COMPONENTS)
+        for name in cls._MANDATORY_COMPONENTS:
+            if name == "code_predictor_model":
+                has_stepped = (directory / cls._all_ov_model_paths["code_predictor_model"]).is_file()
+                has_fused = (directory / cls._all_ov_model_paths["code_predictor_fused"]).is_file()
+                if not (has_stepped or has_fused):
+                    return False
+                continue
+            if not (directory / cls._all_ov_model_paths[name]).is_file():
+                return False
+        return True
 
     @classmethod
     def _convert_checkpoint(cls, model_id, cache_dir, weight_compression=None):
@@ -1682,6 +1751,7 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
             with_step=True,
             with_hidden_states=False,
         )
+        self.code_predictor_fused = build("code_predictor_fused", OVQwen3TTSSubcodeFused)
         self.text_embeddings = build("text_embeddings", OVQwen3TTSEmbedding, embedding_dim=hidden_size)
         self.talker_embeddings = build("talker_embeddings", OVQwen3TTSEmbedding, embedding_dim=hidden_size)
         self.code_predictor_embeddings = build(
@@ -1703,11 +1773,12 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
         if not self._weights_present:
             required |= {
                 "talker_model",
-                "code_predictor_model",
                 "text_embeddings",
                 "talker_embeddings",
                 "code_predictor_embeddings",
             }
+            if getattr(self, "code_predictor_fused", None) is None:
+                required.add("code_predictor_model")
             if self.model.speaker_encoder is not None:
                 required.add("speaker_encoder")
         missing = sorted(name for name in required if getattr(self, name, None) is None)
@@ -2180,6 +2251,12 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
         batched inputs.
         """
         self.compile()
+        if not self._weights_present and self.code_predictor_model is None:
+            raise RuntimeError(
+                "This weightless Qwen3-TTS export omits `openvino_code_predictor_model.xml` (fused-only export). "
+                "Run it via `openvino_genai.Text2SpeechPipeline` or call `code_predictor_fused` directly, "
+                "or re-export with `export_stepped_code_predictor=True` for Python `qwen_tts` generation."
+            )
         if self._is_custom_voice:
             wavs, sr = self._pipeline.generate_custom_voice(
                 text=text,

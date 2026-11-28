@@ -14256,6 +14256,68 @@ class Qwen3TTSDecoderStackPatcher(OVDecoderModelPatcher):
             del self._model._ov_stacked_heads
 
 
+def _qwen3_tts_run_fused_subcode_loop(*args, **kwargs):
+    from optimum.exporters.openvino.qwen3_tts_utils import run_fused_subcode_loop
+
+    return run_fused_subcode_loop(*args, **kwargs)
+
+
+class Qwen3TTSSubcodeFusedPatcher(OVDecoderModelPatcher):
+    """Exports the Qwen3-TTS code predictor as a single-dispatch cached graph.
+
+    Unrolls all ``num_code_groups - 1`` residual codebook steps inside one stateless OpenVINO graph
+    with a fixed-length internal scatter KV cache (``max_sub_len = num_code_groups + 1``), fusing
+    the first-codebook embedding, ``small_to_mtp_projection``, the 5-layer predictor, all per-depth
+    ``lm_head`` projections, all residual embedding tables, and ``+ tts_pad_embed`` into one call.
+
+    Supports both ``greedy`` (argmax) and ``sampled`` (Gumbel-max top-k + temperature with external
+    ``uniform_noise``) modes, and keeps the batch axis dynamic so the same IR serves single-stream
+    and continuous-batching runtimes.
+    """
+
+    def __init__(
+        self,
+        config: "OpenVINOConfig",
+        model: "PreTrainedModel",
+        model_kwargs: Optional[Dict[str, Any]] = None,
+    ):
+        super().__init__(config, model, model_kwargs)
+        self._subcode_mode = str(getattr(config, "subcode_mode", "greedy")).strip().lower()
+        if self._subcode_mode not in ("greedy", "sampled"):
+            raise ValueError(f"Unsupported Qwen3-TTS fused subcode mode: {self._subcode_mode!r}")
+        self._top_k = int(getattr(config, "top_k", 50))
+
+    def __enter__(self):
+        super().__enter__()
+        top_k = self._top_k
+        if self._subcode_mode == "sampled":
+
+            def _sampled_forward(self, past_hidden, first_code, uniform_noise, temperature, tts_pad_embed):
+                return _qwen3_tts_run_fused_subcode_loop(
+                    self,
+                    past_hidden,
+                    first_code,
+                    tts_pad_embed,
+                    uniform_noise=uniform_noise,
+                    temperature=temperature,
+                    top_k=top_k,
+                )
+
+            forward = _sampled_forward
+        else:
+
+            def _greedy_forward(self, past_hidden, first_code, tts_pad_embed):
+                return _qwen3_tts_run_fused_subcode_loop(
+                    self,
+                    past_hidden,
+                    first_code,
+                    tts_pad_embed,
+                )
+
+            forward = _greedy_forward
+        self._model.forward = types.MethodType(forward, self._model)
+
+
 class Qwen3TTSEmbeddingPatcher(OVDecoderModelPatcher):
     """Exports a Qwen3-TTS embedding table as a lookup graph.
 
