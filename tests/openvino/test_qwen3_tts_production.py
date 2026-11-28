@@ -18,13 +18,33 @@ These tests construct lightweight synthetic PyTorch modules mirroring Qwen3-TTS'
 interfaces so they run fast on CPU without downloading checkpoints or requiring `qwen-tts`.
 """
 
+import importlib.util
+import sys
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import openvino as ov
 import torch
 from torch import nn
+
+
+def _load_qwen3_tts_utils():
+    try:
+        import optimum.exporters.openvino.qwen3_tts_utils as mod
+
+        return mod
+    except ModuleNotFoundError:
+        mod_name = "_qwen3_tts_utils_standalone"
+        if mod_name in sys.modules:
+            return sys.modules[mod_name]
+        utils_path = Path(__file__).resolve().parents[2] / "optimum/exporters/openvino/qwen3_tts_utils.py"
+        spec = importlib.util.spec_from_file_location(mod_name, utils_path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
 
 
 class _TinyRMSNorm(nn.Module):
@@ -183,19 +203,7 @@ class _GreedySubcodeWrapper(nn.Module):
 
 class Qwen3TTSFusedSubcodeTest(unittest.TestCase):
     def _load_fused_loop(self):
-        try:
-            from optimum.exporters.openvino.qwen3_tts_utils import run_fused_subcode_loop
-        except ModuleNotFoundError:
-            import importlib.util
-            from pathlib import Path
-
-            utils_path = Path(__file__).resolve().parents[2] / "optimum/exporters/openvino/qwen3_tts_utils.py"
-            spec = importlib.util.spec_from_file_location("qwen3_tts_utils", utils_path)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            run_fused_subcode_loop = module.run_fused_subcode_loop
-
-        return run_fused_subcode_loop
+        return _load_qwen3_tts_utils().run_fused_subcode_loop
 
     def test_fused_subcode_greedy_export_and_batch_parity(self):
         torch.manual_seed(42)
@@ -308,6 +316,134 @@ class Qwen3TTSFusedSubcodeTest(unittest.TestCase):
                 f"temperature=0.0 greedy fallback mismatch at batch={batch_size}",
             )
             torch.testing.assert_close(torch.from_numpy(res_zero[1]), greedy_embed, atol=1e-4, rtol=1e-4)
+
+
+class _TinyCodecDecoder(nn.Module):
+    """Lightweight channel-first [B, Q, T] -> [B, 1, T * upsample] synthetic codec decoder."""
+
+    def __init__(self, num_quantizers: int = 16, codebook_size: int = 32, hidden: int = 16, upsample: int = 16):
+        super().__init__()
+        self.num_quantizers = num_quantizers
+        self.total_upsample = upsample
+        self.embs = nn.ModuleList([nn.Embedding(codebook_size, hidden) for _ in range(num_quantizers)])
+        self.conv = nn.Conv1d(hidden, hidden, kernel_size=3, padding=1)
+        self.upsample = nn.ConvTranspose1d(hidden, 1, kernel_size=upsample, stride=upsample)
+
+    def forward(self, audio_codes: torch.Tensor) -> torch.Tensor:
+        # audio_codes: [B, Q, T]
+        acc = self.embs[0](audio_codes[:, 0, :])
+        for q in range(1, self.num_quantizers):
+            acc = acc + self.embs[q](audio_codes[:, q, :])
+        x = torch.tanh(self.conv(acc.transpose(1, 2)))
+        return self.upsample(x)
+
+
+class _StaticStreamDecoderWrapper(nn.Module):
+    def __init__(self, decoder: nn.Module, run_fn, left_context_frames: int, upsample: int):
+        super().__init__()
+        self.decoder = decoder
+        self.run_fn = run_fn
+        self.left_context_frames = left_context_frames
+        self.upsample = upsample
+
+    def forward(self, audio_codes: torch.Tensor) -> torch.Tensor:
+        return self.run_fn(self.decoder, audio_codes, self.left_context_frames, self.upsample)
+
+
+class Qwen3TTSStaticStreamDecoderTest(unittest.TestCase):
+    def _load_utils(self):
+        return _load_qwen3_tts_utils()
+
+    def test_parse_stream_decoder_specs(self):
+        mod = self._load_utils()
+        default_specs = mod.parse_stream_decoder_specs(True)
+        self.assertEqual(
+            [(s.left_context_frames, s.chunk_frames, s.total_frames, s.filename) for s in default_specs],
+            [
+                (0, 8, 8, "openvino_codec_decoder_stream_c0_t8.xml"),
+                (25, 12, 37, "openvino_codec_decoder_stream_c25_t12.xml"),
+                (25, 24, 49, "openvino_codec_decoder_stream_c25_t24.xml"),
+            ],
+        )
+        self.assertEqual(mod.parse_stream_decoder_specs("c0_t8,c25_t12,c25_t24"), default_specs)
+        self.assertEqual(
+            mod.parse_stream_decoder_specs([{"left_context": 0, "chunk_frames": 8}, (25, 24)]),
+            [mod.StreamDecoderSpec(0, 8), mod.StreamDecoderSpec(25, 24)],
+        )
+        self.assertEqual(mod.parse_stream_decoder_specs(False), [])
+        with self.assertRaises(ValueError):
+            mod.parse_stream_decoder_specs("bad_spec")
+
+    def test_static_stream_decoders_npu_shapes_and_parity(self):
+        mod = self._load_utils()
+        torch.manual_seed(11)
+        upsample = 16
+        decoder = _TinyCodecDecoder(num_quantizers=16, codebook_size=32, hidden=16, upsample=upsample).eval()
+        core = ov.Core()
+
+        for spec in mod.DEFAULT_STREAM_DECODER_SPECS:
+            wrapper = _StaticStreamDecoderWrapper(
+                decoder, mod.run_static_stream_codec_decoder, spec.left_context_frames, upsample
+            ).eval()
+            example = torch.randint(0, 32, (1, 16, spec.total_frames), dtype=torch.long)
+            ov_model = ov.convert_model(
+                wrapper,
+                example_input=(example,),
+                input=[ov.PartialShape([1, 16, spec.total_frames])],
+            )
+            ov_model.inputs[0].get_tensor().set_names({"audio_codes"})
+            ov_model.outputs[0].get_tensor().set_names({"waveform"})
+
+            # Strictly static shapes on every port are mandatory for Intel NPU compilation.
+            self.assertTrue(ov_model.inputs[0].get_partial_shape().is_static, spec.filename)
+            self.assertTrue(ov_model.outputs[0].get_partial_shape().is_static, spec.filename)
+            self.assertEqual(list(ov_model.inputs[0].get_shape()), [1, 16, spec.total_frames])
+            self.assertEqual(list(ov_model.outputs[0].get_shape()), [1, 1, spec.chunk_frames * upsample])
+
+            compiled = core.compile_model(ov_model, "CPU")
+            test_codes = torch.randint(0, 32, (1, 16, spec.total_frames), dtype=torch.long)
+            with torch.no_grad():
+                full_ref = decoder(test_codes)
+                ref_sliced = full_ref[:, :, spec.left_context_frames * upsample :]
+
+            ov_wav = torch.from_numpy(compiled({"audio_codes": test_codes.numpy()})[compiled.output("waveform")])
+            self.assertEqual(tuple(ov_wav.shape), (1, 1, spec.chunk_frames * upsample))
+            torch.testing.assert_close(ov_wav, ref_sliced, atol=1e-4, rtol=1e-4)
+
+    def test_write_qwen3_tts_openvino_config_metadata(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        mod = self._load_utils()
+        specs = mod.parse_stream_decoder_specs(True)
+        meta = mod.build_qwen3_tts_openvino_config_metadata(
+            stream_specs=specs,
+            decode_upsample_rate=1920,
+            fused_subcode_mode="greedy",
+            fused_subcode_top_k=50,
+        )
+        with TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "openvino_config.json").write_text(json.dumps({"optimum_version": "2.0.0"}), encoding="utf-8")
+            out_path = mod.write_qwen3_tts_openvino_config(tmp, meta, dtype="fp16")
+            self.assertEqual(out_path, tmp / "openvino_config.json")
+            data = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["optimum_version"], "2.0.0")
+            self.assertEqual(data["dtype"], "fp16")
+            self.assertEqual(data["streaming_codec_decoders"]["input_layout"], "BQT")
+            self.assertEqual(data["streaming_codec_decoders"]["input_shape"], "static")
+            self.assertEqual(data["streaming_codec_decoders"]["decode_upsample_rate"], 1920)
+            self.assertEqual(
+                [g["file"] for g in data["streaming_codec_decoders"]["graphs"]],
+                [
+                    "openvino_codec_decoder_stream_c0_t8.xml",
+                    "openvino_codec_decoder_stream_c25_t12.xml",
+                    "openvino_codec_decoder_stream_c25_t24.xml",
+                ],
+            )
+            self.assertEqual(data["code_predictor_fused"]["file"], "openvino_code_predictor_fused.xml")
+            self.assertEqual(data["code_predictor_fused"]["mode"], "greedy")
 
 
 if __name__ == "__main__":

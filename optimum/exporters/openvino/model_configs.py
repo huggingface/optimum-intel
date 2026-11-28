@@ -249,6 +249,7 @@ from optimum.exporters.openvino.model_patcher import (
     Qwen3OmniMoeTalkerLanguageModelPatcher,
     Qwen3OmniMoeVisionMergerPatcher,
     Qwen3TTSCodecPatcher,
+    Qwen3TTSCodecStreamDecoderPatcher,
     Qwen3TTSDecoderStackPatcher,
     Qwen3TTSEmbeddingPatcher,
     Qwen3TTSSpeakerEncoderPatcher,
@@ -8984,6 +8985,44 @@ class Qwen3TTSCodecDecoderOpenVINOConfig(Qwen3TTSComponentOpenVINOConfig):
     @property
     def outputs(self) -> Dict[str, Dict[int, str]]:
         return {"waveform": {0: "batch_size", 2: "audio_length"}}
+
+
+class Qwen3TTSCodecStreamDecoderOpenVINOConfig(Qwen3TTSComponentOpenVINOConfig):
+    """Static-shape streaming codec decoder config for Intel NPU / low-latency chunked decoding.
+
+    Empty dynamic-axes dicts preserve strictly static ``[1, num_quantizers, left_context + chunk]``
+    and ``[1, 1, chunk * decode_upsample_rate]`` shapes in the exported OpenVINO IR.
+    """
+
+    _MODEL_PATCHER = Qwen3TTSCodecStreamDecoderPatcher
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        task: str = "feature-extraction",
+        left_context_frames: int = 0,
+        chunk_frames: int = 8,
+        decode_upsample_rate: int = 1920,
+        **kwargs,
+    ):
+        super().__init__(config=config, task=task, **kwargs)
+        self.left_context_frames = int(left_context_frames)
+        self.chunk_frames = int(chunk_frames)
+        self.decode_upsample_rate = int(decode_upsample_rate)
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        return {"audio_codes": {}}
+
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        return {"waveform": {}}
+
+    def generate_dummy_inputs(self, framework: str = "pt", **kwargs):
+        kwargs = dict(kwargs)
+        kwargs["batch_size"] = 1
+        kwargs["code_frames"] = self.left_context_frames + self.chunk_frames
+        return super().generate_dummy_inputs(framework=framework, **kwargs)
 
 
 class Qwen3TTSSubcodeFusedOpenVINOConfig(Qwen3TTSComponentOpenVINOConfig):

@@ -2064,6 +2064,7 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
             # ``super()._save_pretrained`` already serialized every OpenVINO IR (``*.xml`` / ``*.bin``).
             asset_files = {
                 "config.json",  # main model configuration
+                "openvino_config.json",  # OpenVINO export metadata (streaming decoders, fused subcode, quant config)
                 "generation_config.json",  # default generation parameters
                 "preprocessor_config.json",  # processor / feature-extractor configuration
                 "tokenizer_config.json",  # tokenizer configuration
@@ -2071,6 +2072,9 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
                 "vocab.json",  # tokenizer vocabulary
                 "merges.txt",  # BPE merge rules
             }
+            for stream_ir in source.glob("openvino_codec_decoder_stream_*"):
+                if stream_ir.suffix in (".xml", ".bin"):
+                    asset_files.add(stream_ir.name)
             asset_dirs = {
                 "speech_tokenizer": "neural codec (speech tokenizer) configuration",
             }

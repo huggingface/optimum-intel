@@ -892,6 +892,47 @@ def export_from_model(
         files_subpaths = ["openvino_" + model_name + ".xml" for model_name in models_and_export_configs.keys()]
     elif library_name == "qwen3_tts":
         _save_qwen3_tts_config_and_assets(model, output)
+        from optimum.exporters.openvino.qwen3_tts_utils import (
+            StreamDecoderSpec,
+            build_qwen3_tts_openvino_config_metadata,
+            write_qwen3_tts_openvino_config,
+        )
+
+        stream_specs = []
+        decode_upsample_rate = int(
+            getattr(
+                getattr(getattr(model, "speech_tokenizer", None), "model", None),
+                "config",
+                None,
+            )
+            and getattr(model.speech_tokenizer.model.config, "decode_upsample_rate", 1920)
+            or 1920
+        )
+        fused_mode = None
+        fused_top_k = 50
+        for sub_name, (_, sub_cfg) in models_and_export_configs.items():
+            if sub_name.startswith("codec_decoder_stream_"):
+                stream_specs.append(
+                    StreamDecoderSpec(
+                        left_context_frames=int(getattr(sub_cfg, "left_context_frames", 0)),
+                        chunk_frames=int(getattr(sub_cfg, "chunk_frames", 8)),
+                    )
+                )
+                decode_upsample_rate = int(getattr(sub_cfg, "decode_upsample_rate", decode_upsample_rate))
+            elif sub_name == "code_predictor_fused":
+                fused_mode = str(getattr(sub_cfg, "subcode_mode", "greedy"))
+                fused_top_k = int(getattr(sub_cfg, "top_k", 50))
+        qwen3_tts_meta = build_qwen3_tts_openvino_config_metadata(
+            stream_specs=stream_specs,
+            decode_upsample_rate=decode_upsample_rate,
+            fused_subcode_mode=fused_mode,
+            fused_subcode_top_k=fused_top_k,
+        )
+        write_qwen3_tts_openvino_config(
+            output,
+            qwen3_tts_meta,
+            dtype=getattr(ov_config, "dtype", None) if ov_config is not None else None,
+        )
         files_subpaths = ["openvino_" + model_name + ".xml" for model_name in models_and_export_configs.keys()]
     elif is_sensevoice:
         _save_sensevoice_config_and_assets(model, output)

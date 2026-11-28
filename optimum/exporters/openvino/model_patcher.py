@@ -14503,6 +14503,75 @@ class Qwen3TTSCodecPatcher(OVDecoderModelPatcher):
         self._orig_extra_padding = {}
 
 
+class Qwen3TTSCodecStreamDecoderPatcher(OVDecoderModelPatcher):
+    """Exports a static-shape streaming Qwen3-TTS codec decoder for Intel NPU / low-latency streaming.
+
+    Takes channel-first ``audio_codes [1, num_quantizers, left_context_frames + chunk_frames]`` and
+    trims the first ``left_context_frames * decode_upsample_rate`` samples in-graph, returning
+    static ``waveform [1, 1, chunk_frames * decode_upsample_rate]``.
+    """
+
+    def __init__(
+        self,
+        config: "OpenVINOConfig",
+        model: "PreTrainedModel",
+        model_kwargs: Optional[Dict[str, Any]] = None,
+    ):
+        super().__init__(config, model, model_kwargs)
+        self._left_context_frames = int(getattr(config, "left_context_frames", 0))
+        self._chunk_frames = int(getattr(config, "chunk_frames", 8))
+        self._decode_upsample_rate = int(
+            getattr(config, "decode_upsample_rate", getattr(model, "total_upsample", 1920))
+        )
+        self._orig_mask_fns: list[tuple[Any, str, Any]] = []
+
+    def __enter__(self):
+        super().__enter__()
+        self._orig_mask_fns = []
+        # Returning None from create_causal_mask / create_sliding_window_causal_mask is only
+        # equivalent to causal sliding-window attention when SDPA is active (which applies
+        # is_causal=True) AND total_frames <= sliding_window (72 for Qwen3-TTS 12Hz).
+        model_cfg = getattr(self._model, "config", None)
+        attn_impl = getattr(model_cfg, "_attn_implementation", None)
+        sliding_window = getattr(model_cfg, "sliding_window", None)
+        if sliding_window is None:
+            sliding_window = getattr(getattr(self._config, "_config", None), "sliding_window", 72)
+        total_frames = self._left_context_frames + self._chunk_frames
+        can_elide_mask = (attn_impl in (None, "sdpa")) and (sliding_window is None or total_frames <= int(sliding_window))
+        if can_elide_mask:
+            try:
+                import qwen_tts.core.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 as tokenizer_v2
+
+                for attr in ("create_causal_mask", "create_sliding_window_causal_mask"):
+                    if hasattr(tokenizer_v2, attr):
+                        self._orig_mask_fns.append((tokenizer_v2, attr, getattr(tokenizer_v2, attr)))
+                        setattr(tokenizer_v2, attr, lambda **kwargs: None)
+            except ImportError:
+                pass
+
+        orig_type_forward = type(self._model).forward
+        left_context_frames = self._left_context_frames
+        decode_upsample_rate = self._decode_upsample_rate
+
+        def _stream_decoder_forward(self, audio_codes):
+            from optimum.exporters.openvino.qwen3_tts_utils import run_static_stream_codec_decoder
+
+            return run_static_stream_codec_decoder(
+                lambda codes: orig_type_forward(self, codes),
+                audio_codes,
+                left_context_frames=left_context_frames,
+                decode_upsample_rate=decode_upsample_rate,
+            )
+
+        self._model.forward = types.MethodType(_stream_decoder_forward, self._model)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        for module, attr, orig in reversed(self._orig_mask_fns):
+            setattr(module, attr, orig)
+        self._orig_mask_fns = []
+
+
 class MiniCPMV4_7LanguageModelPatcher(OVDecoderModelPatcher):
     """
     Exports the Qwen3.5 / Qwen3.5-MoE (hybrid Gated DeltaNet + full attention) language model of MiniCPM-V 4.7.

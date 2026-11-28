@@ -15,10 +15,182 @@
 
 from __future__ import annotations
 
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
 import torch
 
 
 QWEN3_TTS_NEG_INF = -3.4028234663852886e38
+_STREAM_SPEC_RE = re.compile(r"^c(\d+)_t(\d+)$")
+
+
+@dataclass(frozen=True)
+class StreamDecoderSpec:
+    """Static streaming codec decoder specification (left-context + emitted chunk frames)."""
+
+    left_context_frames: int
+    chunk_frames: int
+
+    def __post_init__(self):
+        if self.left_context_frames < 0:
+            raise ValueError(f"left_context_frames must be >= 0, got {self.left_context_frames}")
+        if self.chunk_frames <= 0:
+            raise ValueError(f"chunk_frames must be > 0, got {self.chunk_frames}")
+
+    @property
+    def total_frames(self) -> int:
+        return self.left_context_frames + self.chunk_frames
+
+    @property
+    def submodel_name(self) -> str:
+        return f"codec_decoder_stream_c{self.left_context_frames}_t{self.chunk_frames}"
+
+    @property
+    def filename(self) -> str:
+        return f"openvino_{self.submodel_name}.xml"
+
+
+DEFAULT_STREAM_DECODER_SPECS: Tuple[StreamDecoderSpec, ...] = (
+    StreamDecoderSpec(left_context_frames=0, chunk_frames=8),
+    StreamDecoderSpec(left_context_frames=25, chunk_frames=12),
+    StreamDecoderSpec(left_context_frames=25, chunk_frames=24),
+)
+
+
+def parse_stream_decoder_specs(raw: Any) -> List[StreamDecoderSpec]:
+    """Parse ``stream_decoder_specs`` from ``model_kwargs``.
+
+    Accepts:
+      - ``None`` / ``False`` / ``""`` -> ``[]``
+      - ``True`` / ``"default"`` -> ``[c0_t8, c25_t12, c25_t24]``
+      - Comma-separated string e.g. ``"c0_t8,c25_t12,c25_t24"``
+      - Sequence of strings (``"c25_t12"``), dicts (``{"left_context_frames": 25, "chunk_frames": 12}``),
+        2-tuples ``(left_context, chunk_frames)``, or :class:`StreamDecoderSpec` instances.
+    """
+    if raw is None or raw is False or raw == "":
+        return []
+    if raw is True:
+        return list(DEFAULT_STREAM_DECODER_SPECS)
+    if isinstance(raw, str):
+        stripped = raw.strip().lower()
+        if stripped in ("false", "0", "off", "no", "none", ""):
+            return []
+        if stripped in ("true", "1", "on", "default"):
+            return list(DEFAULT_STREAM_DECODER_SPECS)
+        items: Sequence[Any] = [part.strip() for part in stripped.split(",") if part.strip()]
+    elif isinstance(raw, StreamDecoderSpec):
+        items = [raw]
+    elif isinstance(raw, Iterable):
+        items = list(raw)
+    else:
+        raise ValueError(f"Unsupported stream_decoder_specs value: {raw!r}")
+
+    specs: List[StreamDecoderSpec] = []
+    seen = set()
+    for item in items:
+        if isinstance(item, StreamDecoderSpec):
+            spec = item
+        elif isinstance(item, str):
+            match = _STREAM_SPEC_RE.fullmatch(item.strip().lower())
+            if not match:
+                raise ValueError(f"Invalid stream decoder spec {item!r}; expected 'c<left_context>_t<chunk_frames>'")
+            spec = StreamDecoderSpec(left_context_frames=int(match.group(1)), chunk_frames=int(match.group(2)))
+        elif isinstance(item, dict):
+            left_ctx = item.get("left_context_frames", item.get("left_context", 0))
+            chunk = item.get("chunk_frames", item.get("chunk"))
+            if chunk is None:
+                raise ValueError(f"Stream decoder spec dict missing 'chunk_frames': {item!r}")
+            spec = StreamDecoderSpec(left_context_frames=int(left_ctx), chunk_frames=int(chunk))
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            spec = StreamDecoderSpec(left_context_frames=int(item[0]), chunk_frames=int(item[1]))
+        else:
+            raise ValueError(f"Unsupported stream decoder spec item: {item!r}")
+        key = (spec.left_context_frames, spec.chunk_frames)
+        if key not in seen:
+            seen.add(key)
+            specs.append(spec)
+    return specs
+
+
+def run_static_stream_codec_decoder(
+    decoder_fn,
+    audio_codes: torch.Tensor,
+    left_context_frames: int,
+    decode_upsample_rate: int,
+) -> torch.Tensor:
+    """Run a channel-first ``[B, Q, T]`` codec decoder and trim baked left-context samples.
+
+    Returns ``[B, 1, chunk_frames * decode_upsample_rate]`` float32 waveform.
+    """
+    codes = torch.clamp(audio_codes, min=0)
+    waveform = decoder_fn(codes)
+    if waveform.ndim == 2:
+        waveform = waveform.unsqueeze(1)
+    left_samples = int(left_context_frames) * int(decode_upsample_rate)
+    if left_samples > 0:
+        waveform = waveform[:, :, left_samples:]
+    return waveform
+
+
+def build_qwen3_tts_openvino_config_metadata(
+    stream_specs: Sequence[StreamDecoderSpec],
+    decode_upsample_rate: int = 1920,
+    fused_subcode_mode: Optional[str] = None,
+    fused_subcode_top_k: int = 50,
+) -> Dict[str, Any]:
+    """Build Qwen3-TTS export metadata for ``openvino_config.json`` (consumed by ``openvino.genai``)."""
+    metadata: Dict[str, Any] = {}
+    if stream_specs:
+        metadata["streaming_codec_decoders"] = {
+            "input_layout": "BQT",
+            "input_shape": "static",
+            "decode_upsample_rate": int(decode_upsample_rate),
+            "graphs": [
+                {
+                    "file": spec.filename,
+                    "left_context_frames": spec.left_context_frames,
+                    "chunk_frames": spec.chunk_frames,
+                    "total_frames": spec.total_frames,
+                }
+                for spec in stream_specs
+            ],
+        }
+    if fused_subcode_mode is not None:
+        metadata["code_predictor_fused"] = {
+            "file": "openvino_code_predictor_fused.xml",
+            "mode": str(fused_subcode_mode),
+            "top_k": int(fused_subcode_top_k),
+            "has_tts_pad_embed_input": True,
+        }
+    return metadata
+
+
+def write_qwen3_tts_openvino_config(
+    output_dir: Path,
+    metadata: Dict[str, Any],
+    dtype: Optional[str] = None,
+) -> Optional[Path]:
+    """Merge Qwen3-TTS metadata into ``output_dir / 'openvino_config.json'`` without clobbering existing keys."""
+    if not metadata:
+        return None
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    config_path = output_dir / "openvino_config.json"
+    existing: Dict[str, Any] = {}
+    if config_path.is_file():
+        try:
+            existing = json.loads(config_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = {}
+    if dtype is not None and "dtype" not in existing:
+        existing["dtype"] = dtype
+    existing.update(metadata)
+    config_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    return config_path
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:

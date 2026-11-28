@@ -3240,6 +3240,7 @@ class DummyQwen3TTSComponentInputGenerator(DummyInputGenerator):
         normalized_config,
         batch_size: int = 1,
         vocab_size: Optional[int] = None,
+        code_frames: Optional[int] = None,
         **kwargs,
     ):
         self.task = task
@@ -3249,6 +3250,7 @@ class DummyQwen3TTSComponentInputGenerator(DummyInputGenerator):
         # Resolved by the export config, since which config field holds it differs per table
         # (the talker's text vocabulary vs its codec vocabulary).
         self.vocab_size = vocab_size
+        self.code_frames = int(code_frames) if code_frames is not None else self.DUMMY_CODE_FRAMES
 
     def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
         if input_name == "input_ids":
@@ -3268,7 +3270,7 @@ class DummyQwen3TTSComponentInputGenerator(DummyInputGenerator):
             return self.random_float_tensor(shape, framework=framework, dtype=float_dtype, min_value=-1, max_value=1)
         if input_name == "audio_codes":
             # [B, num_quantizers, frames], one entry per residual codebook.
-            shape = [self.batch_size, self.config.num_quantizers, self.DUMMY_CODE_FRAMES]
+            shape = [self.batch_size, self.config.num_quantizers, self.code_frames]
             return self.random_int_tensor(
                 shape, max_value=self.config.codebook_size, framework=framework, dtype=int_dtype
             )

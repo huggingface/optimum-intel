@@ -567,6 +567,7 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
     from optimum.exporters.openvino.model_configs import (
         Qwen3TTSCodecDecoderOpenVINOConfig,
         Qwen3TTSCodecEncoderOpenVINOConfig,
+        Qwen3TTSCodecStreamDecoderOpenVINOConfig,
         Qwen3TTSDecoderStackOpenVINOConfig,
         Qwen3TTSEmbeddingOpenVINOConfig,
         Qwen3TTSSpeakerEncoderOpenVINOConfig,
@@ -575,8 +576,10 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
         Qwen3TTSSubcodeFusedOpenVINOConfig,
         Qwen3TTSTextEmbeddingOpenVINOConfig,
     )
+    from optimum.exporters.openvino.qwen3_tts_utils import parse_stream_decoder_specs
 
     model_kwargs = model_kwargs or {}
+    stream_decoder_specs = parse_stream_decoder_specs(model_kwargs.get("stream_decoder_specs"))
     export_fused_subcode = model_kwargs.get("export_fused_subcode", False)
     export_stepped_code_predictor = model_kwargs.get("export_stepped_code_predictor", True)
     fused_subcode_mode = "greedy"
@@ -634,6 +637,22 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
             subcode_vocab_size=code_predictor_config.vocab_size,
         )
 
+    decode_upsample_rate = int(
+        getattr(
+            codec_model.config,
+            "decode_upsample_rate",
+            getattr(codec_model.decoder, "total_upsample", 1920),
+        )
+    )
+    for spec in stream_decoder_specs:
+        custom_export_configs[spec.submodel_name] = Qwen3TTSCodecStreamDecoderOpenVINOConfig(
+            codec_model.config.decoder_config,
+            task="feature-extraction",
+            left_context_frames=spec.left_context_frames,
+            chunk_frames=spec.chunk_frames,
+            decode_upsample_rate=decode_upsample_rate,
+        )
+
     def _get_qwen3_tts_submodels(model):
         # Each graph is traced from the ``qwen_tts`` module that owns it; its patcher replaces the
         # module's forward for the duration of the export.
@@ -651,6 +670,8 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
             submodels["code_predictor_model"] = talker.code_predictor
         if export_fused_subcode:
             submodels["code_predictor_fused"] = talker
+        for spec in stream_decoder_specs:
+            submodels[spec.submodel_name] = codec_model.decoder
         if model.speaker_encoder is not None:
             submodels["speaker_encoder"] = model.speaker_encoder
         return submodels
