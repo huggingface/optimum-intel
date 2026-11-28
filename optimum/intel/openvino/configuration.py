@@ -642,10 +642,115 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
             "text_encoder": {"bits": 4, "sym": False, "weight_only": True},
         },
     },
+    "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign": {
+        "quantization_configs": {
+            "talker_model": {
+                "bits": 4,
+                "sym": True,
+                "group_size": 128,
+                "ratio": 1.0,
+                "backup_precision": "int8_sym",
+                "dq_group_size": 32,
+                "weight_only": True,
+                "ignored_scope": {
+                    "types": ["Gather"],
+                    "patterns": [".*codec_head.*", ".*lm_head.*", ".*embedding.*", ".*embed.*", ".*norm.*", ".*RMS.*"],
+                    "validate": False,
+                },
+            },
+        },
+    },
+    "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice": {
+        "quantization_configs": {
+            "talker_model": {
+                "bits": 4,
+                "sym": True,
+                "group_size": 128,
+                "ratio": 1.0,
+                "backup_precision": "int8_sym",
+                "dq_group_size": 32,
+                "weight_only": True,
+                "ignored_scope": {
+                    "types": ["Gather"],
+                    "patterns": [".*codec_head.*", ".*lm_head.*", ".*embedding.*", ".*embed.*", ".*norm.*", ".*RMS.*"],
+                    "validate": False,
+                },
+            },
+        },
+    },
+    "Qwen/Qwen3-TTS-12Hz-1.7B-Base": {
+        "quantization_configs": {
+            "talker_model": {
+                "bits": 4,
+                "sym": True,
+                "group_size": 128,
+                "ratio": 1.0,
+                "backup_precision": "int8_sym",
+                "dq_group_size": 32,
+                "weight_only": True,
+                "ignored_scope": {
+                    "types": ["Gather"],
+                    "patterns": [".*codec_head.*", ".*lm_head.*", ".*embedding.*", ".*embed.*", ".*norm.*", ".*RMS.*"],
+                    "validate": False,
+                },
+            },
+        },
+    },
 }
 
 _DEFAULT_8BIT_WQ_CONFIGS = {
     "Qwen/Qwen2.5-Coder-3B-Instruct": {"bits": 8, "sym": False, "dq_group_size": 128},
+    "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign": {
+        "quantization_configs": {
+            "talker_model": {
+                "bits": 8,
+                "sym": True,
+                "group_size": -1,
+                "ratio": 1.0,
+                "dq_group_size": 32,
+                "weight_only": True,
+                "ignored_scope": {
+                    "types": ["Gather"],
+                    "patterns": [".*codec_head.*", ".*lm_head.*", ".*embedding.*", ".*embed.*", ".*norm.*", ".*RMS.*"],
+                    "validate": False,
+                },
+            },
+        },
+    },
+    "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice": {
+        "quantization_configs": {
+            "talker_model": {
+                "bits": 8,
+                "sym": True,
+                "group_size": -1,
+                "ratio": 1.0,
+                "dq_group_size": 32,
+                "weight_only": True,
+                "ignored_scope": {
+                    "types": ["Gather"],
+                    "patterns": [".*codec_head.*", ".*lm_head.*", ".*embedding.*", ".*embed.*", ".*norm.*", ".*RMS.*"],
+                    "validate": False,
+                },
+            },
+        },
+    },
+    "Qwen/Qwen3-TTS-12Hz-1.7B-Base": {
+        "quantization_configs": {
+            "talker_model": {
+                "bits": 8,
+                "sym": True,
+                "group_size": -1,
+                "ratio": 1.0,
+                "dq_group_size": 32,
+                "weight_only": True,
+                "ignored_scope": {
+                    "types": ["Gather"],
+                    "patterns": [".*codec_head.*", ".*lm_head.*", ".*embedding.*", ".*embed.*", ".*norm.*", ".*RMS.*"],
+                    "validate": False,
+                },
+            },
+        },
+    },
     "diffusers/LTX-2.3-Diffusers": {
         "quantization_configs": {
             "transformer": {

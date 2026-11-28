@@ -1330,9 +1330,9 @@ class OVWeightCompressionTest(unittest.TestCase):
         )
 
     # Qwen3-TTS resolves `quantization_config` itself rather than through the default-config table,
-    # so the configs given here are the ones it applies for these `bits`. Compression is per
-    # component: the language-model side is compressed, the speaker encoder and the codec stay in
-    # floating point, and a 4-bit request reaches only the talker. It needs the `qwen_tts` package.
+    # so the configs given here are the ones it applies for these `bits`. Compression targets the
+    # talker by default (protecting Gather/codec_head/norms), while the code predictor, embeddings,
+    # speaker encoder, and neural codec stay in floating point. It needs the `qwen_tts` package.
     if is_qwen_tts_available():
         DEFAULT_COMPRESSION_CONFIGURATIONS.extend(
             [
@@ -1340,13 +1340,13 @@ class OVWeightCompressionTest(unittest.TestCase):
                     OVModelForTextToSpeechSeq2Seq,
                     "qwen3_tts",
                     8,
-                    {"bits": 8},
+                    {"bits": 8, "sym": True},
                     {
-                        "talker_model": {"int8": 30},
-                        "code_predictor_model": {"int8": 16},
-                        "text_embeddings": {"int8": 2},
-                        "talker_embeddings": {"int8": 2},
-                        "code_predictor_embeddings": {"int8": 2},
+                        "talker_model": {"int8": 28},
+                        "code_predictor_model": {},
+                        "text_embeddings": {},
+                        "talker_embeddings": {},
+                        "code_predictor_embeddings": {},
                         "speaker_encoder": {},
                         "codec_encoder": {},
                         "codec_decoder": {},
@@ -1356,13 +1356,13 @@ class OVWeightCompressionTest(unittest.TestCase):
                     OVModelForTextToSpeechSeq2Seq,
                     "qwen3_tts",
                     4,
-                    {"bits": 4},
+                    {"bits": 4, "sym": True},
                     {
-                        "talker_model": {"int8": 2, "int4": 28},
-                        "code_predictor_model": {"int8": 16},
-                        "text_embeddings": {"int8": 2},
-                        "talker_embeddings": {"int8": 2},
-                        "code_predictor_embeddings": {"int8": 2},
+                        "talker_model": {"int4": 28},
+                        "code_predictor_model": {},
+                        "text_embeddings": {},
+                        "talker_embeddings": {},
+                        "code_predictor_embeddings": {},
                         "speaker_encoder": {},
                         "codec_encoder": {},
                         "codec_decoder": {},

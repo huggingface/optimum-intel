@@ -27,6 +27,217 @@ import torch
 QWEN3_TTS_NEG_INF = -3.4028234663852886e38
 _STREAM_SPEC_RE = re.compile(r"^c(\d+)_t(\d+)$")
 
+QWEN3_TTS_PROTECTED_LAYER_PATTERNS: Tuple[str, ...] = (
+    ".*codec_head.*",
+    ".*lm_head.*",
+    ".*embedding.*",
+    ".*embed.*",
+    ".*norm.*",
+    ".*RMS.*",
+)
+
+QWEN3_TTS_DEFAULT_IGNORED_SCOPE: Dict[str, Any] = {
+    "types": ["Gather"],
+    "patterns": list(QWEN3_TTS_PROTECTED_LAYER_PATTERNS),
+    "validate": False,
+}
+
+QWEN3_TTS_DEFAULT_4BIT_TALKER_CONFIG: Dict[str, Any] = {
+    "bits": 4,
+    "sym": True,
+    "group_size": 128,
+    "ratio": 1.0,
+    "backup_precision": "int8_sym",
+    "dq_group_size": 32,
+    "ignored_scope": QWEN3_TTS_DEFAULT_IGNORED_SCOPE,
+}
+
+QWEN3_TTS_DEFAULT_8BIT_TALKER_CONFIG: Dict[str, Any] = {
+    "bits": 8,
+    "sym": True,
+    "group_size": -1,
+    "ratio": 1.0,
+    "dq_group_size": 32,
+    "ignored_scope": QWEN3_TTS_DEFAULT_IGNORED_SCOPE,
+}
+
+QWEN3_TTS_NEVER_COMPRESS_COMPONENTS = frozenset(
+    {
+        "speaker_encoder",
+        "codec_encoder",
+        "codec_decoder",
+    }
+)
+
+
+def should_export_qwen3_tts_codec_encoder(model, model_kwargs: Optional[Dict[str, Any]] = None) -> bool:
+    """Return whether ``openvino_codec_encoder.xml`` should be exported for ``model``.
+
+    Only ``base`` (VoiceClone) checkpoints use the codec encoder for ICL reference audio;
+    ``voice_design`` and ``custom_voice`` skip it unless explicitly requested via
+    ``model_kwargs={"export_codec_encoder": True}``.
+    """
+    kwargs = model_kwargs or {}
+    explicit = kwargs.get("export_codec_encoder")
+    if explicit is not None:
+        if isinstance(explicit, str):
+            return explicit.strip().lower() in ("1", "true", "yes", "on")
+        return bool(explicit)
+    tts_model_type = getattr(getattr(model, "config", None), "tts_model_type", None)
+    if tts_model_type is not None:
+        return str(tts_model_type).strip().lower() == "base"
+    return getattr(model, "speaker_encoder", None) is not None
+
+
+def _merge_ignored_scope_dicts(
+    base: Optional[Dict[str, Any]],
+    extra: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    merged: Dict[str, Any] = {}
+    validate: Optional[bool] = None
+    for scope in (base, extra):
+        if not scope or not isinstance(scope, dict):
+            continue
+        for key, values in scope.items():
+            if key == "validate":
+                if isinstance(values, bool):
+                    validate = values if validate is None else (validate and values)
+                continue
+            if not values:
+                continue
+            bucket = merged.setdefault(key, [])
+            for item in values:
+                if item not in bucket:
+                    bucket.append(item)
+    if validate is not None:
+        merged["validate"] = validate
+    return merged
+
+
+def _config_to_dict(cfg: Any) -> Optional[Dict[str, Any]]:
+    if cfg is None:
+        return None
+    if isinstance(cfg, dict):
+        return dict(cfg)
+    if hasattr(cfg, "to_dict"):
+        return dict(cfg.to_dict())
+    return {
+        key: getattr(cfg, key)
+        for key in (
+            "bits",
+            "sym",
+            "group_size",
+            "ratio",
+            "all_layers",
+            "backup_precision",
+            "dq_group_size",
+            "ignored_scope",
+            "sensitivity_metric",
+            "scale_estimation",
+            "gptq",
+            "lora_correction",
+            "quant_method",
+            "dataset",
+            "num_samples",
+        )
+        if hasattr(cfg, key) and getattr(cfg, key) is not None
+    }
+
+
+def resolve_qwen3_tts_component_quantization_configs(
+    quantization_config: Any,
+    available_components: Sequence[str],
+    *,
+    compress_subcode: bool = False,
+    compress_embeddings: bool = False,
+) -> Dict[str, Optional[Dict[str, Any]]]:
+    """Resolve per-component weight-compression configs for Qwen3-TTS.
+
+    Production defaults:
+      - ``talker_model``: receives the requested quantization config (W4A16 ``int4_sym`` /
+        ``group_size=128`` / ``dq_group_size=32`` when 4-bit) with fragile layers protected
+        (``Gather``, ``codec_head``, ``lm_head``, embeddings, norms) unless ``all_layers=True``.
+      - ``code_predictor_model`` / ``code_predictor_fused``: kept FP16 (``None``) by default to
+        preserve fine acoustic detail across all 15 residual codebooks (opt-in via
+        ``compress_subcode=True`` or explicit per-component ``quantization_configs``).
+      - ``text_embeddings`` / ``talker_embeddings`` / ``code_predictor_embeddings``: kept FP16
+        by default (opt-in via ``compress_embeddings=True`` or explicit per-component config).
+      - ``speaker_encoder`` / ``codec_encoder`` / ``codec_decoder`` / ``codec_decoder_stream_*``:
+        always kept FP16 (``None``).
+    """
+    per_component_map = None
+    if hasattr(quantization_config, "quantization_configs") and isinstance(
+        getattr(quantization_config, "quantization_configs"), dict
+    ):
+        per_component_map = quantization_config.quantization_configs
+    elif isinstance(quantization_config, dict) and isinstance(quantization_config.get("quantization_configs"), dict):
+        per_component_map = quantization_config["quantization_configs"]
+
+    resolved: Dict[str, Optional[Dict[str, Any]]] = {}
+    if per_component_map is not None:
+        for component in available_components:
+            if component in QWEN3_TTS_NEVER_COMPRESS_COMPONENTS or component.startswith("codec_decoder_stream_"):
+                resolved[component] = None
+                continue
+            comp_cfg = _config_to_dict(per_component_map.get(component))
+            if comp_cfg is not None and not comp_cfg.get("all_layers"):
+                comp_cfg["ignored_scope"] = _merge_ignored_scope_dicts(
+                    QWEN3_TTS_DEFAULT_IGNORED_SCOPE, comp_cfg.get("ignored_scope")
+                )
+            resolved[component] = comp_cfg
+        return resolved
+
+    base_cfg = _config_to_dict(quantization_config)
+    if base_cfg is None:
+        return dict.fromkeys(available_components, None)
+
+    requested_bits = base_cfg.get("bits", 8)
+    sym = bool(base_cfg.get("sym", False))
+
+    for component in available_components:
+        if component in QWEN3_TTS_NEVER_COMPRESS_COMPONENTS or component.startswith("codec_decoder_stream_"):
+            resolved[component] = None
+            continue
+        if component == "talker_model":
+            cfg = dict(base_cfg)
+            if requested_bits == 4:
+                cfg.setdefault("group_size", 128)
+                cfg.setdefault("ratio", 1.0)
+                if cfg.get("sym"):
+                    cfg.setdefault("backup_precision", "int8_sym")
+            if cfg.get("dq_group_size") is None and (requested_bits == 4 or sym):
+                cfg["dq_group_size"] = 32
+            if not cfg.get("all_layers"):
+                cfg["ignored_scope"] = _merge_ignored_scope_dicts(
+                    QWEN3_TTS_DEFAULT_IGNORED_SCOPE, cfg.get("ignored_scope")
+                )
+            resolved[component] = cfg
+        elif component in ("code_predictor_model", "code_predictor_fused"):
+            if compress_subcode:
+                resolved[component] = {
+                    "bits": 8,
+                    "sym": True if requested_bits == 4 else sym,
+                    "group_size": -1,
+                    "ratio": 1.0,
+                    "ignored_scope": dict(QWEN3_TTS_DEFAULT_IGNORED_SCOPE),
+                }
+            else:
+                resolved[component] = None
+        elif component in ("text_embeddings", "talker_embeddings", "code_predictor_embeddings"):
+            if compress_embeddings:
+                resolved[component] = {
+                    "bits": 8,
+                    "sym": sym,
+                    "group_size": -1,
+                    "ratio": 1.0,
+                }
+            else:
+                resolved[component] = None
+        else:
+            resolved[component] = None
+
+    return resolved
+
 
 @dataclass(frozen=True)
 class StreamDecoderSpec:

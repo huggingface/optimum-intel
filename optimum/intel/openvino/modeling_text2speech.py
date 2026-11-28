@@ -1270,27 +1270,23 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
 
     # The components every export carries, whatever the variant, and so the ones a directory has
     # to hold before a previous conversion may be reused instead of repeated. The speaker encoder
-    # is left out because only the voice-clone (``base``) checkpoints have one.
+    # and codec encoder are only required for voice-clone (``base``) checkpoints.
     _MANDATORY_COMPONENTS = (
         "talker_model",
         "code_predictor_model",
         "text_embeddings",
         "talker_embeddings",
         "code_predictor_embeddings",
-        "codec_encoder",
         "codec_decoder",
     )
 
-    # Weight-only compression is applied to the language-model side of the pipeline and kept away
-    # from the neural codec, the same split diffusion pipelines use to leave the VAE alone. The
-    # codec is a waveform autoencoder rather than a classifier over a large vocabulary: measured
-    # on this model, int8 weights cost the vocoder ~29 dB of SNR (47 dB -> 18 dB) and drop the
-    # encoder's exact code agreement from 96% to 40%, while the decoder stacks and the embedding
-    # tables tolerate it. The speaker encoder is excluded too - it is 9M parameters, so
-    # compressing it saves nothing worth the risk to voice similarity.
+    # Weight-only compression targets the talker by default; code_predictor, embeddings, speaker
+    # encoder, codec encoder, and codec decoders (including static streaming decoders) stay in
+    # floating point unless explicitly configured via `OVPipelineQuantizationConfig` or opt-in flags.
     _COMPRESSIBLE_COMPONENTS = (
         "talker_model",
         "code_predictor_model",
+        "code_predictor_fused",
         "text_embeddings",
         "talker_embeddings",
         "code_predictor_embeddings",
@@ -1486,9 +1482,19 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
         in that state, and both are indistinguishable from a finished export by one IR alone.
         """
         directory = Path(directory)
-        if not (directory / "config.json").is_file():
+        config_path = directory / "config.json"
+        if not config_path.is_file():
             return False
-        for name in cls._MANDATORY_COMPONENTS:
+        required = list(cls._MANDATORY_COMPONENTS)
+        try:
+            import json
+
+            raw_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            if raw_cfg.get("tts_model_type", "base") == "base":
+                required.append("codec_encoder")
+        except Exception:
+            pass
+        for name in required:
             if name == "code_predictor_model":
                 has_stepped = (directory / cls._all_ov_model_paths["code_predictor_model"]).is_file()
                 has_fused = (directory / cls._all_ov_model_paths["code_predictor_fused"]).is_file()
@@ -1584,40 +1590,53 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
         return Qwen3TTSModel(model=model, processor=processor, generate_defaults=model.generate_config)
 
     @classmethod
-    def compress_irs(cls, ir_dir, quantization_config, output_dir=None) -> None:
-        """Weight-compress the exported IRs in ``ir_dir``.
+    def compress_irs(
+        cls,
+        ir_dir,
+        quantization_config,
+        output_dir=None,
+        *,
+        compress_subcode: bool = False,
+        compress_embeddings: bool = False,
+    ) -> None:
+        """Weight-compress exported Qwen3-TTS IRs in ``ir_dir`` using component-wise policy.
 
         Shared by ``optimum-cli export openvino --weight-format ...`` (through
         :meth:`_apply_quantization`) and by :meth:`_convert_checkpoint` when a compression config
         is passed to ``from_pretrained``, so both entry points produce the same model.
+
+        By default, only ``talker_model`` is weight-compressed (with fragile layers such as
+        ``Gather``, ``codec_head``, ``lm_head``, embeddings, and norms protected, and
+        ``dq_group_size=32`` for W4A16/symmetric modes). ``code_predictor_*``, embeddings,
+        ``speaker_encoder``, ``codec_encoder``, and ``codec_decoder*`` stay FP16 unless explicitly
+        requested via ``OVPipelineQuantizationConfig`` or the opt-in flags.
         """
         # Imported here: `.quantization` needs `nncf`, which only weight compression requires.
+        from ...exporters.openvino.qwen3_tts_utils import resolve_qwen3_tts_component_quantization_configs
         from .quantization import _weight_only_quantization
 
         ir_dir = Path(ir_dir)
         output_dir = Path(output_dir) if output_dir is not None else ir_dir
         core = openvino.Core()
 
-        requested_bits = (
-            quantization_config.get("bits") if isinstance(quantization_config, dict) else quantization_config.bits
+        present_components = [
+            component
+            for component in cls._COMPRESSIBLE_COMPONENTS
+            if (ir_dir / cls._all_ov_model_paths[component]).is_file()
+        ]
+        component_configs = resolve_qwen3_tts_component_quantization_configs(
+            quantization_config,
+            present_components,
+            compress_subcode=compress_subcode,
+            compress_embeddings=compress_embeddings,
         )
-        fallback_config = None
-        if requested_bits is not None and requested_bits < 8:
-            symmetric = (
-                quantization_config.get("sym", False)
-                if isinstance(quantization_config, dict)
-                else getattr(quantization_config, "sym", False)
-            )
-            fallback_config = OVWeightQuantizationConfig(bits=8, sym=symmetric, group_size=-1, ratio=1.0)
 
-        for component in cls._COMPRESSIBLE_COMPONENTS:
+        for component in present_components:
+            config = component_configs.get(component)
+            if config is None:
+                continue
             ir_name = cls._all_ov_model_paths[component]
             ir_path = ir_dir / ir_name
-            if not ir_path.is_file():
-                continue
-            config = quantization_config
-            if fallback_config is not None and component not in cls._INT4_COMPONENTS:
-                config = fallback_config
             bits = config.get("bits") if isinstance(config, dict) else config.bits
             logger.info(f"Qwen3-TTS: applying {bits}-bit weight compression to {ir_name}.")
             compressed = _weight_only_quantization(core.read_model(ir_path), config)
@@ -1769,7 +1788,9 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
         """
         required = set()
         if not self._codec_weights_present:
-            required |= {"codec_encoder", "codec_decoder"}
+            required.add("codec_decoder")
+            if self._tts_model_type == "base":
+                required.add("codec_encoder")
         if not self._weights_present:
             required |= {
                 "talker_model",

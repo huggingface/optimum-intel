@@ -446,5 +446,194 @@ class Qwen3TTSStaticStreamDecoderTest(unittest.TestCase):
             self.assertEqual(data["code_predictor_fused"]["mode"], "greedy")
 
 
+class _TinyTalkerQuantModel(nn.Module):
+    """Minimal Talker-like module with embedding (Gather), MLP/attn Linear layers, RMSNorm, and codec_head."""
+
+    def __init__(self, vocab_size: int = 32, hidden_size: int = 64, intermediate_size: int = 128):
+        super().__init__()
+        self.embed_tokens = nn.Embedding(vocab_size, hidden_size)
+        self.q_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.o_proj = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+        self.norm = _TinyRMSNorm(hidden_size)
+        self.codec_head = nn.Linear(hidden_size, vocab_size, bias=False)
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        x = self.embed_tokens(input_ids)
+        x = x + self.o_proj(self.q_proj(x))
+        x = x + self.down_proj(torch.nn.functional.silu(self.gate_proj(self.norm(x))))
+        return self.codec_head(self.norm(x))
+
+
+class Qwen3TTSQuantizationAndCLITest(unittest.TestCase):
+    def _load_utils(self):
+        return _load_qwen3_tts_utils()
+
+    def test_component_quantization_policy_defaults_and_overrides(self):
+        mod = self._load_utils()
+        components = [
+            "talker_model",
+            "code_predictor_model",
+            "code_predictor_fused",
+            "text_embeddings",
+            "talker_embeddings",
+            "code_predictor_embeddings",
+            "speaker_encoder",
+            "codec_encoder",
+            "codec_decoder",
+            "codec_decoder_stream_c0_t8",
+            "codec_decoder_stream_c25_t24",
+        ]
+        resolved = mod.resolve_qwen3_tts_component_quantization_configs({"bits": 4, "sym": True}, components)
+
+        talker_cfg = resolved["talker_model"]
+        self.assertIsNotNone(talker_cfg)
+        self.assertEqual(talker_cfg["bits"], 4)
+        self.assertTrue(talker_cfg["sym"])
+        self.assertEqual(talker_cfg["group_size"], 128)
+        self.assertEqual(talker_cfg["backup_precision"], "int8_sym")
+        self.assertEqual(talker_cfg["dq_group_size"], 32)
+        self.assertIn("Gather", talker_cfg["ignored_scope"]["types"])
+        for pat in (".*codec_head.*", ".*lm_head.*", ".*embedding.*", ".*norm.*"):
+            self.assertIn(pat, talker_cfg["ignored_scope"]["patterns"])
+
+        # All other components stay FP16 by default.
+        for name in components:
+            if name != "talker_model":
+                self.assertIsNone(resolved[name], f"{name} should stay FP16 by default")
+
+        # Opt-in compress_subcode enables selective INT8_SYM on subcode while keeping codec/speaker FP16.
+        with_subcode = mod.resolve_qwen3_tts_component_quantization_configs(
+            {"bits": 4, "sym": True}, components, compress_subcode=True
+        )
+        self.assertEqual(with_subcode["code_predictor_fused"]["bits"], 8)
+        self.assertTrue(with_subcode["code_predictor_fused"]["sym"])
+        self.assertIn(".*lm_head.*", with_subcode["code_predictor_fused"]["ignored_scope"]["patterns"])
+        self.assertIsNone(with_subcode["codec_decoder_stream_c0_t8"])
+
+        # Explicit pipeline quantization_configs override works and still refuses to compress codec/speaker.
+        pipeline_resolved = mod.resolve_qwen3_tts_component_quantization_configs(
+            {
+                "quantization_configs": {
+                    "talker_model": {"bits": 4, "sym": True, "group_size": 128},
+                    "codec_decoder": {"bits": 8},
+                    "codec_decoder_stream_c0_t8": {"bits": 8},
+                    "speaker_encoder": {"bits": 8},
+                }
+            },
+            components,
+        )
+        self.assertEqual(pipeline_resolved["talker_model"]["bits"], 4)
+        self.assertIsNone(pipeline_resolved["codec_decoder"])
+        self.assertIsNone(pipeline_resolved["codec_decoder_stream_c0_t8"])
+        self.assertIsNone(pipeline_resolved["speaker_encoder"])
+
+    def test_should_export_codec_encoder_conditional_on_base(self):
+        mod = self._load_utils()
+        voice_design = SimpleNamespace(config=SimpleNamespace(tts_model_type="voice_design"), speaker_encoder=None)
+        custom_voice = SimpleNamespace(config=SimpleNamespace(tts_model_type="custom_voice"), speaker_encoder=None)
+        base_model = SimpleNamespace(config=SimpleNamespace(tts_model_type="base"), speaker_encoder=object())
+
+        self.assertFalse(mod.should_export_qwen3_tts_codec_encoder(voice_design))
+        self.assertFalse(mod.should_export_qwen3_tts_codec_encoder(custom_voice))
+        self.assertTrue(mod.should_export_qwen3_tts_codec_encoder(base_model))
+        self.assertTrue(mod.should_export_qwen3_tts_codec_encoder(voice_design, {"export_codec_encoder": True}))
+        self.assertFalse(mod.should_export_qwen3_tts_codec_encoder(base_model, {"export_codec_encoder": False}))
+
+    def test_real_nncf_int4_sym_talker_compression_with_sensitive_layer_protection(self):
+        import nncf
+
+        mod = self._load_utils()
+        torch.manual_seed(0)
+        model = _TinyTalkerQuantModel(vocab_size=32, hidden_size=64, intermediate_size=128).eval()
+        example = torch.randint(0, 32, (1, 4), dtype=torch.long)
+        ov_model = ov.convert_model(model, example_input=(example,), input=[ov.PartialShape([1, -1])])
+
+        resolved = mod.resolve_qwen3_tts_component_quantization_configs(
+            {"bits": 4, "sym": True, "group_size": 16, "ratio": 1.0, "ignored_scope": {"patterns": [".*custom_skip.*"]}},
+            ["talker_model"],
+        )["talker_model"]
+        self.assertIs(resolved["ignored_scope"].get("validate"), False)
+        self.assertIn(".*custom_skip.*", resolved["ignored_scope"]["patterns"])
+        # Mirror OVQuantizationConfigBase.get_ignored_scope_instance(): unpack dict directly.
+        ignored_scope = nncf.IgnoredScope(**resolved["ignored_scope"])
+        compressed = nncf.compress_weights(
+            ov_model,
+            mode=nncf.CompressWeightsMode.INT4_SYM,
+            group_size=resolved["group_size"],
+            ratio=resolved["ratio"],
+            ignored_scope=ignored_scope,
+        )
+        compressed.set_rt_info(
+            str(resolved["dq_group_size"]), ["runtime_options", "DYNAMIC_QUANTIZATION_GROUP_SIZE"]
+        )
+
+        # Verify INT4 compressed constants were produced for Linear projections.
+        const_types = {
+            op.get_element_type().get_type_name()
+            for op in compressed.get_ops()
+            if op.get_type_name() == "Constant"
+        }
+        self.assertTrue(bool(const_types & {"i4", "u4"}), f"Expected INT4 constants in compressed IR, got {const_types}")
+        self.assertEqual(
+            compressed.get_rt_info(["runtime_options", "DYNAMIC_QUANTIZATION_GROUP_SIZE"]).astype(str),
+            "32",
+        )
+
+        # Verify Gather embedding and codec_head weights were NOT quantized to INT4/INT8.
+        for op in compressed.get_ops():
+            if op.get_type_name() == "Gather" and "embed_tokens" in op.get_friendly_name():
+                data_node = op.input_value(0).get_node()
+                self.assertNotIn(data_node.get_element_type().get_type_name(), {"i4", "u4", "i8", "u8"})
+            if op.get_type_name() == "MatMul" and "codec_head" in op.get_friendly_name():
+                w_node = op.input_value(1).get_node()
+                self.assertNotIn(w_node.get_element_type().get_type_name(), {"i4", "u4", "i8", "u8"})
+
+        compiled = ov.Core().compile_model(compressed, "CPU")
+        test_ids = torch.randint(0, 32, (1, 5), dtype=torch.long)
+        out = torch.from_numpy(compiled([test_ids.numpy()])[0])
+        self.assertEqual(tuple(out.shape), (1, 5, 32))
+        self.assertTrue(torch.isfinite(out).all())
+
+        # Also test an inputs_embeds Talker IR (no Gather, no lm_head) directly against NNCF 3.1.0
+        # to guarantee validate=False prevents ValidationError on unmatched ignored_scope entries.
+        class _EmbedInputTalker(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.proj = nn.Linear(64, 64, bias=False)
+                self.codec_head = nn.Linear(64, 32, bias=False)
+
+            def forward(self, inputs_embeds):
+                return self.codec_head(torch.nn.functional.silu(self.proj(inputs_embeds)))
+
+        embed_talker = _EmbedInputTalker().eval()
+        embed_ov = ov.convert_model(
+            embed_talker,
+            example_input=(torch.randn(1, 4, 64, dtype=torch.float32),),
+            input=[ov.PartialShape([1, -1, 64])],
+        )
+        embed_compressed = nncf.compress_weights(
+            embed_ov,
+            mode=nncf.CompressWeightsMode.INT4_SYM,
+            group_size=16,
+            ratio=1.0,
+            ignored_scope=nncf.IgnoredScope(**resolved["ignored_scope"]),
+        )
+        embed_const_types = {
+            op.get_element_type().get_type_name()
+            for op in embed_compressed.get_ops()
+            if op.get_type_name() == "Constant"
+        }
+        self.assertTrue(bool(embed_const_types & {"i4", "u4"}))
+
+    def test_cli_library_choices_include_qwen3_tts_and_auto_compression_disabled_source(self):
+        root = Path(__file__).resolve().parents[2]
+        cli_src = (root / "optimum/commands/export/openvino.py").read_text(encoding="utf-8")
+        self.assertIn('"qwen3_tts"', cli_src)
+        utils_src = (root / "optimum/exporters/openvino/utils.py").read_text(encoding="utf-8")
+        self.assertIn("_qwen3_tts_model", utils_src)
+
+
 if __name__ == "__main__":
     unittest.main()

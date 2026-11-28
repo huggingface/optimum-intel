@@ -8785,9 +8785,9 @@ class Qwen3TTSDecoderStackOpenVINOConfig(OpenVINOConfig):
     NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
     DUMMY_INPUT_GENERATOR_CLASSES = (DummyQwen3TTSDecoderStackInputGenerator,)
     _MODEL_PATCHER = Qwen3TTSDecoderStackPatcher
-    # `qwen-tts` pins `transformers==4.57.3`, the only version its modeling code is released against.
+    # `qwen-tts` targets the `transformers 4.57.x` line (released against 4.57.3).
     MIN_TRANSFORMERS_VERSION = "4.57.3"
-    MAX_TRANSFORMERS_VERSION = "4.57.3"
+    MAX_TRANSFORMERS_VERSION = "4.57.99"
 
     # Rows of the ``position_ids`` input: interleaved m-RoPE carries three position streams,
     # plain 1D RoPE a single one (see the code predictor's config).
