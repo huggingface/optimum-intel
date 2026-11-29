@@ -13,17 +13,21 @@
 # limitations under the License.
 
 
+import importlib
 import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import openvino as ov
 import torch
 from parameterized import parameterized
 from sentence_transformers import SentenceTransformer, models
-from transformers import AutoConfig, AutoTokenizer, GenerationConfig
+from transformers import AutoConfig, AutoModel, AutoTokenizer, GenerationConfig
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from utils_tests import (
+    _ARCHITECTURES_TO_EXPECTED_INT8,
     F32_CONFIG,
     MODEL_NAMES,
     OPENVINO_DEVICE,
@@ -31,6 +35,7 @@ from utils_tests import (
     SDPA_ARCHS_ONNX_EXPORT_NOT_SUPPORTED,
     TEST_NAME_TO_MODEL_TYPE,
     get_supported_model_for_library,
+    is_model_type_transformers_compatible,
 )
 
 from optimum.exporters.openvino import export_from_model, main_export
@@ -470,6 +475,67 @@ class ExportModelTest(unittest.TestCase):
             for behavior in Qwen3OmniMoeConfigBehavior:
                 model_path = Path(tmpdir) / f"openvino_{behavior.value}_model.xml"
                 self.assertTrue(model_path.exists(), f"Missing {behavior.value}_model for task={task}")
+
+    @parameterized.expand(["d1", "d1_omni"])
+    @unittest.skipUnless(is_model_type_transformers_compatible("d1"), "unsupported transformers version")
+    def test_d1_export(self, model_type):
+        # the d1 remote code registers its LFM3 configs with transformers, the LFM3 tests run later must not get them
+        registered_configs = patch.dict(CONFIG_MAPPING._extra_content)
+        registered_configs.start()
+        self.addCleanup(registered_configs.stop)
+        model_name = MODEL_NAMES[model_type]
+        model = AutoModel.from_pretrained(model_name, trust_remote_code=True, dtype=torch.float32).eval()
+        # the set attention of the remote code, the reference of the exported language model
+        attention = importlib.import_module(type(model).__module__.rsplit(".", 1)[0] + ".attention")
+
+        state_len, length = 5, 12
+        input_ids = torch.randint(1000, 120000, (2, length))
+        attention_mask = torch.ones(2, length, dtype=torch.int64)
+        attention_mask[1, 10:] = 0
+        question_ids = torch.tensor([[-1] * state_len + [1] * 4 + [2] * 3] * 2)
+        question_ids[1, 10:] = -1
+        slot_positions = torch.tensor([8, 11, length + 8, length + 9])
+        with attention.state_attention(model, torch.tensor([state_len] * 2), question_ids), torch.no_grad():
+            hidden_states = model.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)[0]
+            logits = model.lm_head(hidden_states.flatten(0, 1)[slot_positions])
+
+        with TemporaryDirectory() as tmpdir:
+            main_export(model_name, tmpdir, trust_remote_code=True)
+            ov_models = {
+                path.name: ov.Core().compile_model(path, OPENVINO_DEVICE, F32_CONFIG)
+                for path in Path(tmpdir).glob("openvino_*_model.xml")
+            }
+            parts = _ARCHITECTURES_TO_EXPECTED_INT8[model_type]
+            self.assertEqual(set(ov_models), {f"openvino_{part}.xml" for part in parts})
+
+            inputs_embeds = ov_models["openvino_text_embeddings_model.xml"](input_ids.numpy())[0]
+            ov_outputs = ov_models["openvino_language_model.xml"](
+                {
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask.numpy(),
+                    "question_ids": question_ids.numpy(),
+                    "slot_positions": slot_positions.numpy(),
+                }
+            )
+            torch.testing.assert_close(torch.from_numpy(ov_outputs["logits"]), logits, rtol=1e-4, atol=1e-4)
+            # the padding rows differ: the remote code shows them the state only
+            real = attention_mask.bool()
+            ov_hidden_states = torch.from_numpy(ov_outputs["hidden_states"])
+            torch.testing.assert_close(ov_hidden_states[real], hidden_states[real], rtol=1e-4, atol=1e-4)
+
+            if model_type == "d1_omni":
+                num_frames, feature_lengths = 64, torch.tensor([37])
+                input_features = torch.randn(1, model.config.audio_encoder_config.num_mel_bins, num_frames)
+                input_features[..., feature_lengths[0] :] = 0
+                with torch.no_grad():
+                    encoded, encoded_lengths = model.model.audio_encoder(input_features, feature_lengths)
+                    audio_features = model.model.audio_projector(encoded)[:, : encoded_lengths[0]]
+                ov_audio_features = ov_models["openvino_audio_encoder_model.xml"](
+                    {"input_features": input_features.numpy(), "feature_lengths": feature_lengths.numpy()}
+                )[0]
+                torch.testing.assert_close(
+                    torch.from_numpy(ov_audio_features)[:, : encoded_lengths[0]], audio_features, rtol=1e-4, atol=1e-4
+                )
 
     def test_compare_openvino_onnx_supported_architectures(self):
         onnx_architectures = set()

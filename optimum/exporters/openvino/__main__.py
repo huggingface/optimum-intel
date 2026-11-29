@@ -184,6 +184,8 @@ def infer_task(
                 raise
         if original_task == "auto" and config_architecture(config) in _NATIVE_DRAFT_MODEL_CLASSES:
             task = "text-generation-with-past"
+        if original_task == "auto" and config_architecture(config) == D1_ARCHITECTURE:
+            task = "feature-extraction"
         if hasattr(config, "export_model_type"):
             model_type = config.export_model_type
         else:
@@ -251,6 +253,9 @@ _NATIVE_DRAFT_MODEL_CLASSES = {
     "MuseGlimmerAssistantModel": "get_muse_glimmer_assistant_draft_model_class",
     "DFlash2DraftModel": "Qwen3DFlash2ForCausalLM",
 }
+
+# d1 keeps the model_type of the LFM3-VL / LFM3-Omni checkpoint it extends, so its architecture picks the d1 export
+D1_ARCHITECTURE = "D1Model"
 
 
 def load_native_draft_model(architecture: str, model_name_or_path: str, **kwargs):
@@ -481,6 +486,12 @@ def main_export(
             patch_qwenvl_configs()
 
         model_type = config.model_type
+        if architecture == D1_ARCHITECTURE:
+            d1_attention = getattr(config, "d1_attention", None)
+            if d1_attention != "set":
+                raise ValueError(f"d1 export supports `d1_attention` 'set' only, got {d1_attention!r}")
+            config.export_model_type = model_type = "d1"
+            loading_kwargs["config"] = config
 
         if model_type == "qwen3_omni_moe":
             if is_transformers_version("<", "5.0"):
@@ -888,7 +899,7 @@ def _main_quantize(
             `model_kwargs={"output_attentions": True}` is passed).
 
     """
-    from optimum.intel.openvino.configuration import OVWeightQuantizationConfig
+    from optimum.intel.openvino.configuration import OVConfig, OVWeightQuantizationConfig
     from optimum.intel.openvino.modeling_dflash import is_dflash_draft_model
     from optimum.intel.openvino.utils import _HEAD_TO_AUTOMODELS
 
@@ -935,6 +946,21 @@ def _main_quantize(
             task = "image-text-to-text"
         elif model_type in ("qwen3_omni_moe", "lfm3_omni"):
             task = "image-text-to-text"
+
+        if config_architecture(config) == D1_ARCHITECTURE:
+            # d1 has no OpenVINO model class to load the export with, so its IRs get the VLM configs here
+            quantization_config = OVConfig(quantization_config=quantization_config).quantization_config
+            if not isinstance(quantization_config, OVWeightQuantizationConfig) or quantization_config.dataset:
+                raise ValueError("d1 supports data-free weight-only quantization (`--weight-format`) only")
+            language_model = "openvino_language_model.xml"
+            other_parts = sorted(path.name for path in Path(output).glob("openvino_*_model.xml"))
+            other_parts.remove(language_model)
+            _apply_model_size_based_quantization(
+                [language_model], OVConfig(quantization_config=quantization_config), output
+            )
+            default_config = OVConfig(quantization_config=OVWeightQuantizationConfig(bits=8, sym=True))
+            _apply_model_size_based_quantization(other_parts, default_config, output)
+            return
 
     # Step 1. Obtain the correct OpenVINO model class
     if library_name == "diffusers":
@@ -1126,6 +1152,7 @@ def _apply_model_size_based_quantization(
     `better_quality_config`, its submodels larger than 1B parameters that have an entry in it, matched by the
     submodel directory name, are quantized with that entry, which is tuned to keep the quality.
     An explicitly requested weight format is unaffected -- it does not reach this branch.
+    With `ov_config` given (GPT-OSS, d1), every submodel is quantized with its quantization config.
     """
     if skip_auto_compression and ov_config is None and better_quality_config is None:
         logger.info(
@@ -1175,7 +1202,7 @@ def _apply_model_size_based_quantization(
                     )
                     break
         else:
-            # TODO: Remove this case when the workaround for GPT-OSS is removed
+            # TODO: Remove this case for GPT-OSS when its workaround is removed, d1 (no OpenVINO model class) needs it
             quantization_config = ov_config.quantization_config
         if quantization_config is None:
             del submodel

@@ -2313,6 +2313,68 @@ class DummyLfm3AudioInputGenerator(DummyInputGenerator):
         raise ValueError(f"Unsupported input {input_name} for {self.__class__.__name__}")
 
 
+class DummyD1InputGenerator(DummyInputGenerator):
+    """
+    Generates the inputs of the d1 language model: rows of a state followed by two questions, the last row
+    right-padded inside its second question, an answer slot at the end of each question; and the inputs of the d1
+    speech encoder (`input_features`, `feature_lengths`).
+    """
+
+    SUPPORTED_INPUT_NAMES = (
+        "inputs_embeds",
+        "attention_mask",
+        "question_ids",
+        "slot_positions",
+        "input_features",
+        "feature_lengths",
+    )
+
+    NUM_MEL_FRAMES = DummyLfm3AudioInputGenerator.NUM_MEL_FRAMES
+
+    def __init__(
+        self,
+        task: str,
+        normalized_config: NormalizedConfig,
+        batch_size: int = DEFAULT_DUMMY_SHAPES["batch_size"],
+        sequence_length: int = DEFAULT_DUMMY_SHAPES["sequence_length"],
+        **kwargs,
+    ):
+        self.task = task
+        self.batch_size = batch_size
+        self.sequence_length = sequence_length
+        config = normalized_config.config
+        self.hidden_size = config.text_config.hidden_size
+        audio_encoder_config = getattr(config, "audio_encoder_config", None)
+        self.num_mel_bins = None if audio_encoder_config is None else audio_encoder_config.num_mel_bins
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        batch_size, length = self.batch_size, self.sequence_length
+        int_type = DTYPE_MAPPER.pt(int_dtype)
+        state_end, second_start = length // 2, 3 * length // 4
+        if input_name == "inputs_embeds":
+            shape = [batch_size, length, self.hidden_size]
+            return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
+        if input_name == "input_features":
+            shape = [1, self.num_mel_bins, self.NUM_MEL_FRAMES]
+            return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
+        if input_name == "feature_lengths":
+            return self.constant_tensor([1], self.NUM_MEL_FRAMES, framework=framework, dtype=int_type)
+        if input_name == "attention_mask":
+            mask = self.constant_tensor([batch_size, length], 1, framework=framework, dtype=int_type)
+            mask[-1, second_start + 1 :] = 0
+            return mask
+        if input_name == "question_ids":
+            question_ids = self.constant_tensor([batch_size, length], -1, framework=framework, dtype=int_type)
+            question_ids[:, state_end:second_start] = 1
+            question_ids[:, second_start:] = 2
+            question_ids[-1, second_start + 1 :] = -1
+            return question_ids
+        if input_name == "slot_positions":
+            slots = [second_start - 1, length - 1, (batch_size - 1) * length + second_start - 1]
+            return torch.tensor(slots, dtype=int_type)
+        raise ValueError(f"Unsupported input {input_name} for {self.__class__.__name__}")
+
+
 class DummyVideoChatFlashQwenInputGenerator(DummyVisionInputGenerator):
     SUPPORTED_INPUT_NAMES = ("hidden_states", "rotary_pos_emb")
 

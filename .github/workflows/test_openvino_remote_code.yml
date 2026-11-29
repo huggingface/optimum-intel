@@ -135,3 +135,9 @@ jobs:
         run: |
           uv pip install transformers==5.20.0
           RUN_SLOW=true pytest tests/openvino/test_{cb_compatible,decoder,export,exporters_cli,quantization,seq2seq,transformations}.py -k "lfm3_omni" --durations=0
+
+      - if: ${{ matrix.test-pattern == '*export*' }}
+        name: Test d1
+        run: |
+          uv pip install transformers==5.20.0
+          RUN_SLOW=true pytest tests/openvino/test_{export,exporters_cli}.py -k "d1" --durations=0

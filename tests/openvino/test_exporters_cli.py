@@ -1857,3 +1857,42 @@ class OVCLIExportTestCase(unittest.TestCase):
                     )
                     self.assertTrue((Path(tmpdir) / "openvino_markov_head_model.xml").exists())
                     self.assertEqual(sorted(path.name for path in Path(tmpdir).glob("*tokenizer*")), [])
+
+    @parameterized.expand(
+        [(model_type, weight_format) for model_type in ("d1", "d1_omni") for weight_format in ("fp16", "int8")]
+    )
+    @unittest.skipUnless(is_model_type_transformers_compatible("d1"), "unsupported transformers version")
+    def test_exporters_cli_d1(self, model_type, weight_format):
+        import openvino as ov
+
+        with TemporaryDirectory() as tmpdir:
+            # no --task: the d1 architecture selects the export, not the model_type of the LFM3 checkpoint it extends
+            subprocess.run(
+                f"optimum-cli export openvino --model {MODEL_NAMES[model_type]} --trust-remote-code "
+                f"--weight-format {weight_format} {tmpdir}",
+                shell=True,
+                check=True,
+            )
+            expected_int8 = _ARCHITECTURES_TO_EXPECTED_INT8[model_type]
+            ov_models = {name: ov.Core().read_model(Path(tmpdir) / f"openvino_{name}.xml") for name in expected_int8}
+            self.assertEqual(
+                sorted(path.name for path in Path(tmpdir).glob("openvino_*_model.xml")),
+                sorted(f"openvino_{name}.xml" for name in expected_int8),
+            )
+            language_model = ov_models["language_model"]
+            self.assertEqual(
+                [port.get_any_name() for port in language_model.inputs],
+                ["inputs_embeds", "attention_mask", "question_ids", "slot_positions"],
+            )
+            self.assertEqual([port.get_any_name() for port in language_model.outputs], ["logits", "hidden_states"])
+            self.assertEqual(len(language_model.get_variables()), 0)
+            if is_openvino_tokenizers_available():
+                self.assertEqual(
+                    sorted(path.name for path in Path(tmpdir).glob("openvino_*tokenizer.xml")),
+                    ["openvino_detokenizer.xml", "openvino_tokenizer.xml"],
+                )
+            if weight_format == "int8":
+                expected = {name: {"int8": num_int8} for name, num_int8 in expected_int8.items()}
+            else:
+                expected = {name: {} for name in expected_int8}
+            check_compression_state_per_model(self, ov_models, expected, check_kv_cache_precision=False)

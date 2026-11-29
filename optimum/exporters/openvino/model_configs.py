@@ -53,6 +53,7 @@ from optimum.exporters.openvino.input_generators import (
     ChatGLM2DummyPastKeyValuesGenerator,
     DeciDummyPastKeyValuesGenerator,
     DummyAudioPhi4MMInputGenerator,
+    DummyD1InputGenerator,
     DummyDeepseekOCR2VisionInputGenerator,
     DummyDeepseekOCR2VisionTilesInputGenerator,
     DummyFluxTextInputGenerator,
@@ -147,6 +148,8 @@ from optimum.exporters.openvino.model_patcher import (
     ChatGLMModelPatcher,
     CodeGenModelPatcher,
     CommonImageEmbeddingsModelPatcher,
+    D1ExportModel,
+    D1LanguageModelPatcher,
     DBRXModelPatcher,
     DeciLMModelPatcher,
     DeepseekOCR2LMPatcher,
@@ -8206,6 +8209,68 @@ class LFM3OmniOpenVINOConfig(BaseVLMOpenVINOConfig):
         if patcher_cls is None:
             return super().patch_model_for_export(model, model_kwargs)
         return patcher_cls(self, model, model_kwargs)
+
+
+@register_in_tasks_manager("d1", *["feature-extraction"], library_name="transformers")
+class D1OpenVINOConfig(LFM3OmniOpenVINOConfig):
+    """
+    d1 (LiquidAI/d1-2B, LiquidAI/d1-Omni-2B, remote code) is an LFM3-VL or LFM3-Omni checkpoint (model_type `lfm3_vl`
+    or `lfm3_omni`, architectures `["D1Model"]`) that answers named questions at answer slots in one forward: its
+    language model has no KV cache and reads the questions under its set attention, it has no speech output. The
+    audio encoder takes the length of each clip, so that clips padded to a static number of frames can be encoded.
+    """
+
+    _INPUTS = {
+        **LFM3OmniOpenVINOConfig._INPUTS,
+        Lfm3OmniConfigBehavior.LANGUAGE: {
+            "inputs_embeds": {0: "batch_size", 1: "sequence_length"},
+            "attention_mask": {0: "batch_size", 1: "sequence_length"},
+            "question_ids": {0: "batch_size", 1: "sequence_length"},
+            "slot_positions": {0: "num_slots"},
+        },
+        Lfm3OmniConfigBehavior.AUDIO_ENCODER: {
+            "input_features": {0: "batch_size", 2: "num_frames"},
+            "feature_lengths": {0: "batch_size"},
+        },
+    }
+    _OUTPUTS = {
+        **LFM3OmniOpenVINOConfig._OUTPUTS,
+        Lfm3OmniConfigBehavior.LANGUAGE: {
+            "logits": {0: "num_slots"},
+            "hidden_states": {0: "batch_size", 1: "sequence_length"},
+        },
+    }
+    _PATCHERS = {**LFM3OmniOpenVINOConfig._PATCHERS, Lfm3OmniConfigBehavior.LANGUAGE: D1LanguageModelPatcher}
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyLfm3VlInputGenerator, DummyD1InputGenerator)
+
+    def __init__(self, config: "PretrainedConfig", *args, **kwargs):
+        super().__init__(config, *args, **kwargs)
+        behaviors = [
+            Lfm3OmniConfigBehavior.LANGUAGE,
+            Lfm3OmniConfigBehavior.TEXT_EMBEDDINGS,
+            Lfm3OmniConfigBehavior.VISION_EMBEDDINGS,
+        ]
+        # d1 on LFM3-VL has no audio encoder
+        if getattr(config, "audio_encoder_config", None) is not None:
+            behaviors.append(Lfm3OmniConfigBehavior.AUDIO_ENCODER)
+        self.SUPPORTED_BEHAVIORS = [behavior.value for behavior in behaviors]
+
+    def with_behavior(self, behavior: Union[str, Lfm3OmniConfigBehavior]):
+        if Lfm3OmniConfigBehavior(behavior) == Lfm3OmniConfigBehavior.LANGUAGE:
+            return self.__class__(
+                self._orig_config,
+                task=self.task,
+                int_dtype=self.int_dtype,
+                float_dtype=self.float_dtype,
+                behavior=behavior,
+                preprocessors=self._preprocessors,
+            )
+        return super().with_behavior(behavior)
+
+    def get_model_for_behavior(self, model, behavior: Union[str, Lfm3OmniConfigBehavior]):
+        if Lfm3OmniConfigBehavior(behavior) == Lfm3OmniConfigBehavior.TEXT_EMBEDDINGS:
+            return super().get_model_for_behavior(model, behavior)
+        return D1ExportModel(model)
 
 
 @register_in_tasks_manager(

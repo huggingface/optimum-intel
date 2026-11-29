@@ -8516,6 +8516,7 @@ def lfm3_language_model_forward(
     attention_mask,
     cache_params=None,
     output_hidden_states=False,
+    question_ids=None,
 ):
     batch_size, seq_len, _ = inputs_embeds.shape
     dtype = inputs_embeds.dtype
@@ -8547,6 +8548,11 @@ def lfm3_language_model_forward(
     causal = key_positions[None, :] <= query_positions[:, None]
     padding = attention_mask[:, None, None, :].bool()
     full_allowed = causal[None, None] & padding
+    sliding_allowed = full_allowed
+    if question_ids is not None:
+        # d1's set attention: a token sees the state (question id -1), is seen by it and sees its own question
+        query_ids, key_ids = question_ids[:, None, :, None], question_ids[:, None, None, :]
+        full_allowed = ((query_ids < 0) | (key_ids < 0) | (query_ids == key_ids)) & padding
     # torch.finfo(torch.float16).min is used as -inf to stay finite for fully masked (padded) rows in f16 inference
     min_value = torch.finfo(torch.float16).min
     full_mask = torch.zeros_like(full_allowed, dtype=dtype).masked_fill(~full_allowed, min_value)
@@ -8557,7 +8563,7 @@ def lfm3_language_model_forward(
     window_mask = torch.where(out_of_window[None, None], min_value, torch.zeros((), dtype=dtype))
     masks = {
         "full_attention": full_mask,
-        "sliding_attention": torch.where(~full_allowed, min_value, window_mask),
+        "sliding_attention": torch.where(~sliding_allowed, min_value, window_mask),
     }
 
     attention_layer_types = [layer_type for layer_type in lm_config.layer_types if layer_type != "conv"]
@@ -8930,21 +8936,83 @@ class Lfm3OmniLanguageModelPatcher(Lfm3VlNestedLanguageModelPatcher):
     _OUTPUT_HIDDEN_STATES = True
 
 
-# https://huggingface.co/LiquidAI/LFM3-Omni-2B/blob/21d75123f86c1f7ffb4bef1ea202710c4e7ebe67/modeling_lfm3_omni.py#L420
-# Patches `Lfm3OmniEncoder.forward` + projector for one unpadded clip: no `feature_lengths`, window mask in the graph.
-# Needed for a mask that follows the dynamic number of frames and a graph without padding logic.
-def lfm3_omni_audio_encoder_forward(self, input_features):
+class D1ExportModel(nn.Module):
     """
-    Speech encoder + projector of LFM3-Omni for one clip (no padding), see `Lfm3OmniModel.get_audio_features`.
+    The modules of d1 (`D1Model`, remote code) the d1 patchers read, at the same paths. The parts of d1 are traced
+    from it rather than from `D1Model`: tracing reads every attribute of the traced module, and the `engine` property
+    of `D1Model` builds the d1 runtime when read, which makes the graphs of the tracing check differ.
+    """
+
+    def __init__(self, model: "PreTrainedModel"):
+        super().__init__()
+        self.model = model.model
+        self.lm_head = model.lm_head
+        self.config = model.config
+
+
+class D1LanguageModelPatcher(_Lfm3BasePatcher):
+    """
+    Patches the LFM3 language model of d1 (`D1Model`, remote code), an LFM3-VL or LFM3-Omni checkpoint that answers
+    named questions at answer slots in one forward. It takes `inputs_embeds` with already merged multimodal features,
+    the question of every token (`question_ids`, -1 on the state and the padding) and the flat positions
+    `batch_index * sequence_length + position` of the answer slots (`slot_positions`), and returns the logits at the
+    slots and the final hidden states, from which the d1 runtime reads its pointer answers.
+    """
+
+    def __init__(
+        self,
+        config: "OpenVINOConfig",
+        model: "PreTrainedModel",
+        model_kwargs: Optional[Dict[str, Any]] = None,
+    ):
+        super().__init__(config, model, model_kwargs)
+        lm_config = _lfm3_lm_config(model.config.text_config)
+        language_model = model.model.language_model
+
+        def patched_forward(
+            inputs_embeds: torch.FloatTensor,
+            attention_mask: torch.LongTensor,
+            question_ids: torch.LongTensor,
+            slot_positions: torch.LongTensor,
+        ):
+            # the LM head at the slots only: (batch_size, sequence_length, vocab_size) logits would not fit long rows
+            def slot_lm_head(hidden_states):
+                return self._model.lm_head(hidden_states.reshape(-1, lm_config.hidden_size)[slot_positions])
+
+            logits, _, hidden_states = lfm3_language_model_forward(
+                lm_config,
+                language_model.layers,
+                language_model.embedding_norm,
+                slot_lm_head,
+                inputs_embeds,
+                attention_mask,
+                output_hidden_states=True,
+                question_ids=question_ids,
+            )
+            return {"logits": logits, "hidden_states": hidden_states}
+
+        self._set_patched_forward(patched_forward)
+
+
+# https://huggingface.co/LiquidAI/LFM3-Omni-2B/blob/21d75123f86c1f7ffb4bef1ea202710c4e7ebe67/modeling_lfm3_omni.py#L420
+# Patches `Lfm3OmniEncoder.forward` + projector for one clip: window mask in the graph, `feature_lengths` optional.
+# Needed for a mask that follows the dynamic number of frames and a graph without padding logic unless asked for.
+def lfm3_omni_audio_encoder_forward(self, input_features, feature_lengths=None):
+    """
+    Speech encoder + projector of LFM3-Omni for one clip, see `Lfm3OmniModel.get_audio_features`.
 
     Args:
         input_features (`torch.FloatTensor` of shape `(batch_size, num_mel_bins, num_frames)`): log-mel features.
+        feature_lengths (`torch.LongTensor` of shape `(batch_size,)`, *optional*):
+            The number of frames of each clip; the downsampler zeroes the frames past it, so a padded clip gives the
+            rows of the unpadded one.
     Returns:
         `torch.FloatTensor` of shape `(batch_size, ceil(num_frames / 8), text_hidden_size)`.
     """
     encoder = self.model.audio_encoder
     lfm = encoder.lfm
-    hidden_states = encoder.downsample(input_features.to(encoder.downsample.conv_in.weight.dtype)).transpose(1, 2)
+    features = input_features.to(encoder.downsample.conv_in.weight.dtype)
+    hidden_states = encoder.downsample(features, feature_lengths).transpose(1, 2)
     seq_len = hidden_states.shape[1]
     # causal attention limited to a window of `sliding_window` positions, the conv layers get no mask
     positions = torch.arange(seq_len)
