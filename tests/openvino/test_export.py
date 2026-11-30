@@ -141,6 +141,7 @@ class ExportModelTest(unittest.TestCase):
         "lfm3": OVModelForCausalLM,
         "lfm3_vl": OVModelForVisualCausalLM,
         "lfm3_omni": OVModelForVisualCausalLM,
+        "lfm3_audio": OVModelForVisualCausalLM,
         "qwen3_asr": OVModelForSpeechSeq2Seq,
         "fun_asr": OVModelForSpeechSeq2Seq,
         "sense_voice": OVModelForSpeechSeq2Seq,
@@ -274,6 +275,11 @@ class ExportModelTest(unittest.TestCase):
             # rotary embedding. The CLI export backfills it; mirror that here for the direct model load.
             loading_kwargs["config"] = _ensure_qwen3_omni_rope_scaling(AutoConfig.from_pretrained(model_name))
             model = Qwen3OmniMoeForConditionalGeneration.from_pretrained(model_name, **loading_kwargs)
+        elif model_type == "lfm3_audio":
+            # the LFM3-Audio remote code registers AutoModelForMultimodalLM only
+            from transformers import AutoModelForMultimodalLM
+
+            model = AutoModelForMultimodalLM.from_pretrained(model_name, **loading_kwargs)
         else:
             model = auto_model.auto_model_class.from_pretrained(model_name, **loading_kwargs)
 
