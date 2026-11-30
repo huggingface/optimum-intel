@@ -2148,21 +2148,23 @@ def _quantization_config_from_dict(config_dict: Dict[str, Any]) -> OVQuantizatio
         return OVQuantizationConfig.from_dict(config_dict)
 
     # Try to create instances of both configs and check which one is valid
+    # `except ... as e` unbinds `e` when the block ends, so keep the errors for the message below
+    wq_error = fq_error = None
     try:
         wq_config = OVWeightQuantizationConfig.from_dict(config_dict)
-    except ValueError as wc_exception:  # noqa: F841
-        wq_config = None
+    except ValueError as e:
+        wq_config, wq_error = None, e
     try:
         fq_config = OVQuantizationConfig.from_dict(config_dict)
-    except ValueError as fq_exception:  # noqa: F841
-        fq_config = None
+    except ValueError as e:
+        fq_config, fq_error = None, e
     if (wq_config is None) != (fq_config is None):
         return wq_config or fq_config
     if wq_config is None and fq_config is None:
         raise ValueError(
             "The provided configuration dictionary does not match the expected structure for either "
             "OVWeightQuantizationConfig or OVQuantizationConfig. "
-            f"Exceptions encountered: {wc_exception} \n {fq_exception}"  # noqa: F821
+            f"Exceptions encountered: {wq_error} \n {fq_error}"
         )
 
     # Try to determine the type of config based on the `weight_only` parameter
