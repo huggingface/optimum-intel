@@ -1860,6 +1860,7 @@ class OVCLIExportTestCase(unittest.TestCase):
 
     @parameterized.expand(
         [(model_type, weight_format) for model_type in ("d1", "d1_omni") for weight_format in ("fp16", "int8")]
+        + [("d1", "int4 --group-size 16 --ratio 0.8")]
     )
     @unittest.skipUnless(is_model_type_transformers_compatible("d1"), "unsupported transformers version")
     def test_exporters_cli_d1(self, model_type, weight_format):
@@ -1891,8 +1892,11 @@ class OVCLIExportTestCase(unittest.TestCase):
                     sorted(path.name for path in Path(tmpdir).glob("openvino_*tokenizer.xml")),
                     ["openvino_detokenizer.xml", "openvino_tokenizer.xml"],
                 )
-            if weight_format == "int8":
-                expected = {name: {"int8": num_int8} for name, num_int8 in expected_int8.items()}
-            else:
+            if weight_format == "fp16":
                 expected = {name: {} for name in expected_int8}
+            else:
+                expected = {name: {"int8": num_int8} for name, num_int8 in expected_int8.items()}
+            if weight_format.startswith("int4"):
+                # only the language model takes the requested format, the other IRs stay int8 as for VLMs
+                expected["language_model"] = {"int8": 32, "int4": 66}
             check_compression_state_per_model(self, ov_models, expected, check_kv_cache_precision=False)

@@ -258,6 +258,16 @@ _NATIVE_DRAFT_MODEL_CLASSES = {
 D1_ARCHITECTURE = "D1Model"
 
 
+def _d1_quantization_config(quantization_config):
+    from optimum.intel.openvino.configuration import OVConfig, OVWeightQuantizationConfig
+
+    # without an OpenVINO model class only data-free weight compression can run on the d1 IRs
+    quantization_config = OVConfig(quantization_config=quantization_config).quantization_config
+    if not isinstance(quantization_config, OVWeightQuantizationConfig) or quantization_config.dataset:
+        raise ValueError("d1 supports data-free weight-only quantization (`--weight-format`) only")
+    return quantization_config
+
+
 def load_native_draft_model(architecture: str, model_name_or_path: str, **kwargs):
     from optimum.exporters.openvino import model_patcher
 
@@ -490,6 +500,8 @@ def main_export(
             d1_attention = getattr(config, "d1_attention", None)
             if d1_attention != "set":
                 raise ValueError(f"d1 export supports `d1_attention` 'set' only, got {d1_attention!r}")
+            if ov_config is not None and ov_config.quantization_config:
+                _d1_quantization_config(ov_config.quantization_config)
             config.export_model_type = model_type = "d1"
             loading_kwargs["config"] = config
 
@@ -949,9 +961,7 @@ def _main_quantize(
 
         if config_architecture(config) == D1_ARCHITECTURE:
             # d1 has no OpenVINO model class to load the export with, so its IRs get the VLM configs here
-            quantization_config = OVConfig(quantization_config=quantization_config).quantization_config
-            if not isinstance(quantization_config, OVWeightQuantizationConfig) or quantization_config.dataset:
-                raise ValueError("d1 supports data-free weight-only quantization (`--weight-format`) only")
+            quantization_config = _d1_quantization_config(quantization_config)
             language_model = "openvino_language_model.xml"
             other_parts = sorted(path.name for path in Path(output).glob("openvino_*_model.xml"))
             other_parts.remove(language_model)

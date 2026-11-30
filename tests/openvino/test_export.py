@@ -15,6 +15,7 @@
 
 import importlib
 import json
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -80,6 +81,7 @@ from optimum.intel import (
     OVStableDiffusionXLPipeline,
     OVZImagePipeline,
 )
+from optimum.intel.openvino.configuration import OVConfig, OVQuantizationConfig, OVWeightQuantizationConfig
 from optimum.intel.openvino.modeling_base import OVBaseModel
 from optimum.intel.openvino.modeling_visual_language import MODEL_TYPE_TO_CLS_MAPPING
 from optimum.intel.openvino.utils import TemporaryDirectory
@@ -476,13 +478,25 @@ class ExportModelTest(unittest.TestCase):
                 model_path = Path(tmpdir) / f"openvino_{behavior.value}_model.xml"
                 self.assertTrue(model_path.exists(), f"Missing {behavior.value}_model for task={task}")
 
-    @parameterized.expand(["d1", "d1_omni"])
-    @unittest.skipUnless(is_model_type_transformers_compatible("d1"), "unsupported transformers version")
-    def test_d1_export(self, model_type):
-        # the d1 remote code registers its LFM3 configs with transformers, the LFM3 tests run later must not get them
+    def _keep_registered_configs(self):
+        # the d1 remote code registers its LFM3 configs with transformers, the LFM3 tests run later must not get them;
+        # its modules go too, so the next d1 load imports them and registers the configs again
         registered_configs = patch.dict(CONFIG_MAPPING._extra_content)
         registered_configs.start()
         self.addCleanup(registered_configs.stop)
+        modules = set(sys.modules)
+
+        def drop_remote_modules():
+            for name in set(sys.modules) - modules:
+                if name.startswith("transformers_modules"):
+                    del sys.modules[name]
+
+        self.addCleanup(drop_remote_modules)
+
+    @parameterized.expand(["d1", "d1_omni"])
+    @unittest.skipUnless(is_model_type_transformers_compatible("d1"), "unsupported transformers version")
+    def test_d1_export(self, model_type):
+        self._keep_registered_configs()
         model_name = MODEL_NAMES[model_type]
         model = AutoModel.from_pretrained(model_name, trust_remote_code=True, dtype=torch.float32).eval()
         # the set attention of the remote code, the reference of the exported language model
@@ -524,18 +538,48 @@ class ExportModelTest(unittest.TestCase):
             torch.testing.assert_close(ov_hidden_states[real], hidden_states[real], rtol=1e-4, atol=1e-4)
 
             if model_type == "d1_omni":
+                # a clip padded with noise to a static length must give the rows of the unpadded clip
                 num_frames, feature_lengths = 64, torch.tensor([37])
                 input_features = torch.randn(1, model.config.audio_encoder_config.num_mel_bins, num_frames)
-                input_features[..., feature_lengths[0] :] = 0
                 with torch.no_grad():
-                    encoded, encoded_lengths = model.model.audio_encoder(input_features, feature_lengths)
-                    audio_features = model.model.audio_projector(encoded)[:, : encoded_lengths[0]]
+                    encoded, _ = model.model.audio_encoder(input_features[..., : feature_lengths[0]], feature_lengths)
+                    audio_features = model.model.audio_projector(encoded)
                 ov_audio_features = ov_models["openvino_audio_encoder_model.xml"](
                     {"input_features": input_features.numpy(), "feature_lengths": feature_lengths.numpy()}
                 )[0]
-                torch.testing.assert_close(
-                    torch.from_numpy(ov_audio_features)[:, : encoded_lengths[0]], audio_features, rtol=1e-4, atol=1e-4
-                )
+                ov_audio_features = torch.from_numpy(ov_audio_features)[:, : audio_features.shape[1]]
+                # the tiny encoder's outputs are below 1e-4, so compare them relative to their largest value
+                scale = audio_features.abs().max()
+                torch.testing.assert_close(ov_audio_features / scale, audio_features / scale, rtol=1e-4, atol=1e-4)
+
+    @unittest.skipUnless(is_model_type_transformers_compatible("d1"), "unsupported transformers version")
+    def test_d1_export_rejects_unsupported_options(self):
+        self._keep_registered_configs()
+        model_name = MODEL_NAMES["d1"]
+        load_config = AutoConfig.from_pretrained
+
+        def causal_config(*args, **kwargs):
+            config = load_config(*args, **kwargs)
+            config.d1_attention = "causal"
+            return config
+
+        with TemporaryDirectory() as tmpdir:
+            with patch.object(AutoConfig, "from_pretrained", side_effect=causal_config):
+                with self.assertRaisesRegex(ValueError, "d1_attention"):
+                    main_export(model_name, tmpdir, trust_remote_code=True)
+            # main_export rejects them before the model loads, not after the export
+            for quantization_config in (
+                OVWeightQuantizationConfig(bits=4, dataset="wikitext2"),
+                OVQuantizationConfig(dataset="wikitext2"),
+            ):
+                with self.assertRaisesRegex(ValueError, "data-free weight-only"):
+                    main_export(
+                        model_name,
+                        tmpdir,
+                        trust_remote_code=True,
+                        ov_config=OVConfig(quantization_config=quantization_config),
+                    )
+            self.assertEqual(list(Path(tmpdir).iterdir()), [])
 
     def test_compare_openvino_onnx_supported_architectures(self):
         onnx_architectures = set()
