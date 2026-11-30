@@ -82,6 +82,19 @@ jobs:
           pytest tests/openvino/${{ matrix.test-pattern }} -k qwen3_5_compressed_tensors --durations=0
           uv pip uninstall compressed-tensors
 
+      - name: MiniCPM-V-4.7 Validation
+        run: |
+          uv pip install "transformers>=5.18,<5.24"
+          pytest tests/openvino/${{ matrix.test-pattern }} -k "minicpmv4_7" --durations=0
+
+      # test_quantization, test_cb_compatible and test_dflash are not matched by the matrix test-pattern glob, so run
+      # them explicitly and only once (the export job).
+      - name: MiniCPM-V-4.7 Quantization, Continuous Batching and DFlash Validation
+        if: ${{ matrix.test-pattern == '*export*' }}
+        run: |
+          uv pip install "transformers>=5.18,<5.24"
+          pytest tests/openvino/test_quantization.py tests/openvino/test_cb_compatible.py tests/openvino/test_dflash.py -k "minicpmv4_7" --durations=0
+
       - name: Scoped Config Validation with NNCF develop
         if: ${{ matrix.test-pattern != '*dflash*' && matrix.test-pattern != '*cb_compatible*' }}
         run: |
@@ -93,4 +106,5 @@ jobs:
       - name: DSpark Export and GenAI Speculative Decoding Validation
         if: ${{ matrix.test-pattern == '*export*' }}
         run: |
+          uv pip install "transformers>=5.18,<5.24"
           pytest tests/openvino/test_exporters_cli.py tests/openvino/test_dflash.py tests/openvino/test_genai.py -k dspark --durations=0
