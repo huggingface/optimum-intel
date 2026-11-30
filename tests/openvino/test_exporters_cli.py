@@ -90,6 +90,7 @@ from optimum.intel.openvino.utils import (
 from optimum.intel.utils.import_utils import (
     compare_versions,
     is_compressed_tensors_available,
+    is_datasets_version,
     is_diffusers_version,
     is_openvino_tokenizers_available,
     is_openvino_version,
@@ -936,7 +937,10 @@ class OVCLIExportTestCase(unittest.TestCase):
             "minicpm_ocr",
             "int4 --group-size 8 --ratio 0.8 --dataset textvqa --num-samples 1 --awq --scale-estimation",
             {
-                "lm_model": {"int8": 28, "int4": 42},
+                # The calibration sample selected from the shuffled streaming dataset depends on the datasets version
+                "lm_model": (
+                    {"int8": 30, "int4": 40} if is_datasets_version(">=", "5.1") else {"int8": 32, "int4": 38}
+                ),
                 "text_embeddings_model": {"int8": 1},
                 "vision_embeddings_model": {"int8": 22},
             },
