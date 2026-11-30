@@ -504,7 +504,7 @@ class Gemma4DummyPastKeyValuesGenerator(DummyPastKeyValuesGenerator):
                 past_seq_len = self.sliding_window
                 if self.model_type == "gemma3n_text":
                     past_seq_len = self.sequence_length
-                elif self.model_type in {"gemma4_text", "gemma4_assistant"}:
+                elif self.model_type == "gemma4_text":
                     past_seq_len = min(self.sequence_length, self.sliding_window)
                 shape = (
                     self.batch_size,
@@ -638,20 +638,9 @@ class DummyGemma4AudioInputGenerator(DummyInputGenerator):
 
 
 class Gemma4AssistantDummyInputGenerator(DummyInputGenerator):
-    """Dummy input generator for ``Gemma4AssistantForCausalLM`` OpenVINO export.
-
-    Produces flat tensors for:
-      * ``inputs_embeds``: (B, S, 2 * backbone_hidden_size) — the concatenated
-        backbone hidden states fed by ``SinglePositionMultiTokenCandidateGenerator``.
-      * ``position_ids``: (B, S)
-      * ``attention_mask``: (B, S) — kv-length attention mask (target's
-        prompt mask); equals query length in the dummy inputs so q/kv share
-        a single ``sequence_length`` axis during tracing.  At runtime
-        OpenVINO's dynamic axes let it grow independently.
-      * ``full_attention_key``/``full_attention_value``: shared KV from the
-        target's last full-attention layer, shape (B, num_kv_heads, S, global_head_dim).
-      * ``sliding_attention_key``/``sliding_attention_value``: shared KV from
-        the target's last sliding-attention layer, shape (B, num_kv_heads, S, head_dim).
+    """
+    Generates dummy inputs for the Gemma4 MTP assistant. The assistant has no KV cache of its own: it consumes the
+    key/value states of the last full-attention and sliding-attention layers of the target model.
     """
 
     SUPPORTED_INPUT_NAMES = (
@@ -667,7 +656,7 @@ class Gemma4AssistantDummyInputGenerator(DummyInputGenerator):
     def __init__(
         self,
         task: str,
-        normalized_config: NormalizedConfig,
+        normalized_config: NormalizedTextConfig,
         batch_size: int = DEFAULT_DUMMY_SHAPES["batch_size"],
         sequence_length: int = DEFAULT_DUMMY_SHAPES["sequence_length"],
         **kwargs,
@@ -675,18 +664,28 @@ class Gemma4AssistantDummyInputGenerator(DummyInputGenerator):
         self.task = task
         self.batch_size = batch_size
         self.sequence_length = sequence_length
-        cfg = normalized_config.config
-        text_cfg = cfg.text_config if hasattr(cfg, "text_config") else cfg
-        self.backbone_hidden_size = (
-            getattr(cfg, "backbone_hidden_size", None) or text_cfg.hidden_size
+        config = normalized_config.config
+        text_config = config.get_text_config()
+        layer_types = text_config.layer_types
+        # inputs_embeds is a concatenation of the target token embedding and the target last hidden state
+        backbone_hidden_size = getattr(config, "backbone_hidden_size", None) or text_config.hidden_size
+        self.inputs_embeds_size = 2 * backbone_hidden_size
+        self.num_key_value_heads = _get_config_attr_for_layer_type(
+            text_config, layer_types, "sliding_attention", "num_key_value_heads"
         )
-        self.num_key_value_heads = text_cfg.num_key_value_heads
-        self.head_dim = text_cfg.head_dim
-        self.global_head_dim = getattr(text_cfg, "global_head_dim", self.head_dim)
+        self.head_dim = _get_config_attr_for_layer_type(text_config, layer_types, "sliding_attention", "head_dim")
+        self.global_head_dim = _get_config_attr_for_layer_type(
+            text_config, layer_types, "full_attention", "global_head_dim"
+        ) or _get_config_attr_for_layer_type(text_config, layer_types, "full_attention", "head_dim", self.head_dim)
+        self.num_global_key_value_heads = _get_config_attr_for_layer_type(
+            text_config, layer_types, "full_attention", "num_global_key_value_heads"
+        ) or _get_config_attr_for_layer_type(
+            text_config, layer_types, "full_attention", "num_key_value_heads", self.num_key_value_heads
+        )
 
     def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
         if input_name == "inputs_embeds":
-            shape = (self.batch_size, self.sequence_length, 2 * self.backbone_hidden_size)
+            shape = (self.batch_size, self.sequence_length, self.inputs_embeds_size)
             return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
         if input_name == "position_ids":
             shape = (self.batch_size, self.sequence_length)
@@ -697,7 +696,7 @@ class Gemma4AssistantDummyInputGenerator(DummyInputGenerator):
             shape = (self.batch_size, self.sequence_length)
             return self.random_int_tensor(shape, max_value=2, framework=framework, dtype=int_dtype)
         if input_name in ("full_attention_key", "full_attention_value"):
-            shape = (self.batch_size, self.num_key_value_heads, self.sequence_length, self.global_head_dim)
+            shape = (self.batch_size, self.num_global_key_value_heads, self.sequence_length, self.global_head_dim)
             return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
         if input_name in ("sliding_attention_key", "sliding_attention_value"):
             shape = (self.batch_size, self.num_key_value_heads, self.sequence_length, self.head_dim)
