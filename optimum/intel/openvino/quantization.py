@@ -334,6 +334,7 @@ class OVCalibrationDatasetBuilder:
                     dataset_metadata["id"],
                     dataset_split=dataset_metadata["split"],
                     streaming=dataset_metadata["streaming"],
+                    revision=dataset_metadata.get("revision", None),
                 )
             else:
                 raise Exception
