@@ -82,12 +82,7 @@ from .modeling import (
 )
 from .modeling_decoder import OVModelForCausalLM
 from .modeling_dflash import OVAssistantForCausalLM
-from .modeling_gemma4_mtp import (
-    Gemma4AssistantOVForCausalLM,
-    OVAssistantForCausalLM,
-)
-# lazy via module __getattr__ — must be reachable as attributes of this package
-from .modeling_gemma4_mtp import Gemma4OVForCausalLM, OVGemma4ForCausalLM  # noqa: F401
+from .modeling_gemma4_mtp import OVGemma4AssistantForCausalLM
 from .modeling_open_clip import (
     OVModelOpenCLIPForZeroShotImageClassification,
     OVModelOpenCLIPText,
