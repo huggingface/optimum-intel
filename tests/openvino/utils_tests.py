@@ -64,6 +64,8 @@ HUB_MODEL_NAMES = {
     "chatglm4": "optimum-intel-internal-testing/tiny-random-chatglm4",
     "codegen": "optimum-intel-internal-testing/tiny-random-CodeGenForCausalLM",
     "codegen2": "optimum-intel-internal-testing/tiny-random-codegen2",
+    "d1": "optimum-intel-internal-testing/tiny-random-d1",
+    "d1_omni": "optimum-intel-internal-testing/tiny-random-d1-omni",
     "data2vec-text": "optimum-intel-internal-testing/tiny-random-Data2VecTextModel",
     "data2vec-vision": "optimum-intel-internal-testing/tiny-random-Data2VecVisionModel",
     "data2vec-audio": "optimum-intel-internal-testing/tiny-random-Data2VecAudioModel",
@@ -661,6 +663,17 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
         "depth_decoder_model": 29,
         "audio_decoder_model": 59,
     },
+    "d1": {
+        "language_model": 98,
+        "text_embeddings_model": 1,
+        "vision_embeddings_model": 29,
+    },
+    "d1_omni": {
+        "language_model": 98,
+        "text_embeddings_model": 1,
+        "vision_embeddings_model": 29,
+        "audio_encoder_model": 34,
+    },
     "hunyuan_v1_dense": {"model": 32},
     "qwen3_eagle3": {"model": 20},
     "qwen3_dflash": {"model": 30},
@@ -746,10 +759,12 @@ REMOTE_CODE_MODELS = (
     "maira2",
     "phi4mm",
     "gemma3n",
-    # LFM3 / LFM3-VL / LFM3-Omni are available as remote code only
+    # LFM3 / LFM3-VL / LFM3-Omni and d1 are available as remote code only
     "lfm3",
     "lfm3_vl",
     "lfm3_omni",
+    "d1",
+    "d1_omni",
 )
 
 if is_transformers_version("<", "5"):
@@ -1055,6 +1070,7 @@ TEST_NAME_TO_MODEL_TYPE = {
     "baichuan2-13b": "baichuan",
     "chatglm4": "chatglm",
     "codegen2": "codegen",
+    "d1_omni": "d1",
     "falcon-40b": "falcon",
     "gemma4_dflash": "qwen3",
     "gemma4_moe": "gemma4",
