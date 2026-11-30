@@ -2684,6 +2684,21 @@ class OVQuantizationConfigTest(unittest.TestCase):
             loaded_ov_config = OVConfig.from_pretrained(tmp_dir, device=OPENVINO_DEVICE)
             self.compare_objects(ov_config.quantization_config, loaded_ov_config.quantization_config)
 
+    def test_pipeline_config_default_config_serialization(self):
+        default_config = OVWeightQuantizationConfig(bits=4, sym=True, group_size=16, ratio=0.5)
+        quantization_config = OVPipelineQuantizationConfig(
+            quantization_configs={"lm_model": OVWeightQuantizationConfig(bits=8)}, default_config=default_config
+        )
+        self.assertEqual(quantization_config.to_dict()["default_config"], default_config.to_dict())
+
+        ov_config = OVConfig(quantization_config=quantization_config)
+        with TemporaryDirectory() as tmp_dir:
+            ov_config.save_pretrained(tmp_dir)
+            loaded_ov_config = OVConfig.from_pretrained(tmp_dir, device=OPENVINO_DEVICE)
+        loaded_config = loaded_ov_config.quantization_config
+        self.assertEqual(loaded_config.default_config.to_dict(), default_config.to_dict())
+        self.assertEqual(loaded_config.to_dict(), quantization_config.to_dict())
+
     @unittest.skipIf(is_nncf_version("<", "3.5.0.dev0"), "NNCF version does not support scoped configs")
     def test_config_serialization_with_scoped_configs(self):
         quantization_config = OVWeightQuantizationConfig(
