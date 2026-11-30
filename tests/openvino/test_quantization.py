@@ -20,6 +20,7 @@ import inspect
 import itertools
 import json
 import logging
+import os
 import unittest
 from collections import defaultdict
 from collections.abc import Iterable
@@ -87,6 +88,7 @@ from optimum.intel.openvino.configuration import (
     _MiniCPMOCRQuantizationConfig,
 )
 from optimum.intel.openvino.modeling_visual_language import _OVNanoLlavaForCausalLM
+from optimum.intel.openvino.modeling_base import OVBaseModel
 from optimum.intel.openvino.utils import TemporaryDirectory
 from copy import deepcopy
 
@@ -2447,7 +2449,8 @@ class OVQuantizationConfigTest(unittest.TestCase):
                         weight_quantization_config=OVWeightQuantizationConfig(bits=4, dtype="cb4"),
                         full_quantization_config=OVQuantizationConfig(dtype="f8e4m3", dataset="wikitext2"),
                     ),
-                }
+                },
+                default_config=OVWeightQuantizationConfig(bits=4, sym=True, group_size=16, ratio=0.5),
             ),
         ),
         (
@@ -2682,22 +2685,22 @@ class OVQuantizationConfigTest(unittest.TestCase):
         with TemporaryDirectory() as tmp_dir:
             ov_config.save_pretrained(tmp_dir)
             loaded_ov_config = OVConfig.from_pretrained(tmp_dir, device=OPENVINO_DEVICE)
-            self.compare_objects(ov_config.quantization_config, loaded_ov_config.quantization_config)
+            self.assertTrue(self.compare_objects(ov_config.quantization_config, loaded_ov_config.quantization_config))
 
-    def test_pipeline_config_default_config_serialization(self):
-        default_config = OVWeightQuantizationConfig(bits=4, sym=True, group_size=16, ratio=0.5)
+    def test_pipeline_config_custom_dataset_is_not_saved(self):
         quantization_config = OVPipelineQuantizationConfig(
-            quantization_configs={"lm_model": OVWeightQuantizationConfig(bits=8)}, default_config=default_config
+            quantization_configs={"lm_model": OVWeightQuantizationConfig(bits=8, dataset=["another text"])},
+            default_config=OVWeightQuantizationConfig(bits=4, dataset=["a calibration text"], tokenizer="tok"),
         )
-        self.assertEqual(quantization_config.to_dict()["default_config"], default_config.to_dict())
-
-        ov_config = OVConfig(quantization_config=quantization_config)
+        model = OVBaseModel.__new__(OVBaseModel)
+        model._openvino_config = OVConfig(quantization_config=quantization_config)
         with TemporaryDirectory() as tmp_dir:
-            ov_config.save_pretrained(tmp_dir)
-            loaded_ov_config = OVConfig.from_pretrained(tmp_dir, device=OPENVINO_DEVICE)
-        loaded_config = loaded_ov_config.quantization_config
-        self.assertEqual(loaded_config.default_config.to_dict(), default_config.to_dict())
-        self.assertEqual(loaded_config.to_dict(), quantization_config.to_dict())
+            model._save_openvino_config(tmp_dir)
+            with open(os.path.join(tmp_dir, OVConfig.CONFIG_NAME)) as f:
+                saved = json.load(f)
+        self.assertIsNone(saved["quantization_config"]["default_config"]["dataset"])
+        self.assertIsNone(saved["quantization_config"]["quantization_configs"]["lm_model"]["dataset"])
+        self.assertNotIn("calibration text", json.dumps(saved))
 
     @unittest.skipIf(is_nncf_version("<", "3.5.0.dev0"), "NNCF version does not support scoped configs")
     def test_config_serialization_with_scoped_configs(self):
@@ -2832,8 +2835,9 @@ class OVQuantizationConfigTest(unittest.TestCase):
 
     @staticmethod
     def compare_objects(o1, o2) -> bool:
-        if dataclasses.is_dataclass(o1) and dataclasses.is_dataclass(o2):
+        if dataclasses.is_dataclass(o1):
             o1 = o1.__dict__
+        if dataclasses.is_dataclass(o2):
             o2 = o2.__dict__
         if isinstance(o1, dict) and isinstance(o2, dict):
             for k in set(o1.keys()) | set(o2.keys()):
