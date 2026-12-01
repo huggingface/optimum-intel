@@ -11,13 +11,10 @@
 #  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
-import json
 import os
-import tempfile
 import time
 import unittest
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Dict, Optional
 
 import numpy as np
@@ -28,120 +25,6 @@ from huggingface_hub import constants, scan_cache_dir
 import optimum.exporters.openvino  # noqa: F401 (registers OpenVINO export configs in TasksManager)
 from optimum.exporters.tasks import TasksManager
 from optimum.intel.utils.import_utils import is_transformers_version
-
-
-def _create_tiny_kokoro_model():
-    """Generate a tiny random Kokoro TTS model for testing and return its local path.
-
-    Falls back to the original Hub id if the `kokoro` package is not installed.
-    Result is cached on disk under the system temp dir, so subsequent calls are cheap.
-    """
-    output_dir = Path(tempfile.gettempdir()) / "optimum_intel_tiny_random_kokoro"
-    config_file = output_dir / "config.json"
-    weights_file = output_dir / "tiny-kokoro-random.pth"
-    voice_file = output_dir / "voices" / "tiny_voice.pt"
-    if config_file.exists() and weights_file.exists() and voice_file.exists():
-        return str(output_dir)
-
-    from kokoro.istftnet import Decoder
-    from kokoro.modules import CustomAlbert, ProsodyPredictor, TextEncoder
-    from transformers import AlbertConfig
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    symbols = (
-        ";:,.!?-—()'\"/ "
-        "0123456789"
-        "abcdefghijklmnopqrstuvwxyz"
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-        "əɚɝɪʊʌæɑɔɛɜɒɹɾθðŋʃʒʤʧˈˌ"
-        "àáâãäåèéêëìíîïòóôõöùúûüýÿ"
-    )
-    deduped = []
-    seen = set()
-    for ch in symbols:
-        if ch not in seen:
-            deduped.append(ch)
-            seen.add(ch)
-        if len(deduped) >= 177:
-            break
-    vocab = {ch: i + 1 for i, ch in enumerate(deduped)}
-
-    config = {
-        "model_type": "kokoro",
-        "export_model_type": "kokoro",
-        "hidden_dim": 512,
-        "style_dim": 128,
-        "n_token": 178,
-        "n_layer": 1,
-        "dim_in": 512,
-        "n_mels": 80,
-        "max_dur": 50,
-        "dropout": 0.2,
-        "text_encoder_kernel_size": 3,
-        "plbert": {
-            "hidden_size": 128,
-            "num_attention_heads": 2,
-            "intermediate_size": 256,
-            "max_position_embeddings": 512,
-            "num_hidden_layers": 2,
-            "dropout": 0.1,
-        },
-        "istftnet": {
-            "upsample_kernel_sizes": [20, 12],
-            "upsample_rates": [10, 6],
-            "gen_istft_hop_size": 5,
-            "gen_istft_n_fft": 20,
-            "resblock_dilation_sizes": [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
-            "resblock_kernel_sizes": [3, 7, 11],
-            "upsample_initial_channel": 512,
-        },
-        "vocab": vocab,
-        "multispeaker": True,
-        "max_conv_dim": 512,
-    }
-
-    with open(config_file, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
-
-    bert = CustomAlbert(AlbertConfig(vocab_size=config["n_token"], **config["plbert"]))
-    bert_encoder = torch.nn.Linear(config["plbert"]["hidden_size"], config["hidden_dim"])
-    predictor = ProsodyPredictor(
-        style_dim=config["style_dim"],
-        d_hid=config["hidden_dim"],
-        nlayers=config["n_layer"],
-        max_dur=config["max_dur"],
-        dropout=config["dropout"],
-    )
-    text_encoder = TextEncoder(
-        channels=config["hidden_dim"],
-        kernel_size=config["text_encoder_kernel_size"],
-        depth=config["n_layer"],
-        n_symbols=config["n_token"],
-    )
-    decoder = Decoder(
-        dim_in=config["hidden_dim"],
-        style_dim=config["style_dim"],
-        dim_out=config["n_mels"],
-        **config["istftnet"],
-    )
-
-    torch.save(
-        {
-            "bert": bert.state_dict(),
-            "bert_encoder": bert_encoder.state_dict(),
-            "predictor": predictor.state_dict(),
-            "text_encoder": text_encoder.state_dict(),
-            "decoder": decoder.state_dict(),
-        },
-        weights_file,
-    )
-
-    voices_dir = output_dir / "voices"
-    voices_dir.mkdir(parents=True, exist_ok=True)
-    torch.save(torch.randn(256, dtype=torch.float32), voice_file)
-
-    return str(output_dir)
 
 
 SEED = 42
@@ -201,6 +84,7 @@ HUB_MODEL_NAMES = {
     "detr": "optimum-intel-internal-testing/tiny-random-DetrModel",
     "electra": "optimum-intel-internal-testing/tiny-random-electra",
     "esm": "optimum-intel-internal-testing/tiny-random-EsmModel",
+    "eurobert": "optimum-intel-internal-testing/tiny-random-EuroBertModel",
     "exaone": "optimum-intel-internal-testing/tiny-random-exaone",
     "exaone4": "optimum-intel-internal-testing/tiny-random-exaone4",
     "gemma": "optimum-intel-internal-testing/tiny-random-GemmaForCausalLM",
@@ -242,10 +126,13 @@ HUB_MODEL_NAMES = {
     "internlm2": "optimum-intel-internal-testing/tiny-random-internlm2",
     "internvl_chat": "optimum-intel-internal-testing/tiny-random-internvl2",
     "jais": "optimum-intel-internal-testing/tiny-random-jais",
-    "kokoro": _create_tiny_kokoro_model(),
+    "kokoro": "optimum-intel-internal-testing/tiny-random-kokoro",
     "levit": "optimum-intel-internal-testing/tiny-random-LevitModel",
     "lfm2": "optimum-intel-internal-testing/tiny-random-lfm2",
     "lfm2_moe": "optimum-intel-internal-testing/tiny-random-lfm2-moe",
+    "lfm3": "optimum-intel-internal-testing/tiny-random-lfm3",
+    "lfm3_vl": "optimum-intel-internal-testing/tiny-random-lfm3-vl",
+    "lfm3_omni": "optimum-intel-internal-testing/tiny-random-lfm3-omni",
     "longt5": "optimum-intel-internal-testing/tiny-random-longt5",
     "llama": "optimum-intel-internal-testing/tiny-random-LlamaForCausalLM",
     "llama_awq": "optimum-intel-internal-testing/tiny-random-LlamaForCausalLM",
@@ -268,6 +155,7 @@ HUB_MODEL_NAMES = {
     "minicpm3": "optimum-intel-internal-testing/tiny-random-minicpm3",
     "minicpmv": "optimum-intel-internal-testing/tiny-random-minicpmv-2_6",
     "minicpmv4_7": "optimum-intel-internal-testing/tiny-random-minicpmv47",
+    "minicpmv4_7_dspark": "optimum-intel-internal-testing/tiny-random-minicpmv47-dspark",
     "minicpm_ocr": "optimum-intel-internal-testing/tiny-random-minicpm-ocr",
     "minicpmo": "optimum-intel-internal-testing/tiny-random-MiniCPM-o-2_6",
     "minicpm_v4_5": "optimum-intel-internal-testing/tiny-random-minicpm-v-4_5",
@@ -288,6 +176,7 @@ HUB_MODEL_NAMES = {
     "mt5": "optimum-intel-internal-testing/mt5-tiny-random",
     "llava-qwen2": "optimum-intel-internal-testing/tiny-random-nanollava",
     "nanollava_vision_tower": "optimum-intel-internal-testing/tiny-random-siglip",
+    "nemotron_h": "optimum-intel-internal-testing/tiny-random-nemotron-h",
     "nystromformer": "optimum-intel-internal-testing/tiny-random-NystromformerModel",
     "olmo": "optimum-intel-internal-testing/tiny-random-olmo-hf",
     "orion": "optimum-intel-internal-testing/tiny-random-orion",
@@ -328,6 +217,7 @@ HUB_MODEL_NAMES = {
     "qwen3_asr": "optimum-intel-internal-testing/tiny-random-qwen3-asr",
     "qwen3_dflash": "optimum-intel-internal-testing/tiny-random-qwen3-dflash",
     "qwen3_deepspec_dflash": "optimum-intel-internal-testing/tiny-random-qwen3-deepspec-dflash",
+    "qwen3_dflash2": "optimum-intel-internal-testing/tiny-random-qwen3-dflash2",
     "fun_asr": "optimum-intel-internal-testing/tiny-random-fun-asr",
     "sense_voice": "optimum-intel-internal-testing/tiny-random-sense-voice-small",
     "rembert": "optimum-intel-internal-testing/tiny-random-rembert",
@@ -391,7 +281,7 @@ HUB_MODEL_NAMES = {
     "ltx2.3": "optimum-intel-internal-testing/tiny-random-ltx2.3",
     "ltx2.5": "optimum-intel-internal-testing/tiny-random-ltx2.5",
     "zamba2": "optimum-intel-internal-testing/tiny-random-zamba2",
-    "qwen3_eagle3": "AngelSlim/Qwen3-1.7B_eagle3",
+    "qwen3_eagle3": "optimum-intel-internal-testing/qwen3-eagle3",
     "qwen3_eagle3_target": "Qwen/Qwen3-1.7B",
     "flux.2-klein": "optimum-intel-internal-testing/tiny-random-flux.2-klein",
     "z-image": "optimum-intel-internal-testing/tiny-random-z-image",
@@ -436,6 +326,7 @@ EAGLE3_MODELS = {"qwen3_eagle3": ("qwen3_eagle3", "qwen3_eagle3_target")}
 DFLASH_MODELS = {
     "qwen3_dflash": ("qwen3_dflash", "qwen3"),
     "qwen3_deepspec_dflash": ("qwen3_deepspec_dflash", "qwen3"),
+    "qwen3_dflash2": ("qwen3_dflash2", "qwen3"),
 }
 
 DFLASH_VLM_MODELS = {
@@ -443,6 +334,8 @@ DFLASH_VLM_MODELS = {
     "qwen3_5_moe_dflash": ("qwen3_5_moe_dflash", "qwen3_5_moe"),
     "gemma4_dflash": ("gemma4_dflash", "gemma4"),
     "muse_glimmer": ("muse_glimmer_assistant", "muse_glimmer"),
+    # GenAI without DSpark support runs this draft as a plain DFlash draft and ignores the Markov head.
+    "minicpmv4_7_dspark": ("minicpmv4_7_dspark", "minicpmv4_7"),
 }
 
 # VLM-based Eagle3 draft models (AngelSlim Eagle3LlamaForCausalLM architecture).
@@ -470,6 +363,7 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
     "cohere2": {"model": 32},
     "gpt2": {"model": 44},
     "granitemoehybrid": {"model": 70 if is_transformers_version(">=", "5.13") else 118},
+    "nemotron_h": {"model": 46},
     "wav2vec2": {"model": 34},
     "distilbert": {"model": 66},
     "t5": {
@@ -753,10 +647,27 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
     "exaone4": {"model": 16},
     "lfm2": {"model": 52 if is_transformers_version("<", "5") else 54},
     "lfm2_moe": {"model": 46},
+    "lfm3": {"model": 98},
+    "lfm3_vl": {
+        "lm_model": 72,
+        "text_embeddings_model": 1,
+        "vision_embeddings_model": 25,
+    },
+    "lfm3_omni": {
+        "lm_model": 98,
+        "text_embeddings_model": 1,
+        "vision_embeddings_model": 29,
+        "audio_encoder_model": 34,
+        "audio_out_embeddings_model": 1,
+        "depth_decoder_model": 29,
+        "audio_decoder_model": 59,
+    },
     "hunyuan_v1_dense": {"model": 32},
     "qwen3_eagle3": {"model": 20},
     "qwen3_dflash": {"model": 30},
     "qwen3_deepspec_dflash": {"model": 30},
+    "qwen3_dflash2": {"model": 38},
+    "minicpmv4_7_dspark": {"model": 30},
     "muse_glimmer_assistant": {"model": 30},
     "qwen3_vl_eagle3": {"model": 18},
     "qwen3_next": {"model": 100},
@@ -841,6 +752,10 @@ REMOTE_CODE_MODELS = (
     "maira2",
     "phi4mm",
     "gemma3n",
+    # LFM3 / LFM3-VL / LFM3-Omni are available as remote code only
+    "lfm3",
+    "lfm3_vl",
+    "lfm3_omni",
 )
 
 if is_transformers_version("<", "5"):
@@ -856,6 +771,9 @@ ARCH_TO_MODEL_CLASS = {
     "qwen3": "OVModelForCausalLM",
     "lfm2": "OVModelForCausalLM",
     "lfm2_moe": "OVModelForCausalLM",
+    "lfm3": "OVModelForCausalLM",
+    "lfm3_vl": "OVModelForVisualCausalLM",
+    "lfm3_omni": "OVModelForVisualCausalLM",
     "qwen3_moe": "OVModelForCausalLM",
     "llama4": "OVModelForCausalLM",
     "llava": "OVModelForVisualCausalLM",
@@ -1173,6 +1091,8 @@ TEST_NAME_TO_MODEL_TYPE = {
     "qwen3_5_moe_mtp_legacy_weights": "qwen3_5_moe",
     "qwen3_dflash": "qwen3",
     "qwen3_deepspec_dflash": "qwen3",
+    "qwen3_dflash2": "qwen3",
+    "minicpmv4_7_dspark": "qwen3",
     "qwen3_eagle3": "llama",
     "qwen3_eagle3_target": "qwen3",
     "qwen3_vl_eagle3": "llama",

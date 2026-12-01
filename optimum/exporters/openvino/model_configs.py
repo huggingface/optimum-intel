@@ -14,6 +14,7 @@
 
 import copy
 import enum
+import functools
 import logging
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Union
@@ -38,6 +39,15 @@ from optimum.exporters.openvino.config import (
     TextSeq2SeqOpenVINOConfig,
     VisionOpenVINOConfig,
 )
+from optimum.exporters.openvino.dflash_utils import (
+    DFLASH2_MARKOV_HEAD_TYPE,
+    DFLASH_ARCHITECTURES,
+    MarkovHeadSpec,
+    config_architecture,
+    dflash_candidate_position_offset,
+    markov_head_spec,
+    parse_and_validate_dflash_config,
+)
 from optimum.exporters.openvino.input_generators import (
     AquilaDummyPastKeyValuesGenerator,
     ChatGLM2DummyPastKeyValuesGenerator,
@@ -56,6 +66,8 @@ from optimum.exporters.openvino.input_generators import (
     DummyGemma4UnifiedVisionInputGenerator,
     DummyGemma4VisionInputGenerator,
     DummyKokoroInputGenerator,
+    DummyLfm3AudioInputGenerator,
+    DummyLfm3VlInputGenerator,
     DummyLLavaMultiModalProjectorInputGenerator,
     DummyMiniCPMV4_7LMInputGenerator,
     DummyMiniCPMV4_7VisionInputGenerator,
@@ -104,6 +116,7 @@ from optimum.exporters.openvino.input_generators import (
     Gemma4DummyPastKeyValuesGenerator,
     GPTBigCodeDummyPastKeyValuesGenerator,
     Lfm2DummyPastKeyValuesGenerator,
+    Lfm3DummyPastKeyValuesGenerator,
     LTX2AudioVaeDecoderDummyInputGenerator,
     LTX2ConnectorsDummyInputGenerator,
     LTX2DurationHeadDummyInputGenerator,
@@ -115,6 +128,7 @@ from optimum.exporters.openvino.input_generators import (
     LTXVaeDummyInputGenerator,
     LTXVaeEncoderDummyInputGenerator,
     MambaCacheDummyInputGenerator,
+    NemotronHDummyPastKeyValuesGenerator,
     OVFalconDummyPastKeyValuesGenerator,
     OVMiniCPM3DummyPastKeyValuesGenerator,
     PooledProjectionsDummyInputGenerator,
@@ -171,6 +185,16 @@ from optimum.exporters.openvino.model_patcher import (
     KokoroModelPatcher,
     Lfm2ModelPatcher,
     Lfm2MoeModelPatcher,
+    Lfm3ModelPatcher,
+    Lfm3OmniAudioDecoderPatcher,
+    Lfm3OmniAudioEncoderPatcher,
+    Lfm3OmniAudioOutEmbeddingsPatcher,
+    Lfm3OmniDepthDecoderPatcher,
+    Lfm3OmniLanguageModelPatcher,
+    Lfm3OmniVisionEmbeddingsPatcher,
+    Lfm3VlLanguageModelPatcher,
+    Lfm3VlNestedLanguageModelPatcher,
+    Lfm3VlVisionEmbeddingsPatcher,
     Llama4ImageEmbeddingsModelPatcher,
     Llama4TextModelPatcher,
     LlavaImageEmbeddingModelPatcher,
@@ -198,6 +222,7 @@ from optimum.exporters.openvino.model_patcher import (
     MuseGlimmerLanguageModelPatcher,
     MuseGlimmerTextEmbeddingsModelPatcher,
     MuseGlimmerVisionEmbeddingsModelPatcher,
+    NemotronHModelPatcher,
     OVDecoderModelPatcher,
     OVSeq2SeqModelPatcher,
     Phi3ModelPatcher,
@@ -264,6 +289,7 @@ from optimum.exporters.tasks import TasksManager
 from optimum.intel.utils.import_utils import (
     is_diffusers_available,
     is_diffusers_version,
+    is_torch_version,
     is_transformers_version,
 )
 from optimum.utils.input_generators import (
@@ -439,6 +465,8 @@ def init_model_configs():
         TasksManager._DIFFUSERS_TASKS_TO_MODEL_MAPPINGS.setdefault("image-to-video", {})
         TasksManager._DIFFUSERS_TASKS_TO_MODEL_MAPPINGS["image-to-video"]["ltx-video"] = "LTXImageToVideoPipeline"
         TasksManager._DIFFUSERS_TASKS_TO_MODEL_MAPPINGS["image-to-video"]["ltx2"] = "LTX2ImageToVideoPipeline"
+        TasksManager._DIFFUSERS_TASKS_TO_MODEL_MAPPINGS.setdefault("video-to-video", {})
+        TasksManager._DIFFUSERS_TASKS_TO_MODEL_MAPPINGS["video-to-video"]["ltx2"] = "LTX2ConditionPipeline"
 
 
 init_model_configs()
@@ -519,27 +547,16 @@ class Qwen3OpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
             use_past_in_inputs=use_past_in_inputs,
             preprocessors=preprocessors,
         )
-        archs = getattr(config, "architectures", None)
-        self.dflash = False
-        if isinstance(archs, list) and len(archs) > 0:
-            if "dflash" in archs[0].lower():
-                self.dflash = True
-                self.candidate_position_offset = 1
-            elif archs[0] == "Qwen3DSparkModel":
-                if getattr(config, "markov_rank", 0) != 0:
-                    raise ValueError(
-                        "Exporting Qwen3DSparkModel is only supported for DFlash mode (markov_rank == 0). "
-                        "DSpark export is not supported yet (got markov_rank != 0)."
-                    )
-                self.dflash = True
-                self.candidate_position_offset = 0
+        self.dflash = config_architecture(config) in DFLASH_ARCHITECTURES
+        self.dflash2 = False
+        self.markov_head = None
         if self.dflash:
-            model_type = getattr(config, "model_type", "")
-            if model_type != "qwen3":
-                raise ValueError(f"DFlash export supports only Qwen3-based draft models, got model_type={model_type}.")
-            dflash_config = getattr(config, "dflash_config", None) or config.to_dict()
-            if not dflash_config.get("target_layer_ids", []):
-                raise ValueError("DFlash export requires non-empty target_layer_ids in dflash_config or config.")
+            self.dflash2 = parse_and_validate_dflash_config(config).version == 2
+            self.candidate_position_offset = dflash_candidate_position_offset(config)
+            self.markov_head = markov_head_spec(config)
+            if self.markov_head is not None:
+                # The Markov head is exported as a separate model next to the draft backbone.
+                self.SUPPORTED_BEHAVIORS = ["markov_head"]
             # DFlash draft checkpoints still advertise model_type="qwen3"; the
             # architecture and dflash_config fields identify the draft variant.
             self.DUMMY_INPUT_GENERATOR_CLASSES = (
@@ -548,20 +565,20 @@ class Qwen3OpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
                 Eagle3DummyGenerator,
                 GemmaDummyPastKeyValuesGenerator,
             )
-            self.PAD_ATTENTION_MASK_TO_PAST = False
 
     @property
     def inputs(self) -> Dict[str, Dict[int, str]]:
         if self.dflash:
             common_inputs = super().inputs
             common_inputs.pop("input_ids", None)
-            common_inputs["inputs_embeds"] = {0: "batch_size", 1: "block_size"}
-            common_inputs["hidden_states"] = {0: "batch_size", 1: "context_length"}
-            common_inputs["position_ids"] = {0: "batch_size", 1: "context_length + block_size"}
+            # Every per-token input covers the new rows [context; block]: hidden_states is read in the context
+            # rows and inputs_embeds in the block rows, as token_type_ids (0 context, 1 block) tells.
+            for name in ("inputs_embeds", "hidden_states", "position_ids", "token_type_ids"):
+                common_inputs[name] = {0: "batch_size", 1: "sequence_length"}
             if self.use_past_in_inputs:
-                mask_length = "past_sequence_length + context_length + block_size"
+                mask_length = "past_sequence_length + sequence_length"
             else:
-                mask_length = "context_length + block_size"
+                mask_length = "sequence_length"
             common_inputs["attention_mask"] = {0: "batch_size", 1: mask_length}
             return common_inputs
         if self.task in ["feature-extraction"]:
@@ -579,42 +596,88 @@ class Qwen3OpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
             common_outputs = super().outputs
             common_outputs.pop("logits", None)
             return {
-                "last_hidden_state": {0: "batch_size", 1: "draft_sequence_length"},
+                "last_hidden_state": {0: "batch_size", 1: "sequence_length"},
                 **common_outputs,
             }
         return super().outputs
 
-    def overwrite_shape_and_generate_input(
-        self, dummy_input_gen: DummyInputGenerator, input_name: str, framework: str, input_shapes: dict
-    ):
-        if self.dflash and input_name in {"inputs_embeds", "hidden_states", "position_ids", "attention_mask"}:
-            sequence_length = dummy_input_gen.sequence_length
-            block_length = sequence_length + 1
-            if input_name == "inputs_embeds":
-                dummy_input_gen.sequence_length = block_length
-            elif input_name == "hidden_states":
-                dummy_input_gen.sequence_length = sequence_length
-            elif input_name == "position_ids":
-                dummy_input_gen.sequence_length = sequence_length + block_length
-            else:
-                if self.use_past_in_inputs:
-                    dummy_input_gen.sequence_length = sequence_length * 2 + block_length
-                else:
-                    dummy_input_gen.sequence_length = sequence_length + block_length
-            dummy_input = dummy_input_gen.generate(
-                input_name, framework=framework, int_dtype=self.int_dtype, float_dtype=self.float_dtype
+    def with_behavior(self, behavior: str):
+        if behavior == "markov_head" and self.markov_head is not None:
+            return MarkovHeadOpenVINOConfig(
+                self._config,
+                self.markov_head,
+                task="feature-extraction",
+                int_dtype=self.int_dtype,
+                float_dtype=self.float_dtype,
+                preprocessors=self._preprocessors,
             )
-            dummy_input_gen.sequence_length = sequence_length
-            return dummy_input
-        return super().overwrite_shape_and_generate_input(dummy_input_gen, input_name, framework, input_shapes)
+        raise ValueError(f"Unsupported behavior {behavior} for {type(self).__name__}.")
 
-    def add_past_key_values(self, inputs_or_outputs: Dict[str, Dict[int, str]], direction: str):
-        super().add_past_key_values(inputs_or_outputs, direction)
-        if self.dflash and direction == "outputs":
-            for axes in inputs_or_outputs.values():
-                for axis, name in axes.items():
-                    if name == "past_sequence_length + sequence_length":
-                        axes[axis] = "past_sequence_length + context_length"
+    def get_model_for_behavior(self, model, behavior: str):
+        if behavior == "markov_head" and self.markov_head is not None:
+            return model.markov_head_for_export(self.markov_head.top_k)
+        raise ValueError(f"Unsupported behavior {behavior} for {type(self).__name__}.")
+
+
+class MarkovHeadOpenVINOConfig(OpenVINOConfig):
+    """The Markov-head model of a DFlash draft (a DSpark draft or a DFlash-2 draft), exported next to its backbone.
+
+    The Top-K candidate scorer takes the draft rows of several blocks packed back to back (see
+    `MarkovHeadForExport`). edge_scores already include each candidate's unary score, so the runtime must not add
+    the draft logit again. A DSpark head also holds the dense Markov step over the same weights; the DFlash-2 head has no dense
+    step and gates its transitions by the draft hidden states of the scored rows.
+    """
+
+    DUMMY_INPUT_GENERATOR_CLASSES = (Eagle3DummyGenerator,)
+    NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
+    # Tells `convert.py` to stamp the DFlash RT-info block onto the exported graph,
+    # the Markov head block rather than the draft one, and to skip the decoder runtime options.
+    dflash = True
+    markov_head_model = True
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        markov_head: MarkovHeadSpec,
+        task: str = "feature-extraction",
+        int_dtype: str = "int64",
+        float_dtype: str = "fp32",
+        preprocessors: list[Any] | None = None,
+    ):
+        super().__init__(
+            config=config,
+            task=task,
+            int_dtype=int_dtype,
+            float_dtype=float_dtype,
+            preprocessors=preprocessors,
+        )
+        self.markov_head = markov_head
+        self.gated = markov_head.markov_head_type == DFLASH2_MARKOV_HEAD_TYPE
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        inputs = {
+            "draft_logits": {0: "num_draft_rows"},  # draft logits of all blocks
+            "anchor_token_ids": {0: "num_draft_blocks"},  # token before each block
+            # start row of each block, so that blocks of different lengths can be scored in one call
+            "subsequence_begins": {0: "num_draft_blocks + 1"},
+        }
+        if self.gated:
+            inputs["draft_hidden_states"] = {0: "num_draft_rows"}  # draft hidden states of all blocks
+        else:
+            inputs["prev_token_ids"] = {0: "num_prev_tokens"}  # previous tokens
+        return inputs
+
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        outputs = {
+            "edge_scores": {0: "num_draft_rows"},  # candidate scores given the previous row's candidates
+            "candidate_ids": {0: "num_draft_rows"},  # Top-K candidate tokens of each row
+        }
+        if not self.gated:
+            # logit bias for each previous token
+            outputs = {"markov_bias": {0: "num_prev_tokens"}, **outputs}
+        return outputs
 
 
 @register_in_tasks_manager(
@@ -2497,16 +2560,15 @@ class MuseGlimmerTextOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
 class MuseGlimmerAssistantOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
     """Export config for the MuseGlimmer DFlash drafter (``Muse-Glimmer-30B-assistant``).
 
-    Follows the same I/O contract as the Qwen3 DFlash draft export: ``inputs_embeds``
-    carries the diffusion window (the anchor token plus ``block_size - 1`` mask tokens)
-    embedded with the target's raw lookup table, ``hidden_states`` carries the target's
-    hidden states at ``target_layer_ids`` concatenated on the last axis, and the model
-    emits ``last_hidden_state`` for the drafted positions only. Neither the embedding
-    table nor the lm_head is part of the export - the drafter borrows the target's.
+    Follows the I/O of the Qwen3 DFlash draft export: every per-token input covers the new rows
+    [context; block]. ``hidden_states`` (the target's hidden states at ``target_layer_ids``, concatenated
+    on the last axis) is read in the context rows and ``inputs_embeds`` (the target's raw token
+    embeddings) in the block rows, as ``token_type_ids`` (0 context, 1 block) tells. The model emits
+    ``last_hidden_state`` for every row. Neither the embedding table nor the lm_head is part of the
+    export - the drafter borrows the target's.
 
-    Unlike the Qwen3 drafters this is a native transformers architecture, so no
-    re-implementation is needed; only the KV-cache handling is restructured for export
-    (see ``MuseGlimmerAssistantDFlashForCausalLM``).
+    Unlike the Qwen3 drafters this is a native transformers architecture, so it runs the native modules;
+    only the forward is restructured for export (see ``MuseGlimmerAssistantDFlashForCausalLM``).
     """
 
     MIN_TRANSFORMERS_VERSION = "5.15.0"
@@ -2519,7 +2581,6 @@ class MuseGlimmerAssistantOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfi
     DUMMY_PKV_GENERATOR_CLASS = MistralDummyPastKeyValuesGenerator
     NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
     _MODEL_PATCHER = OVDecoderModelPatcher
-    PAD_ATTENTION_MASK_TO_PAST = False
     # Tells `convert.py` to stamp the DFlash RT-info block onto the exported graph.
     dflash = True
 
@@ -2536,13 +2597,12 @@ class MuseGlimmerAssistantOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfi
     def inputs(self) -> Dict[str, Dict[int, str]]:
         common_inputs = super().inputs
         common_inputs.pop("input_ids", None)
-        common_inputs["inputs_embeds"] = {0: "batch_size", 1: "block_size"}
-        common_inputs["hidden_states"] = {0: "batch_size", 1: "context_length"}
-        common_inputs["position_ids"] = {0: "batch_size", 1: "context_length + block_size"}
+        for name in ("inputs_embeds", "hidden_states", "position_ids", "token_type_ids"):
+            common_inputs[name] = {0: "batch_size", 1: "sequence_length"}
         if self.use_past_in_inputs:
-            mask_length = "past_sequence_length + context_length + block_size"
+            mask_length = "past_sequence_length + sequence_length"
         else:
-            mask_length = "context_length + block_size"
+            mask_length = "sequence_length"
         common_inputs["attention_mask"] = {0: "batch_size", 1: mask_length}
         return common_inputs
 
@@ -2551,43 +2611,9 @@ class MuseGlimmerAssistantOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfi
         common_outputs = super().outputs
         common_outputs.pop("logits", None)
         return {
-            "last_hidden_state": {0: "batch_size", 1: "draft_sequence_length"},
+            "last_hidden_state": {0: "batch_size", 1: "sequence_length"},
             **common_outputs,
         }
-
-    def overwrite_shape_and_generate_input(
-        self, dummy_input_gen: DummyInputGenerator, input_name: str, framework: str, input_shapes: dict
-    ):
-        if input_name in {"inputs_embeds", "hidden_states", "position_ids", "attention_mask"}:
-            sequence_length = dummy_input_gen.sequence_length
-            block_length = sequence_length + 1
-            if input_name == "inputs_embeds":
-                dummy_input_gen.sequence_length = block_length
-            elif input_name == "hidden_states":
-                dummy_input_gen.sequence_length = sequence_length
-            elif input_name == "position_ids":
-                dummy_input_gen.sequence_length = sequence_length + block_length
-            else:
-                if self.use_past_in_inputs:
-                    dummy_input_gen.sequence_length = sequence_length * 2 + block_length
-                else:
-                    dummy_input_gen.sequence_length = sequence_length + block_length
-            dummy_input = dummy_input_gen.generate(
-                input_name, framework=framework, int_dtype=self.int_dtype, float_dtype=self.float_dtype
-            )
-            dummy_input_gen.sequence_length = sequence_length
-            return dummy_input
-        return super().overwrite_shape_and_generate_input(dummy_input_gen, input_name, framework, input_shapes)
-
-    def add_past_key_values(self, inputs_or_outputs: Dict[str, Dict[int, str]], direction: str):
-        super().add_past_key_values(inputs_or_outputs, direction)
-        if direction == "outputs":
-            # Only the target context is written to the cache; the diffusion window's
-            # K/V is local to the forward, so the cache grows by `context_length`.
-            for axes in inputs_or_outputs.values():
-                for axis, name in axes.items():
-                    if name == "past_sequence_length + sequence_length":
-                        axes[axis] = "past_sequence_length + context_length"
 
 
 @register_in_tasks_manager("muse_glimmer", *["image-text-to-text"], library_name="transformers")
@@ -3833,7 +3859,7 @@ class MiniCPMV4_7OpenVINOConfig(BaseVLMOpenVINOConfig):
     """
 
     MIN_TRANSFORMERS_VERSION = "5.18.0"
-    MAX_TRANSFORMERS_VERSION = None
+    MAX_TRANSFORMERS_VERSION = "5.23.0"
     SUPPORTED_BEHAVIORS = [model_type.value for model_type in MiniCPMV4_7ConfigBehavior]
     NORMALIZED_CONFIG_CLASS = NormalizedVisionConfig
     DUMMY_INPUT_GENERATOR_CLASSES = (DummyMiniCPMV4_7VisionInputGenerator,)
@@ -7127,6 +7153,26 @@ class GraniteMoeHybridOpenVINOConfig(MambaOpenVINOConfig):
         return common_inputs
 
 
+@register_in_tasks_manager(
+    "nemotron_h", *["text-generation", "text-generation-with-past"], library_name="transformers"
+)
+class NemotronHOpenVINOConfig(GraniteMoeHybridOpenVINOConfig):
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyTextInputGenerator, NemotronHDummyPastKeyValuesGenerator)
+    DUMMY_PKV_GENERATOR_CLASS = NemotronHDummyPastKeyValuesGenerator
+    _MODEL_PATCHER = NemotronHModelPatcher
+    # first transformers release with native NemotronH MLP layers, used by the dense Nemotron-H models
+    MIN_TRANSFORMERS_VERSION = "5.6.0"
+
+    def __init__(self, config: PretrainedConfig, *args, **kwargs):
+        # the MoE experts are exported with grouped MatMul, which needs torch.nn.functional.grouped_mm
+        if is_torch_version("<", "2.10.0"):
+            raise ValueError(
+                f"NemotronH export requires torch >= 2.10.0, but torch {torch.__version__} is installed. "
+                "Please upgrade torch."
+            )
+        super().__init__(config, *args, **kwargs)
+
+
 @register_in_tasks_manager("audio-spectrogram-transformer", *["feature-extraction", "audio-classification"])
 class ASTOpenVINOConfig(OpenVINOConfig):
     NORMALIZED_CONFIG_CLASS = NormalizedConfig.with_args(
@@ -7358,6 +7404,16 @@ class RobertaOpenVINOConfig(DistilBertOpenVINOConfig):
 @register_in_tasks_manager("camembert", *COMMON_TEXT_TASKS)
 class CamembertOpenVINOConfig(DistilBertOpenVINOConfig):
     pass
+
+
+@register_in_tasks_manager(
+    "eurobert",
+    *["feature-extraction", "fill-mask", "text-classification", "token-classification"],
+)
+class EuroBertOpenVINOConfig(DistilBertOpenVINOConfig):
+    # EuroBERT is natively available in transformers starting with 5.3. The model takes `input_ids` and
+    # `attention_mask` only (default `position_ids` are built in the forward pass), same contract as DistilBert.
+    MIN_TRANSFORMERS_VERSION = "5.3"
 
 
 @register_in_tasks_manager("flaubert", *COMMON_TEXT_TASKS)
@@ -8066,6 +8122,315 @@ class LFM2MoeOpenVINOConfig(LFM2OpenVINOConfig):
     MIN_TRANSFORMERS_VERSION = "5.0"
     MAX_TRANSFORMERS_VERSION = "5.4.0"
     _MODEL_PATCHER = Lfm2MoeModelPatcher
+
+
+@functools.lru_cache(maxsize=1)
+def _warn_lfm3_remote_code_support():
+    # cached to warn once per process: an export creates these configs for every submodel
+    logger.warning(
+        "LFM3 models are temporarily supported through remote code. Once they are integrated into transformers, "
+        "optimum-intel will support them from transformers itself and support for the remote modeling code will be "
+        "removed."
+    )
+
+
+@register_in_tasks_manager(
+    "lfm3",
+    *[
+        "text-generation",
+        "text-generation-with-past",
+    ],
+    library_name="transformers",
+)
+class LFM3OpenVINOConfig(LFM2OpenVINOConfig):
+    # the LFM3 remote code (LiquidAI/LFM3-1.7B) supports this transformers version only
+    MIN_TRANSFORMERS_VERSION = "5.20.0"
+    MAX_TRANSFORMERS_VERSION = "5.20.0"
+    _MODEL_PATCHER = Lfm3ModelPatcher
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyTextInputGenerator, Lfm3DummyPastKeyValuesGenerator)
+    DUMMY_PKV_GENERATOR_CLASS = Lfm3DummyPastKeyValuesGenerator
+
+    def __init__(self, *args, **kwargs):
+        _warn_lfm3_remote_code_support()
+        super().__init__(*args, **kwargs)
+
+    def add_past_key_values(self, inputs_or_outputs: Dict[str, Dict[int, str]], direction: str):
+        if direction not in ["inputs", "outputs"]:
+            raise ValueError(f'direction must either be "inputs" or "outputs", but {direction} was given')
+
+        if direction == "inputs":
+            decoder_sequence_name = "past_sequence_length"
+            cache_name_prefix = "cache_params.past"
+        else:
+            decoder_sequence_name = "past_sequence_length + sequence_length"
+            cache_name_prefix = "cache_params.present"
+
+        layer_types = self._normalized_config.layer_types
+        num_conv_layers = layer_types.count("conv")
+        # both full_attention and sliding_attention layers keep a full KV cache
+        attention_layer_types = [layer_type for layer_type in layer_types if layer_type != "conv"]
+
+        for i in range(num_conv_layers):
+            inputs_or_outputs[f"{cache_name_prefix}.conv.{i}"] = {0: "batch_size"}
+
+        for i, layer_type in enumerate(attention_layer_types):
+            # The KV caches of sliding_attention layers get a distinct sequence dimension name: same-named dimensions
+            # share one symbol and the per-layer-type RoPE positions computed from them would be merged into a
+            # single Range, which SDPAToPagedAttention cannot rewire for both RoPE tables.
+            sequence_name = decoder_sequence_name
+            if layer_type == "sliding_attention":
+                sequence_name = decoder_sequence_name.replace("past_sequence_length", "past_sliding_sequence_length")
+            inputs_or_outputs[f"{cache_name_prefix}.key.{i}"] = {0: "batch_size", 2: sequence_name}
+            inputs_or_outputs[f"{cache_name_prefix}.value.{i}"] = {0: "batch_size", 2: sequence_name}
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        common_inputs = {
+            "input_ids": {0: "batch_size", 1: "sequence_length"},
+            # a distinct dimension name: same-named dimensions share one symbol in the converted model, and the mask
+            # is longer than input_ids at decoding steps
+            "attention_mask": {0: "batch_size", 1: "past_sequence_length + sequence_length"},
+        }
+        if self.use_past_in_inputs:
+            self.add_past_key_values(common_inputs, direction="inputs")
+        return common_inputs
+
+    def generate_dummy_inputs(self, framework: str = "pt", **kwargs):
+        dummy_inputs = super().generate_dummy_inputs(framework, **kwargs)
+        # the attention mask covers both the past and the new tokens, as passed by OVModelWithMambaForCausalLM
+        if self.use_past_in_inputs and "attention_mask" in dummy_inputs:
+            num_conv_layers = self._normalized_config.layer_types.count("conv")
+            past_length = dummy_inputs["cache_params"][num_conv_layers].shape[-2]
+            attention_mask = dummy_inputs["attention_mask"]
+            past_mask = torch.ones((attention_mask.shape[0], past_length), dtype=attention_mask.dtype)
+            dummy_inputs["attention_mask"] = torch.cat([past_mask, attention_mask], dim=-1)
+        return dummy_inputs
+
+
+@register_in_tasks_manager("lfm3_vl", *["image-text-to-text"], library_name="transformers")
+class LFM3VlOpenVINOConfig(BaseVLMOpenVINOConfig):
+    # the LFM3-VL remote code (LiquidAI/LFM3-VL-2B) supports this transformers version only
+    MIN_TRANSFORMERS_VERSION = "5.20.0"
+    MAX_TRANSFORMERS_VERSION = "5.20.0"
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyLfm3VlInputGenerator,)
+
+    def __init__(
+        self,
+        config: "PretrainedConfig",
+        task: str = "feature-extraction",
+        int_dtype: str = "int64",
+        float_dtype: str = "fp32",
+        behavior: VLMConfigBehavior = VLMConfigBehavior.VISION_EMBEDDINGS,
+        preprocessors: Optional[List[Any]] = None,
+        **kwargs,
+    ):
+        _warn_lfm3_remote_code_support()
+        super().__init__(
+            config=config,
+            task=task,
+            int_dtype=int_dtype,
+            float_dtype=float_dtype,
+            behavior=behavior,
+            preprocessors=preprocessors,
+        )
+        self._orig_config = config
+        self._is_nested = getattr(config, "text_config", None) is not None
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        if self._behavior != VLMConfigBehavior.VISION_EMBEDDINGS:
+            return {}
+        return {"pixel_values": {0: "num_images", 1: "grid_height", 2: "grid_width"}}
+
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        if self._behavior != VLMConfigBehavior.VISION_EMBEDDINGS:
+            return {}
+        return {"last_hidden_state": {0: "num_images", 1: "num_image_tokens"}}
+
+    def with_behavior(
+        self,
+        behavior: Union[str, VLMConfigBehavior],
+    ):
+        if isinstance(behavior, str) and not isinstance(behavior, VLMConfigBehavior):
+            behavior = VLMConfigBehavior(behavior)
+
+        # the LFM3-VL partner checkpoint (lfm3-vl-1.9b-rl) keeps the language model config at the top level of the
+        # config, the released LFM3-VL (LiquidAI/LFM3-VL-2B) in a nested text_config, with the LFM3-Omni module layout
+        text_config = self._orig_config.text_config if self._is_nested else self._orig_config
+        if behavior == VLMConfigBehavior.TEXT_EMBEDDINGS:
+            return get_vlm_text_embeddings_config("lfm3", text_config, self.int_dtype, self.float_dtype)
+
+        if behavior == VLMConfigBehavior.LANGUAGE:
+            return get_vlm_text_generation_config(
+                "lfm3",
+                text_config,
+                self.int_dtype,
+                self.float_dtype,
+                model_patcher=Lfm3VlNestedLanguageModelPatcher if self._is_nested else Lfm3VlLanguageModelPatcher,
+            )
+
+        return super().with_behavior(behavior)
+
+    def get_model_for_behavior(self, model, behavior: Union[str, VLMConfigBehavior]):
+        if isinstance(behavior, str) and not isinstance(behavior, VLMConfigBehavior):
+            behavior = VLMConfigBehavior(behavior)
+
+        if behavior == VLMConfigBehavior.TEXT_EMBEDDINGS:
+            text_embedding = model.get_input_embeddings()
+            text_embedding.config = model.config
+            return text_embedding
+
+        # the language model patcher uses the tied text embeddings of the full model as lm_head
+        return model
+
+    def patch_model_for_export(self, model: PreTrainedModel, model_kwargs: Optional[Dict[str, Any]] = None):
+        model_kwargs = model_kwargs or {}
+        if self._behavior != VLMConfigBehavior.VISION_EMBEDDINGS:
+            return super().patch_model_for_export(model, model_kwargs)
+        if self._is_nested:
+            return Lfm3OmniVisionEmbeddingsPatcher(self, model, model_kwargs)
+        return Lfm3VlVisionEmbeddingsPatcher(self, model, model_kwargs)
+
+
+class Lfm3OmniConfigBehavior(str, enum.Enum):
+    """
+    Sub-graphs LFM3-Omni is split into for export, paths are relative to `Lfm3OmniForConditionalGeneration`.
+    """
+
+    LANGUAGE = "language"  # model.language_model + lm_head, also returns the hidden states for the depth decoder
+    TEXT_EMBEDDINGS = "text_embeddings"  # model.language_model.embed_tokens
+    VISION_EMBEDDINGS = "vision_embeddings"  # model.vision_tower + model.multi_modal_projector
+    AUDIO_ENCODER = "audio_encoder"  # model.audio_encoder + model.audio_projector
+    AUDIO_OUT_EMBEDDINGS = "audio_out_embeddings"  # model.codebook_embedding, the embedding of speech frames
+    DEPTH_DECODER = "depth_decoder"  # model.depth_decoder, one MaskGIT pass over the codebooks of a speech frame
+    AUDIO_DECODER = "audio_decoder"  # the decoder of the Liquid Codec in the audio_tokenizer subfolder
+
+
+class Lfm3OmniLMConfigHelper(LMInputEmbedsConfigHelper):
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        return _append_hidden_states_output(self.orig_export_config.outputs)
+
+
+@register_in_tasks_manager("lfm3_omni", *["image-text-to-text"], library_name="transformers")
+class LFM3OmniOpenVINOConfig(BaseVLMOpenVINOConfig):
+    # the LFM3-Omni remote code (LiquidAI/LFM3-Omni-2B) supports this transformers version only
+    MIN_TRANSFORMERS_VERSION = "5.20.0"
+    MAX_TRANSFORMERS_VERSION = "5.20.0"
+    SUPPORTED_BEHAVIORS = [behavior.value for behavior in Lfm3OmniConfigBehavior]
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyLfm3VlInputGenerator, DummyLfm3AudioInputGenerator)
+
+    _INPUTS = {
+        Lfm3OmniConfigBehavior.VISION_EMBEDDINGS: {
+            "pixel_values": {0: "num_images", 1: "grid_height", 2: "grid_width"}
+        },
+        Lfm3OmniConfigBehavior.AUDIO_ENCODER: {"input_features": {0: "batch_size", 2: "num_frames"}},
+        Lfm3OmniConfigBehavior.AUDIO_OUT_EMBEDDINGS: {"codes": {0: "num_frames"}},
+        Lfm3OmniConfigBehavior.DEPTH_DECODER: {
+            "hidden_states": {0: "batch_size"},
+            "codes": {0: "batch_size"},
+            "masked": {0: "batch_size"},
+        },
+        Lfm3OmniConfigBehavior.AUDIO_DECODER: {"audio_codes": {0: "batch_size", 2: "num_frames"}},
+    }
+    _OUTPUTS = {
+        Lfm3OmniConfigBehavior.VISION_EMBEDDINGS: {"last_hidden_state": {0: "num_images", 1: "num_image_tokens"}},
+        Lfm3OmniConfigBehavior.AUDIO_ENCODER: {"last_hidden_state": {0: "batch_size", 1: "num_audio_tokens"}},
+        Lfm3OmniConfigBehavior.AUDIO_OUT_EMBEDDINGS: {"inputs_embeds": {0: "num_frames"}},
+        Lfm3OmniConfigBehavior.DEPTH_DECODER: {"logits": {0: "batch_size"}},
+        Lfm3OmniConfigBehavior.AUDIO_DECODER: {"audio_values": {0: "batch_size", 1: "num_samples"}},
+    }
+    _PATCHERS = {
+        Lfm3OmniConfigBehavior.VISION_EMBEDDINGS: Lfm3OmniVisionEmbeddingsPatcher,
+        Lfm3OmniConfigBehavior.AUDIO_ENCODER: Lfm3OmniAudioEncoderPatcher,
+        Lfm3OmniConfigBehavior.AUDIO_OUT_EMBEDDINGS: Lfm3OmniAudioOutEmbeddingsPatcher,
+        Lfm3OmniConfigBehavior.DEPTH_DECODER: Lfm3OmniDepthDecoderPatcher,
+        Lfm3OmniConfigBehavior.AUDIO_DECODER: Lfm3OmniAudioDecoderPatcher,
+    }
+
+    def __init__(
+        self,
+        config: "PretrainedConfig",
+        task: str = "feature-extraction",
+        int_dtype: str = "int64",
+        float_dtype: str = "fp32",
+        behavior: Lfm3OmniConfigBehavior = Lfm3OmniConfigBehavior.VISION_EMBEDDINGS,
+        preprocessors: Optional[List[Any]] = None,
+        **kwargs,
+    ):
+        _warn_lfm3_remote_code_support()
+        super().__init__(
+            config=config,
+            task=task,
+            int_dtype=int_dtype,
+            float_dtype=float_dtype,
+            preprocessors=preprocessors,
+        )
+        if isinstance(behavior, str) and not isinstance(behavior, Lfm3OmniConfigBehavior):
+            behavior = Lfm3OmniConfigBehavior(behavior)
+        self._behavior = behavior
+        self._orig_config = config
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        return copy.deepcopy(self._INPUTS.get(self._behavior, {}))
+
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        return copy.deepcopy(self._OUTPUTS.get(self._behavior, {}))
+
+    def with_behavior(self, behavior: Union[str, Lfm3OmniConfigBehavior]):
+        if isinstance(behavior, str) and not isinstance(behavior, Lfm3OmniConfigBehavior):
+            behavior = Lfm3OmniConfigBehavior(behavior)
+
+        text_config = self._orig_config.text_config
+        if behavior == Lfm3OmniConfigBehavior.TEXT_EMBEDDINGS:
+            return get_vlm_text_embeddings_config("lfm3", text_config, self.int_dtype, self.float_dtype)
+
+        if behavior == Lfm3OmniConfigBehavior.LANGUAGE:
+            internal_config = get_vlm_internal_text_generation_config(
+                "lfm3", text_config, self.int_dtype, self.float_dtype
+            )
+            config = Lfm3OmniLMConfigHelper(internal_config, patcher_cls=Lfm3OmniLanguageModelPatcher)
+            config._normalized_config = internal_config._normalized_config
+            return config
+
+        return self.__class__(
+            self._orig_config,
+            task=self.task,
+            int_dtype=self.int_dtype,
+            float_dtype=self.float_dtype,
+            behavior=behavior,
+            preprocessors=self._preprocessors,
+        )
+
+    def get_model_for_behavior(self, model, behavior: Union[str, Lfm3OmniConfigBehavior]):
+        if isinstance(behavior, str) and not isinstance(behavior, Lfm3OmniConfigBehavior):
+            behavior = Lfm3OmniConfigBehavior(behavior)
+
+        if behavior == Lfm3OmniConfigBehavior.TEXT_EMBEDDINGS:
+            text_embedding = model.get_input_embeddings()
+            text_embedding.config = model.config
+            return text_embedding
+
+        if behavior == Lfm3OmniConfigBehavior.AUDIO_DECODER:
+            # the Liquid Codec is a separate remote code model bundled in the audio_tokenizer subfolder
+            from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+            model_dir = model.config._name_or_path
+            codec_cls = get_class_from_dynamic_module("modeling_liquid_codec.LiquidCodecModel", model_dir)
+            return codec_cls.from_pretrained(model_dir, subfolder="audio_tokenizer", dtype=model.dtype).eval()
+
+        # the other parts are traced from the full model, the patchers pick their submodules
+        return model
+
+    def patch_model_for_export(self, model: PreTrainedModel, model_kwargs: Optional[Dict[str, Any]] = None):
+        model_kwargs = model_kwargs or {}
+        patcher_cls = self._PATCHERS.get(self._behavior)
+        if patcher_cls is None:
+            return super().patch_model_for_export(model, model_kwargs)
+        return patcher_cls(self, model, model_kwargs)
 
 
 @register_in_tasks_manager(

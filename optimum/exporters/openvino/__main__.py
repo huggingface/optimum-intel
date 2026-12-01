@@ -29,6 +29,11 @@ from transformers.utils import is_torch_available
 
 from openvino import Core, Model, Type, save_model
 from optimum.exporters.openvino.base import OpenVINOConfig
+from optimum.exporters.openvino.dflash_utils import (
+    DFLASH_ARCHITECTURES,
+    config_architecture,
+    parse_and_validate_dflash_config,
+)
 from optimum.exporters.tasks import TasksManager
 from optimum.intel.utils.import_utils import (
     DIFFUSERS_IMPORT_ERROR,
@@ -118,7 +123,7 @@ def infer_task(
                     token=token,
                     library_name=library_name,
                 )
-            except KeyError as e:
+            except (KeyError, RuntimeError) as e:
                 try:
                     config = AutoConfig.from_pretrained(model_name_or_path, trust_remote_code=trust_remote_code)
                     with_past_arch_list = [
@@ -126,6 +131,7 @@ def infer_task(
                         "Zamba2ForCausalLM",
                         "LlamaForCausalLMEagle3",
                         "Eagle3LlamaForCausalLM",
+                        *_NATIVE_DRAFT_MODEL_CLASSES,
                     ]
                     if any(arch in config.architectures for arch in with_past_arch_list):
                         # VLM Eagle3 models (targeting VLM architectures like Qwen3-VL)
@@ -176,7 +182,7 @@ def infer_task(
                     raise e
             else:
                 raise
-        if original_task == "auto" and (config.architectures or [None])[0] in _NATIVE_DRAFT_MODEL_CLASSES:
+        if original_task == "auto" and config_architecture(config) in _NATIVE_DRAFT_MODEL_CLASSES:
             task = "text-generation-with-past"
         if hasattr(config, "export_model_type"):
             model_type = config.export_model_type
@@ -243,6 +249,7 @@ _NATIVE_DRAFT_MODEL_CLASSES = {
     "DFlashDraftModel": "Qwen3DFlashForCausalLM",
     "Qwen3DSparkModel": "Qwen3DSparkForCausalLM",
     "MuseGlimmerAssistantModel": "get_muse_glimmer_assistant_draft_model_class",
+    "DFlash2DraftModel": "Qwen3DFlash2ForCausalLM",
 }
 
 
@@ -412,6 +419,7 @@ def main_export(
     do_gptq_patching = False
     do_quant_patching = False
     patch_16bit = False
+    architecture = None
     loading_kwargs = model_loading_kwargs or {}
     if variant is not None:
         loading_kwargs["variant"] = variant
@@ -433,12 +441,13 @@ def main_export(
         quantization_config = getattr(config, "quantization_config", None)
         quant_method = quantization_config.get("quant_method", None) if quantization_config else None
 
-        # update config to load custom draft models (eagle3 text-only/VLM variants, dflash)
-        archs = getattr(config, "architectures", None)
-        if isinstance(archs, list) and archs:
-            draft_classes = _CUSTOM_DRAFT_MODEL_MAP.get(archs[0])
-            if draft_classes is not None:
-                loading_kwargs["config"] = update_config_for_custom_draft_model(config, *draft_classes)
+        architecture = config_architecture(config)
+        if architecture in DFLASH_ARCHITECTURES:
+            parse_and_validate_dflash_config(config)
+        # update config to load custom draft models (eagle3 text-only/VLM variants)
+        draft_classes = _CUSTOM_DRAFT_MODEL_MAP.get(architecture)
+        if draft_classes is not None:
+            loading_kwargs["config"] = update_config_for_custom_draft_model(config, *draft_classes)
 
         # mxfp4 quantized model will be dequantized to bf16
         if quant_method == "mxfp4" and is_transformers_version(">=", "4.55"):
@@ -483,7 +492,7 @@ def main_export(
 
         if original_task == "auto" and model_type in {"phi4mm", "phi4_multimodal"}:
             task = "image-text-to-text"
-        elif model_type == "qwen3_omni_moe":
+        elif model_type in ("qwen3_omni_moe", "lfm3_omni"):
             task = "image-text-to-text"
 
         if model_type not in TasksManager._SUPPORTED_MODEL_TYPE:
@@ -540,6 +549,12 @@ def main_export(
         if dtype == "auto":
             dtype = getattr(config, "torch_dtype")
 
+        config_dtype = getattr(config, "torch_dtype", torch.float32)
+        if config_dtype is None:
+            # composite configs (e.g. LFM3-Omni) may keep the checkpoint dtype in some of their sub-configs only
+            sub_configs = [getattr(config, key, None) for key in getattr(config, "sub_configs", {})]
+            sub_dtypes = [getattr(sub_config, "torch_dtype", None) for sub_config in sub_configs]
+            config_dtype = next((sub_dtype for sub_dtype in sub_dtypes if sub_dtype is not None), None)
         if (
             dtype is None
             and framework == "pt"
@@ -547,13 +562,13 @@ def main_export(
                 task.startswith("text-generation")
                 or getattr(config, "model_type", "") in MULTI_MODAL_TEXT_GENERATION_MODELS
             )
-            and getattr(config, "torch_dtype", torch.float32) in [torch.float16, torch.bfloat16]
+            and config_dtype in [torch.float16, torch.bfloat16]
         ):
             if ov_config is not None and ov_config.dtype in {"fp16", "fp32"}:
                 dtype = torch.float16 if ov_config.dtype == "fp16" else torch.float32
-            elif config.torch_dtype == torch.float16:
+            elif config_dtype == torch.float16:
                 dtype = torch.float16
-            elif config.torch_dtype == torch.bfloat16:
+            elif config_dtype == torch.bfloat16:
                 dtype = torch.bfloat16
 
         if dtype is not None:
@@ -676,12 +691,9 @@ def main_export(
                 model = _SenseVoiceForCTC.from_pretrained(model_name_or_path, cache_dir=cache_dir, token=token)
             else:
                 model = _FunASRForSpeechSeq2Seq.from_pretrained(model_name_or_path, cache_dir=cache_dir, token=token)
-        elif (
-            library_name == "transformers"
-            and (getattr(config, "architectures", None) or [None])[0] in _NATIVE_DRAFT_MODEL_CLASSES
-        ):
+        elif architecture in _NATIVE_DRAFT_MODEL_CLASSES:
             model = load_native_draft_model(
-                config.architectures[0],
+                architecture,
                 model_name_or_path,
                 subfolder=subfolder,
                 revision=revision,
@@ -711,8 +723,15 @@ def main_export(
             # TODO: use config.auto_map to load remote code models instead (for other models we can directly use config.architectures)
             task_model_loading = task
             if library_name == "transformers":
-                has_remote_code = hasattr(config, "auto_map")
-                if has_remote_code and trust_remote_code and task == "image-text-to-text":
+                auto_map = getattr(config, "auto_map", None)
+                has_remote_code = auto_map is not None
+                # remote code that registers only AutoModelForImageTextToText (e.g. LFM3-Omni) is loaded with it
+                image_text_only = (
+                    isinstance(auto_map, dict)
+                    and "AutoModelForImageTextToText" in auto_map
+                    and "AutoModelForCausalLM" not in auto_map
+                )
+                if has_remote_code and trust_remote_code and task == "image-text-to-text" and not image_text_only:
                     task_model_loading = "text-generation"
 
             model = TasksManager.get_model_from_task(
@@ -765,6 +784,10 @@ def main_export(
         preprocessors = load_preprocessors(
             model_name_or_path, subfolder=subfolder, trust_remote_code=trust_remote_code, model_type=model_type
         )
+        if architecture in DFLASH_ARCHITECTURES:
+            # These drafts always run with the target model's tokenizer. Most are published without one, and
+            # transformers 5 then builds a placeholder tokenizer from the config.
+            preprocessors = [p for p in preprocessors if not isinstance(p, PreTrainedTokenizerBase)]
 
         submodel_paths = export_from_model(
             model=model,
@@ -910,7 +933,7 @@ def _main_quantize(
         # phi4mm is only misrouted by task inference, so keep its redirect limited to the auto case.
         if original_task == "auto" and model_type in ["phi4mm", "phi4_multimodal"]:
             task = "image-text-to-text"
-        elif model_type == "qwen3_omni_moe":
+        elif model_type in ("qwen3_omni_moe", "lfm3_omni"):
             task = "image-text-to-text"
 
     # Step 1. Obtain the correct OpenVINO model class

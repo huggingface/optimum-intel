@@ -8,7 +8,7 @@ on:
 
 jobs:
   build:
-    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@830614cb1723083061182c065fb710fd14160a44  # main
+    uses: huggingface/doc-builder/.github/workflows/upload_pr_documentation.yml@911ed7872ad44fe0e1e6f03c232fbf4ab42c5957  # main
     with:
       package_name: optimum-intel
     secrets:
