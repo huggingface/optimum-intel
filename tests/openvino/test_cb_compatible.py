@@ -55,6 +55,13 @@ ARCH_TO_CB_COMPATIBLE_SUBMODELS = {
         "task": "image-text-to-text",
         "submodels": ("language_model",),
     },
+    # the target of Gemma4 MTP speculative decoding: sliding window + full attention layers, some of them sharing
+    # the cache of an earlier layer. Its assistant is added below, as it needs the draft model mode
+    "gemma4": {
+        "task": "image-text-to-text",
+        "submodels": ("language_model",),
+        "shared_kv_layers": True,
+    },
     # hybrid Mamba2 + attention language model: the Mamba2 layers become PagedSelectiveSSM / PagedCausalConv1D. The
     # Mamba2 fusions (FuseSSMLoop, SelectiveSSMFusion) only run in this transformation, not on the stateful model
     "nemotron_h": {
@@ -129,6 +136,16 @@ ARCH_TO_CB_COMPATIBLE_SUBMODELS["qwen3_dflash2"] = _DFLASH_DRAFT_SUBMODELS
 if is_transformers_version(">=", "5"):
     ARCH_TO_CB_COMPATIBLE_SUBMODELS["minicpmv4_7_dspark"] = _DFLASH_DRAFT_SUBMODELS
 
+# The Gemma4 MTP assistant is stateless: it reads the key/value cache of the target, which is passed in as inputs.
+# The transformation converts it only in the draft model mode, which older OpenVINO versions lack.
+_DRAFT_MODEL_SUPPORTED = "is_draft_model" in (paged_attention_transformation.__doc__ or "")
+if _DRAFT_MODEL_SUPPORTED and is_transformers_version(">=", "5.8"):
+    ARCH_TO_CB_COMPATIBLE_SUBMODELS["gemma4_assistant"] = {
+        "task": "text-generation",
+        "submodels": ("model",),
+        "draft_model": True,
+    }
+
 # The inputs through which a PagedAttention graph receives the paged cache and its layout.
 _PAGED_ATTENTION_INPUTS = (
     "past_lens",
@@ -158,7 +175,18 @@ class OVContinuousBatchingCompatibilityTest(unittest.TestCase):
                 with self.subTest(submodel=submodel):
                     model = core.read_model(Path(tmpdir) / f"openvino_{submodel}.xml")
                     label = f"{model_arch}/{submodel}"
-                    self._assert_paged_attention_applicable(core, model, label, expected.get("paged_ops", {}))
+                    # layers that share the cache of an earlier layer have a PagedAttention block but no cache of their own
+                    num_cache_layers = None
+                    if expected.get("shared_kv_layers"):
+                        num_cache_layers = config.num_hidden_layers - config.num_kv_shared_layers
+                    self._assert_paged_attention_applicable(
+                        core,
+                        model,
+                        label,
+                        expected.get("paged_ops", {}),
+                        num_cache_layers,
+                        expected.get("draft_model", False),
+                    )
                     if expected.get("paged_causal_conv1d"):
                         self._assert_paged_causal_conv1d(model, config, label)
                     if expected.get("sliding_window"):
@@ -192,14 +220,24 @@ class OVContinuousBatchingCompatibilityTest(unittest.TestCase):
                 windows.append(int(window.get_data().flatten()[0]))
         self.assertEqual(windows, expected, f"{label}: unexpected PagedAttention sliding windows")
 
-    def _assert_paged_attention_applicable(self, core, model, label, paged_ops):
+    def _assert_paged_attention_applicable(
+        self, core, model, label, paged_ops, num_cache_layers=None, draft_model=False
+    ):
         ops = Counter(op.get_type_name() for op in model.get_ops())
         num_sdpa, num_sparse = ops["ScaledDotProductAttention"], ops["SparseAttention"]
         num_attention = num_sdpa + num_sparse
         self.assertGreater(num_attention, 0, f"{label}: no ScaledDotProductAttention or SparseAttention to convert")
 
+        if draft_model:
+            # a model without key/value state is rejected unless it is declared a draft model
+            with self.assertRaises(RuntimeError, msg=f"{label}: a stateless model was accepted as a target"):
+                paged_attention_transformation(model.clone())
+
         try:
-            paged_attention_transformation(model)
+            if draft_model:
+                paged_attention_transformation(model, is_draft_model=True)
+            else:
+                paged_attention_transformation(model)
         except Exception as exc:
             self.fail(f"{label}: SDPA -> PagedAttention transformation is not applicable: {exc}")
 
@@ -223,7 +261,7 @@ class OVContinuousBatchingCompatibilityTest(unittest.TestCase):
         input_names = {name for port in model.inputs for name in port.get_names()}
         for name in _PAGED_ATTENTION_INPUTS:
             self.assertIn(name, input_names, f"{label}: missing PagedAttention input `{name}`")
-        for layer in range(num_attention):
+        for layer in range(num_attention if num_cache_layers is None else num_cache_layers):
             for cache in (f"key_cache.{layer}", f"value_cache.{layer}"):
                 self.assertIn(cache, input_names, f"{label}: missing paged cache input `{cache}`")
 

@@ -11673,6 +11673,28 @@ def gemma4_assistant_forward(
     return {"logits": outputs.logits, "last_hidden_state": outputs.last_hidden_state}
 
 
+def gemma4_assistant_masked_embedder_forward(self, hidden_states, lm_head_weight):
+    # Same as `Gemma4AssistantMaskedEmbedder.forward`, except that the fill value of the logits outside of the
+    # selected clusters stays a tensor: `.item()` would freeze it in the graph as a constant of the dummy inputs.
+    batch, seq_len = hidden_states.shape[:2]
+    centroid_logits = self.centroids(hidden_states)
+
+    _, top_k_indices = torch.topk(centroid_logits, k=self.centroid_intermediate_top_k, dim=-1)
+    canonical_positions_per_cluster = self.token_ordering.long().view(self.num_centroids, self.vocab_size_per_centroid)
+    selected_canonical = canonical_positions_per_cluster[top_k_indices]
+
+    selected_flat = selected_canonical.reshape(-1)
+    selected_embeddings = lm_head_weight[selected_flat].view(
+        batch, seq_len, self.centroid_intermediate_top_k * self.vocab_size_per_centroid, self.hidden_size
+    )
+    selected_logits = (hidden_states.unsqueeze(-2) @ selected_embeddings.transpose(-1, -2)).squeeze(-2)
+    mask_value = selected_logits.min() - 1.0
+
+    output = mask_value.to(hidden_states.dtype).expand(batch, seq_len, self.vocab_size).clone()
+    scatter_idx = selected_canonical.view(batch, seq_len, -1)
+    return output.scatter_(dim=-1, index=scatter_idx, src=selected_logits)
+
+
 class Gemma4AssistantModelPatcher(ModelPatcher):
     def __init__(
         self,
@@ -11685,8 +11707,18 @@ class Gemma4AssistantModelPatcher(ModelPatcher):
         model.forward = types.MethodType(gemma4_assistant_forward, model)
         super().__init__(config, model, model_kwargs)
 
+    def __enter__(self):
+        super().__enter__()
+        # the masked embedder is only present when the assistant uses ordered embeddings
+        masked_embedding = getattr(self._model, "masked_embedding", None)
+        if masked_embedding is not None:
+            masked_embedding.forward = types.MethodType(gemma4_assistant_masked_embedder_forward, masked_embedding)
+
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
+        masked_embedding = getattr(self._model, "masked_embedding", None)
+        if masked_embedding is not None:
+            del masked_embedding.forward
         self._model.forward = self._model._orig_forward
         del self._model._orig_forward
 

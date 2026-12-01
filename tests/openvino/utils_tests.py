@@ -94,6 +94,7 @@ HUB_MODEL_NAMES = {
     "gemma3n": "optimum-intel-internal-testing/tiny-random-gemma3n",
     "gemma3n_text": "optimum-intel-internal-testing/tiny-random-gemma3n-text",
     "gemma4": "optimum-intel-internal-testing/tiny-random-gemma4",
+    "gemma4_assistant": "optimum-intel-internal-testing/tiny-random-gemma4-assistant",
     "gemma4_dflash": "optimum-intel-internal-testing/tiny-random-gemma4-dflash",
     "gemma4_moe": "optimum-intel-internal-testing/tiny-random-gemma4-moe",
     "gemma4_unified": "optimum-intel-internal-testing/tiny-random-gemma4-unified",
@@ -358,6 +359,9 @@ MTP_VLM_MODELS = {
     "qwen4": ("qwen4", "qwen4"),
     "qwen4_moe": ("qwen4_moe", "qwen4_moe"),
 }
+
+# Gemma4 MTP: a standalone assistant that drafts from the key/value states of the (gemma4) target.
+GEMMA4_MTP_MODELS = {"gemma4_assistant": ("gemma4_assistant", "gemma4")}
 
 _ARCHITECTURES_TO_EXPECTED_INT8 = {
     "afmoe": {"model": 16},
@@ -702,6 +706,7 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
     "qwen3_dflash2": {"model": 38},
     "minicpmv4_7_dspark": {"model": 30},
     "muse_glimmer_assistant": {"model": 30},
+    "gemma4_assistant": {"model": 28},
     "qwen3_vl_eagle3": {"model": 18},
     "qwen3_next": {"model": 100},
     "gemma3n": {

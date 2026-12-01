@@ -1712,8 +1712,8 @@ class Gemma4AssistantOpenVINOConfig(OpenVINOConfig):
             "attention_mask": {0: "batch_size", 1: "kv_sequence_length"},
             "full_attention_key": {0: "batch_size", 2: "kv_sequence_length"},
             "full_attention_value": {0: "batch_size", 2: "kv_sequence_length"},
-            "sliding_attention_key": {0: "batch_size", 2: "kv_sequence_length"},
-            "sliding_attention_value": {0: "batch_size", 2: "kv_sequence_length"},
+            "sliding_attention_key": {0: "batch_size", 2: "sliding_kv_sequence_length"},
+            "sliding_attention_value": {0: "batch_size", 2: "sliding_kv_sequence_length"},
         }
 
     @property
