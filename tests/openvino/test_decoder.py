@@ -268,9 +268,6 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         model_id = MODEL_NAMES[model_arch]
         trust_remote_code = model_arch in REMOTE_CODE_MODELS
         tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=trust_remote_code)
-        if model_arch == "minicpm5_moe":
-            # the checkpoint tokenizer returns `token_type_ids`, which the checkpoint model does not accept
-            tokenizer.model_input_names = ["input_ids", "attention_mask"]
         if tokenizer.pad_token is None:
             if tokenizer.eos_token is not None:
                 tokenizer.pad_token = tokenizer.eos_token
@@ -425,6 +422,7 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
             "llama4",
             "exaone4",
             "phimoe",
+            "minicpm5_moe",
         ]:
             transformers_model.to(torch.float32)
 
@@ -721,9 +719,6 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
             self.skipTest("Incompatible modeling code")
 
         tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=model_arch in REMOTE_CODE_MODELS)
-        if model_arch == "minicpm5_moe":
-            # the checkpoint tokenizer returns `token_type_ids`, which the checkpoint model does not accept
-            tokenizer.model_input_names = ["input_ids", "attention_mask"]
         if model_arch == "persimmon":
             tokenizer.pad_token_id = tokenizer.bos_token_id
             tokenizer.eos_token_id = tokenizer.bos_token_id
@@ -804,7 +799,7 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         set_seed(SEED)
         with mock_torch_cuda_is_available("awq" in model_arch or "gptq" in model_arch):
             transformers_model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
-        if model_arch in ["arctic", "gemma3_text", "phimoe", "llama"] or "mxfp4" in model_arch:
+        if model_arch in ["arctic", "gemma3_text", "phimoe", "llama", "minicpm5_moe"] or "mxfp4" in model_arch:
             transformers_model.to(torch.float32)
 
         # fixed in https://github.com/huggingface/transformers/pull/43445, still needed for v5.0

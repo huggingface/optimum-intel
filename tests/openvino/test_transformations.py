@@ -187,7 +187,6 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
             "TransposeMatMul",
         ],
         "compile": [
-            "TSShapeOfForward",
             "StatefulSDPAFusion",
             "SDPASubgraphFusion",
             "CommonDecompositions",
