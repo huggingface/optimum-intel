@@ -281,7 +281,7 @@ HUB_MODEL_NAMES = {
     "ltx2.3": "optimum-intel-internal-testing/tiny-random-ltx2.3",
     "ltx2.5": "optimum-intel-internal-testing/tiny-random-ltx2.5",
     "zamba2": "optimum-intel-internal-testing/tiny-random-zamba2",
-    "qwen3_eagle3": "AngelSlim/Qwen3-1.7B_eagle3",
+    "qwen3_eagle3": "optimum-intel-internal-testing/qwen3-eagle3",
     "qwen3_eagle3_target": "Qwen/Qwen3-1.7B",
     "flux.2-klein": "optimum-intel-internal-testing/tiny-random-flux.2-klein",
     "z-image": "optimum-intel-internal-testing/tiny-random-z-image",
