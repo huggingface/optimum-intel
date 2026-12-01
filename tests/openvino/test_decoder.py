@@ -102,6 +102,7 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         "chatglm",
         "minicpm",
         "minicpm3",
+        "minicpm5_moe",
         "arctic",
         "deepseek",
         ## not supporter after v5
@@ -230,6 +231,7 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         "glm": 28,
         "mistral-nemo": 8,
         "minicpm3": 6,
+        "minicpm5_moe": 3,
         "phimoe": 2,
         "deepseek": 2,
         "opt_gptq": 12,
@@ -420,6 +422,7 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
             "llama4",
             "exaone4",
             "phimoe",
+            "minicpm5_moe",
         ]:
             transformers_model.to(torch.float32)
 
@@ -796,7 +799,7 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         set_seed(SEED)
         with mock_torch_cuda_is_available("awq" in model_arch or "gptq" in model_arch):
             transformers_model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
-        if model_arch in ["arctic", "gemma3_text", "phimoe", "llama"] or "mxfp4" in model_arch:
+        if model_arch in ["arctic", "gemma3_text", "phimoe", "llama", "minicpm5_moe"] or "mxfp4" in model_arch:
             transformers_model.to(torch.float32)
 
         # fixed in https://github.com/huggingface/transformers/pull/43445, still needed for v5.0
