@@ -454,6 +454,10 @@ class VLMPipelineTestCase(unittest.TestCase):
                 config._name_or_path = model_id
             tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=trust_remote_code)
             processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=trust_remote_code)
+            genai_kwargs = dict(self.GEN_KWARGS)
+            if model_arch == "minicpmv4_6":
+                # The older Transformers vision merger cannot reshape crops with unequal patch counts.
+                processor.image_processor.max_slice_nums = genai_kwargs["max_slice_nums"] = 1
             # On NPU, the optimum models cannot be loaded, so we use the preprocess_inputs method
             # from the model class directly
             model_cls = MODEL_TYPE_TO_CLS_MAPPING[config.model_type]
@@ -496,7 +500,7 @@ class VLMPipelineTestCase(unittest.TestCase):
                 images=[ov.Tensor(np.array(image))],
                 ignore_eos=True,
                 apply_chat_template=apply_chat_template,
-                **self.GEN_KWARGS,
+                **genai_kwargs,
             ).texts[0]
         finally:
             # Release on failure too: a failing test's traceback keeps its frame locals alive for the
