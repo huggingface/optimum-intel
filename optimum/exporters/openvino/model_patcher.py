@@ -5102,9 +5102,14 @@ class Qwen3OmniMoeAudioEncoderPatcher(ModelPatcher):
             aftercnn_lens: torch.Tensor,
             cu_seqlens: torch.Tensor = None,
         ) -> torch.Tensor:
-            # Uses 3D batched attention with masks instead of cu_seqlens (Qwen3ASR pattern).
-            # This avoids the correctness bug where cu_seqlens calculated for compacted
-            # representation was applied to flattened padded embeddings.
+            # `n_window_infer`-based windowed attention.
+            # Windows are moved into the batch dimension, `_prepare_inputs` should pad every
+            # audio's chunk count up to a multiple of R = n_window_infer // (n_window * 2),
+            # so a window is exactly R consecutive conv chunks and never spans two audios.
+            # The graph additionally pads the total chunk count up to a multiple of R, so inputs
+            # that are not padded per audio (e.g. a single audio) are still valid.
+            # Each window then is processed independently with a per-window padding mask.
+            R = self.n_window_infer // (self.n_window * 2)
             padded_feature = padded_feature.unsqueeze(1)
             padded_embed = torch.nn.functional.gelu(self.conv2d1(padded_feature))
             padded_embed = torch.nn.functional.gelu(self.conv2d2(padded_embed))
@@ -5119,17 +5124,31 @@ class Qwen3OmniMoeAudioEncoderPatcher(ModelPatcher):
             )
             padded_embed = padded_embed + positional_embedding
 
-            hidden_states = padded_embed
+            batch, aftercnn_time, embed_dim = padded_embed.shape
+            num_windows = (batch + R - 1) // R
+            window_len = R * aftercnn_time
 
-            # Create attention mask from padding mask: masked positions get -inf
-            # Shape: (batch, 1, 1, time) for broadcasting across heads and query positions
-            attention_mask = (~padded_mask_after_cnn.bool()).float()
-            attention_mask = attention_mask.masked_fill(attention_mask.bool(), float("-inf"))
-            attention_mask = attention_mask.unsqueeze(1).unsqueeze(2)
+            embed_pad = torch.zeros_like(padded_embed[:1]).expand(R - 1, -1, -1)
+            padded_embed = torch.cat([padded_embed, embed_pad], dim=0)[: num_windows * R]
+
+            valid_mask = padded_mask_after_cnn.bool()
+            mask_pad = torch.zeros_like(valid_mask[:1]).expand(R - 1, -1)
+            valid_mask = torch.cat([valid_mask, mask_pad], dim=0)[: num_windows * R]
+
+            hidden_states = padded_embed.reshape(num_windows, window_len, embed_dim)
+
+            window_valid = valid_mask.reshape(num_windows, window_len)
+            attention_mask = torch.zeros(
+                (num_windows, window_len), dtype=padded_embed.dtype, device=padded_embed.device
+            )
+            attention_mask = attention_mask.masked_fill(~window_valid, torch.finfo(padded_embed.dtype).min)
+            attention_mask = attention_mask.view(num_windows, 1, 1, window_len)
 
             for encoder_layer in self.layers:
                 layer_outputs = encoder_layer(hidden_states, attention_mask=attention_mask)
                 hidden_states = layer_outputs[0]
+
+            hidden_states = hidden_states.reshape(num_windows * R, aftercnn_time, embed_dim)[:batch]
 
             hidden_states = self.ln_post(hidden_states)
             hidden_states = self.proj1(hidden_states)
@@ -7421,7 +7440,7 @@ class ConvSequenceTransform(torch.nn.Module):
         decoder_kernel_applied = new_upd_conv_state.sum(dim=-1, keepdim=True)
         decoder_kernel_applied = decoder_kernel_applied.squeeze(2)
         if self.use_conv_bias:
-            decoder_kernel_applied += self.conv_bias
+            decoder_kernel_applied = decoder_kernel_applied + self.conv_bias
         decoder_kernel_applied = decoder_kernel_applied.unsqueeze(-1)
 
         # Select the correct result
@@ -7479,7 +7498,9 @@ def mamba_mixer_forward(
         hidden_states, conv_state = self.conv_sequence_transform(
             hidden_states, cache_position, cache_params.conv_states[self.layer_idx]
         )
-        cache_params.conv_states[self.layer_idx] = conv_state
+        # store updated state in a dict instead of mutating the input list in place
+        # (in-place list item assignment is rejected by openvino since 2026.5)
+        cache_params.updated_conv_states[self.layer_idx] = conv_state
     else:
         ssm_state = torch.zeros(
             (batch_size, self.intermediate_size, self.ssm_state_size), device=hidden_states.device, dtype=dtype
@@ -7516,7 +7537,7 @@ def mamba_mixer_forward(
     scan_output = scan_output * self.act(gate)
 
     if cache_params is not None:
-        cache_params.ssm_states[self.layer_idx].copy_(ssm_state)
+        cache_params.updated_ssm_states[self.layer_idx] = ssm_state
 
     # 4. Final linear projection
     contextualized_states = self.out_proj(scan_output.transpose(1, 2))  # [batch, seq_len, hidden_size]
@@ -7560,6 +7581,8 @@ class MambaPatcher(ModelPatcher):
                 self.ssm_state_size = config.state_size
                 self.conv_kernel_size = config.conv_kernel
                 self.device = torch.device(device) if device is not None else torch.device("cpu")
+                self.updated_conv_states = {}
+                self.updated_ssm_states = {}
 
                 if conv_states is not None:
                     self.conv_states = conv_states
@@ -7620,7 +7643,10 @@ class MambaPatcher(ModelPatcher):
 
             if use_cache:
                 present_ssm_conv_states = []
-                for ssm_state, conv_state in zip(result.cache_params.ssm_states, result.cache_params.conv_states):
+                for ssm_state, conv_state in zip(
+                    [result.cache_params.updated_ssm_states[i] for i in range(len(result.cache_params.ssm_states))],
+                    [result.cache_params.updated_conv_states[i] for i in range(len(result.cache_params.ssm_states))],
+                ):
                     present_ssm_conv_states.append(
                         (
                             ssm_state,
