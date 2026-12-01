@@ -478,7 +478,6 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
         "sym": False,
         "group_size": 128,
         "ratio": 1.0,
-        "group_size_fallback": "ignore",
         "dq_group_size": 128,
     },
     "google/gemma-4-E4B-it": {
@@ -611,6 +610,36 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
         "ratio": 1.0,
         "dataset": "gsm8k",
         "scale_estimation": True,
+    },
+    "openbmb/MiniCPM5-15B-A2.5B": {
+        "quantization_configs": {
+            "model": {
+                "config_class": "minicpm_ocr",
+                # int8: all but routed experts, embeddings, router and rotary
+                "first_stage": {
+                    "bits": 8,
+                    "sym": False,
+                    "weight_only": True,
+                    "ignored_scope": {
+                        "patterns": [
+                            ".*\\.mlp\\.experts/.*",
+                            ".*embed_tokens.*",
+                            ".*\\.mlp\\.gate/.*",
+                            ".*rotary_emb.*",
+                        ]
+                    },
+                },
+                # int4: routed experts, embeddings; router and rotary stay uncompressed
+                "second_stage": {
+                    "bits": 4,
+                    "sym": False,
+                    "group_size": 128,
+                    "ratio": 1.0,
+                    "all_layers": True,
+                    "ignored_scope": {"patterns": [".*\\.mlp\\.gate/.*", ".*rotary_emb.*"]},
+                },
+            },
+        },
     },
     "LiquidAI/LFM3-Omni-2B": {"bits": 4, "sym": False, "group_size": 64},
     "LiquidAI/LFM3-1.7B": {"bits": 4, "sym": False, "group_size": 64},
@@ -1371,7 +1400,7 @@ class OVWeightQuantizationConfig(OVQuantizationConfigBase):
         lora_correction: bool = None,
         backup_precision: Optional[str] = None,
         statistics_path: Optional[str] = None,
-        group_size_fallback: Optional[str] = None,
+        group_size_fallback: Optional[str] = "ignore",
         dq_group_size: Optional[int] = None,
         scoped_configs: Optional[List[dict]] = None,
         **kwargs,
