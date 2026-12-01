@@ -745,9 +745,7 @@ class MiniCPMOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
     "minicpm5_moe", *["text-generation", "text-generation-with-past"], library_name="transformers"
 )
 class MiniCPM5MoeOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
-    # no native transformers implementation yet, the checkpoint code (`trust_remote_code`) uses the transformers 4.x API
-    MIN_TRANSFORMERS_VERSION = "4.57.6"
-    MAX_TRANSFORMERS_VERSION = "4.57.6"
+    MIN_TRANSFORMERS_VERSION = "5.25.0"
     DUMMY_INPUT_GENERATOR_CLASSES = (DummyTextInputGenerator, MistralDummyPastKeyValuesGenerator)
     DUMMY_PKV_GENERATOR_CLASS = MistralDummyPastKeyValuesGenerator
     NORMALIZED_CONFIG_CLASS = NormalizedTextConfig

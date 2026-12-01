@@ -865,8 +865,6 @@ REMOTE_CODE_MODELS = (
     "lfm3",
     "lfm3_vl",
     "lfm3_omni",
-    # MiniCPM5-MoE has no native transformers implementation yet, its checkpoint code needs transformers<=4.57.6
-    "minicpm5_moe",
 )
 
 if is_transformers_version("<", "5"):

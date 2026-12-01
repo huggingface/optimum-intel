@@ -138,6 +138,6 @@ jobs:
       - if: ${{ matrix.test-pattern == '*export*' }}
         name: Test MiniCPM5-MoE
         run: |
-          # the checkpoint code of MiniCPM5-MoE runs on transformers 4.57.6 only
-          uv pip install transformers==4.57.6
+          # native MiniCPM5-MoE is not in a transformers release yet (huggingface/transformers#51218)
+          uv pip install git+https://github.com/huggingface/transformers.git@main
           RUN_SLOW=true pytest tests/openvino/test_{cb_compatible,decoder,export,exporters_cli,quantization,transformations}.py -k "minicpm5_moe" --durations=0

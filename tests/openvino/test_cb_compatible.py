@@ -63,7 +63,7 @@ ARCH_TO_CB_COMPATIBLE_SUBMODELS = {
         # one of each per Mamba2 layer of the tiny model
         "paged_ops": {"PagedSelectiveSSM": 2, "PagedCausalConv1D": 2},
     },
-    # full attention MoE with gated attention, remote code only
+    # full attention MoE with gated attention
     "minicpm5_moe": {
         "task": "text-generation-with-past",
         "submodels": ("model",),
