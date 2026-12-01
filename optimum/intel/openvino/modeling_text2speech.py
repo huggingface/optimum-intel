@@ -45,7 +45,7 @@ from ...exporters.openvino import main_export
 from ...exporters.openvino.stateful import model_has_state
 from . import OV_DECODER_NAME, OV_ENCODER_NAME
 from .configuration import OVConfig, OVWeightQuantizationConfig
-from .modeling_base import OVBaseModel, OVModelPart
+from .modeling_base import OVBaseModel, OVModelPart, core
 from .modeling_seq2seq import (
     INPUTS_DOCSTRING,
     OVModelForSeq2SeqLM,
@@ -403,6 +403,70 @@ class OVQwen3TTSCodecDecoder(_OVQwen3TTSPart):
         self.compile()
         audio_codes = codes if isinstance(codes, np.ndarray) else codes.detach().cpu().numpy()
         return torch.from_numpy(self.request(audio_codes.astype(np.int64))[0]).clone()
+
+
+class OVQwen3TTSStatefulCodecDecoder(_OVQwen3TTSPart):
+    """The codec decoder run block by block, carrying the causal state between calls.
+
+    The exported graph takes ``audio_codes``, the frame offset ``position`` and the decoder's causal state
+    (convolution histories, transposed-convolution tails, sliding-window key/value caches) as inputs and returns
+    the next state. It is compiled for a static block of :attr:`BLOCK_FRAMES` frames, with the state held in
+    OpenVINO variables (``MakeStateful``). That happens on a clone, so ``model`` itself, which is what saving
+    writes, keeps the exported graph.
+
+    Replaces the decoder's ``forward`` and ``chunked_decode``. The codes go through in one pass, so nothing is
+    decoded twice and there are no window seams; the output equals a one-shot decode up to float rounding, since
+    the decoder is causal.
+    """
+
+    BLOCK_FRAMES = 4
+
+    def compile(self):
+        if self.request is not None:
+            return
+        from openvino.passes import MakeStateful, Manager
+
+        model = self.model.clone()
+        state_names = [port.get_any_name() for port in model.inputs if port.get_any_name().startswith("state.")]
+        self._num_quantizers = int(model.input("audio_codes").get_partial_shape()[1].get_length())
+        model.reshape({"audio_codes": [1, self._num_quantizers, self.BLOCK_FRAMES]})
+        manager = Manager()
+        manager.register_pass(MakeStateful({name: f"new_{name}" for name in state_names}))
+        manager.run_passes(model)
+        logger.info(f"Compiling the {self._model_name} to {self._device} ...")
+        self.request = core.compile_model(model, self._device, self.ov_config).create_infer_request()
+        self._block_codes = openvino.Tensor(np.zeros([1, self._num_quantizers, self.BLOCK_FRAMES], np.int64))
+        self._position = openvino.Tensor(np.zeros([], np.int64))
+        self.request.set_tensor("audio_codes", self._block_codes)
+        self.request.set_tensor("position", self._position)
+
+    def reset_state(self) -> None:
+        if self.request is not None:
+            self.request.reset_state()
+
+    def _decode_one(self, codes: np.ndarray) -> np.ndarray:
+        """Decode ``codes`` of shape ``[Q, T]`` from a fresh state; returns the waveform ``[1, T * upsample]``."""
+        frames = codes.shape[1]
+        block_codes = self._block_codes.data
+        self.reset_state()
+        waveform = []
+        for start in range(0, frames, self.BLOCK_FRAMES):
+            count = min(self.BLOCK_FRAMES, frames - start)
+            block_codes[0, :, :count] = codes[:, start : start + count]
+            block_codes[0, :, count:] = 0  # the tail block is zero-padded; the decoder is causal, so only its end is affected
+            self._position.data[...] = start
+            self.request.infer()
+            samples = self.request.get_tensor("waveform").data.reshape(1, -1)
+            waveform.append(samples[:, : samples.shape[1] * count // self.BLOCK_FRAMES].copy())
+        return np.concatenate(waveform, axis=1)
+
+    def forward(self, codes, *args, **kwargs):
+        """``codes`` is ``[batch, num_quantizers, frames]``; returns the waveform ``[batch, 1, samples]``."""
+        self.compile()
+        audio_codes = codes if isinstance(codes, np.ndarray) else codes.detach().cpu().numpy()
+        audio_codes = audio_codes.astype(np.int64)
+        waveform = np.stack([self._decode_one(sample) for sample in audio_codes])
+        return torch.from_numpy(waveform)
 
 
 @add_start_docstrings(
@@ -1184,6 +1248,7 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
             "speaker_encoder": "openvino_speaker_encoder.xml",
             "codec_encoder": "openvino_codec_encoder.xml",
             "codec_decoder": "openvino_codec_decoder.xml",
+            "codec_decoder_stateful": "openvino_codec_decoder_stateful.xml",
         }
 
     # Every component compiles with the device defaults unless the caller says otherwise. An
@@ -1208,14 +1273,15 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
     # ``{"KV_CACHE_PRECISION": "f32"}`` for the two stacks. A setting the device does not advertise
     # is dropped rather than failing the compile.
 
-    # IRs the export writes for other runtimes (OpenVINO GenAI) and that this class neither loads nor
-    # compresses: the explicit-state codec decoder that streams audio block by block. ``save_pretrained``
-    # copies them along, otherwise a saved model would silently lose its stateful streaming decoder.
-    _PASSTHROUGH_IRS = ("openvino_codec_decoder_stateful",)
-
     # The components every export carries, whatever the variant, and so the ones a directory has
     # to hold before a previous conversion may be reused instead of repeated. The speaker encoder
     # is left out because only the voice-clone (``base``) checkpoints have one.
+    #
+    # ``codec_decoder_stateful`` is left out too: every export writes it, but exports from before it
+    # existed only have the one-shot ``codec_decoder`` and must stay loadable. Where both are present
+    # the stateful decoder is the one installed and the one-shot graph is not even compiled; it is
+    # only kept in the directory for other runtimes. Without the stateful decoder, the one-shot one
+    # decodes in the 300-frame windows with left context that ``chunked_decode`` cuts the codes into.
     _MANDATORY_COMPONENTS = (
         "talker_model",
         "code_predictor_model",
@@ -1695,6 +1761,7 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
         self.speaker_encoder = build("speaker_encoder", OVQwen3TTSSpeakerEncoder)
         self.codec_encoder = build("codec_encoder", OVQwen3TTSCodecEncoder)
         self.codec_decoder = build("codec_decoder", OVQwen3TTSCodecDecoder)
+        self.codec_decoder_stateful = build("codec_decoder_stateful", OVQwen3TTSStatefulCodecDecoder)
 
     def _check_required_parts(self) -> None:
         """Falling back to PyTorch is only possible where PyTorch weights exist.
@@ -1704,7 +1771,9 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
         """
         required = set()
         if not self._codec_weights_present:
-            required |= {"codec_encoder", "codec_decoder"}
+            required.add("codec_encoder")
+            if self.codec_decoder_stateful is None:
+                required.add("codec_decoder")
         if not self._weights_present:
             required |= {
                 "talker_model",
@@ -1746,7 +1815,9 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
         rewrites the IRs, as ``_main_quantize`` does, asks for the graphs to be left alone.
         """
         self._install_parts()
-        for component in self.components.values():
+        for name, component in self.components.items():
+            if name == "codec_decoder" and self.codec_decoder_stateful is not None:
+                continue  # the stateful decoder is the one installed; the one-shot graph is not needed
             component.compile()
 
     def _patch_forward(self, module, attribute: str, replacement) -> None:
@@ -1783,8 +1854,14 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
             self._patch_forward(self.model.speaker_encoder, "forward", self.speaker_encoder.forward)
         if self.codec_encoder is not None:
             self._patch_forward(self.model.speech_tokenizer.model.encoder, "encode", self.codec_encoder.encode)
-        if self.codec_decoder is not None:
-            self._patch_forward(self.model.speech_tokenizer.model.decoder, "forward", self.codec_decoder.forward)
+        decoder = self.model.speech_tokenizer.model.decoder
+        if self.codec_decoder_stateful is not None:
+            # One stateful pass over all the codes replaces the 300-frame windows with left context that
+            # ``chunked_decode`` cuts the sequence into.
+            self._patch_forward(decoder, "forward", self.codec_decoder_stateful.forward)
+            self._patch_forward(decoder, "chunked_decode", self.codec_decoder_stateful.forward)
+        elif self.codec_decoder is not None:
+            self._patch_forward(decoder, "forward", self.codec_decoder.forward)
 
         self._parts_installed = True
 
@@ -2009,11 +2086,6 @@ class _OVModelForQwen3TTS(OVModelForTextToSpeechSeq2Seq):
                 "speech_tokenizer": "neural codec (speech tokenizer) configuration",
             }
             self._copy_assets(source, save_directory, set(asset_files), set(asset_dirs))
-            for stem in self._PASSTHROUGH_IRS:
-                for suffix in (".xml", ".bin"):
-                    ir_file = source / f"{stem}{suffix}"
-                    if ir_file.is_file() and (save_directory / ir_file.name).resolve() != ir_file.resolve():
-                        shutil.copy2(ir_file, save_directory / ir_file.name)
         elif not self._is_complete_export(save_directory):
             # Fallback to main_export when there is no complete export to copy from.
             # This happens when an instance is loaded with `export=False`.

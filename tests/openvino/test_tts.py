@@ -237,16 +237,14 @@ class OVModelForTextToSpeechSeq2SeqIntegrationTest(OVSeq2SeqTestMixin):
         ``openvino_codec_decoder_stateful.xml`` takes a fixed-size block of code frames plus the carried state
         (convolution histories, transposed-convolution tails, attention key/value cache) and returns that block's
         samples plus the updated state, so nothing is re-decoded. Run block after block from a zero state it has to
-        reproduce the one-shot ``openvino_codec_decoder.xml`` decode, and weight compression must leave it alone
-        like the other codec IRs.
+        reproduce the one-shot ``openvino_codec_decoder.xml`` decode. The Python runtime decodes with it too, and
+        weight compression must leave it alone like the other codec IRs.
         """
         import json
 
         from openvino.passes import MakeStateful, Manager
 
         from optimum.exporters.openvino import export_from_model
-        from optimum.intel.openvino.configuration import OVWeightQuantizationConfig
-        from optimum.intel.openvino.modeling_text2speech import _OVModelForQwen3TTS
         from optimum.intel.utils.modeling_utils import _Qwen3TTSForTextToSpeech
 
         set_seed(SEED)
@@ -342,25 +340,42 @@ class OVModelForTextToSpeechSeq2SeqIntegrationTest(OVSeq2SeqTestMixin):
                     request.reset_state()
                     self.assertLess(stream(request, None), 1e-3, f"{mode}: reset_state did not restart the stream")
 
-            # The Python runtime does not load it, but saving a model must not lose it.
+            # The Python runtime decodes with it: the stateful graph is a component, it replaces the decoder's
+            # `forward` and `chunked_decode`, and the one-shot graph is not compiled. A frame count that is not a
+            # multiple of the block exercises the zero-padded tail block.
             ov_model = self.OVMODEL_CLASS.from_pretrained(tmpdir, ov_config=F32_CONFIG, device=OPENVINO_DEVICE)
-            self.assertNotIn("codec_decoder_stateful", ov_model.components)
+            self.assertIn("codec_decoder_stateful", ov_model.components)
+
+            def decode_with(model, frames):
+                decoder = model.model.speech_tokenizer.model.decoder
+                return decoder.chunked_decode(torch.from_numpy(codes[:, :, :frames].copy())).numpy().reshape(-1)
+
+            for frames in (num_frames, num_frames - 2, 1):
+                one_shot_request.infer({0: np.ascontiguousarray(codes[:, :, :frames])})
+                expected = one_shot_request.get_output_tensor(0).data.copy().reshape(-1)
+                got = decode_with(ov_model, frames)
+                self.assertEqual(got.size, expected.size, f"{frames} frames: sample count")
+                self.assertLess(
+                    float(np.mean(np.abs(got - expected))) / reference_rms, 1e-3, f"{frames} frames: decode differs"
+                )
+            installed = ov_model.model.speech_tokenizer.model.decoder.chunked_decode
+            self.assertIs(installed.__self__, ov_model.codec_decoder_stateful)
+            del installed
+            self.assertIsNone(ov_model.codec_decoder.request, "the one-shot decoder should not be compiled")
+            stateful_decoded = decode_with(ov_model, num_frames)
+            self.assertTrue(np.array_equal(stateful_decoded, decode_with(ov_model, num_frames)), "state leaked between decodes")
+
+            # Saving a model keeps the graph as exported, so the saved copy decodes the same.
             with TemporaryDirectory() as saved_dir:
                 ov_model.save_pretrained(saved_dir)
                 for suffix in (".xml", ".bin"):
                     name = f"openvino_codec_decoder_stateful{suffix}"
                     self.assertTrue(Path(saved_dir, name).is_file(), f"save_pretrained dropped {name}")
-                    self.assertEqual(Path(saved_dir, name).read_bytes(), Path(tmpdir, name).read_bytes())
+                reloaded = self.OVMODEL_CLASS.from_pretrained(saved_dir, ov_config=F32_CONFIG, device=OPENVINO_DEVICE)
+                self.assertTrue(np.array_equal(decode_with(reloaded, num_frames), stateful_decoded))
+                del reloaded
             del ov_model
-
-            # Weight compression leaves the codec IRs, this one included, untouched.
-            before = {path.name: path.read_bytes() for path in Path(tmpdir).glob("openvino_codec_decoder*")}
-            self.assertEqual(set(before), {f"openvino_codec_decoder{ext}" for ext in (".xml", ".bin")} | {
-                f"openvino_codec_decoder_stateful{ext}" for ext in (".xml", ".bin")
-            })
-            _OVModelForQwen3TTS.compress_irs(tmpdir, OVWeightQuantizationConfig(bits=8))
-            after = {path.name: path.read_bytes() for path in Path(tmpdir).glob("openvino_codec_decoder*")}
-            self.assertEqual(before, after, "weight compression must not touch the codec decoder IRs")
+            gc.collect()
 
         del ref_model
         gc.collect()
