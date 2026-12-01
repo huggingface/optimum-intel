@@ -144,7 +144,7 @@ def _set_runtime_options(
         # Qwen3-TTS decoder stacks are stateful, but that is decided per model in
         # `_get_submodels_and_export_configs` rather than on the export config, so the check above
         # misses them. Without the scale the code predictor logits overflow fp16 on GPU.
-        if library_name == "qwen3_tts" and model_name in ("talker_model", "code_predictor_model"):
+        if library_name == "qwen3_tts" and model_name in ("talker_model", "code_predictor_model", "code_predictor_fused"):
             sub_export_config.runtime_options["ACTIVATIONS_SCALE_FACTOR"] = "8.0"
         # The Fun-ASR-Nano decoder overflows fp16 on GPU and only emits token 0 without activation
         # scaling. The GPU plugin ignores the default 8.0 written above for LLM-like (KV-cache) models,
@@ -677,7 +677,7 @@ def _save_qwen3_tts_config_and_assets(model, output: Path):
 
     # Repository bookkeeping and any IR a source directory already holds (so a freshly exported
     # graph is not clobbered) are not part of the export.
-    skip_names = {".git", ".gitattributes", ".cache", "openvino_talker_model.xml", "openvino_talker_model.bin"}
+    skip_names = {".git", ".gitattributes", ".cache"}
     ignore_weights = shutil.ignore_patterns(*weight_patterns)
 
     # Exporting a directory onto itself: the assets are already in place, and copying would
@@ -686,7 +686,11 @@ def _save_qwen3_tts_config_and_assets(model, output: Path):
         return
 
     for item in src.iterdir():
-        if item.name in skip_names or ignore_weights(str(src), [item.name]):
+        if (
+            item.name in skip_names
+            or (item.name.startswith("openvino_") and item.suffix in (".xml", ".bin"))
+            or ignore_weights(str(src), [item.name])
+        ):
             continue
         dest = output / item.name
         if item.is_dir():
@@ -843,7 +847,7 @@ def export_from_model(
     if library_name == "qwen3_tts":
         custom_architecture = True
         custom_export_configs, fn_get_submodels = _get_qwen3_tts_submodels_fn_and_export_configs(
-            model, library_name, task, preprocessors, custom_export_configs, fn_get_submodels
+            model, library_name, task, preprocessors, custom_export_configs, fn_get_submodels, model_kwargs=model_kwargs
         )
 
     is_sensevoice = library_name == "funasr" and getattr(model.config, "export_model_type", None) == "sense_voice"
@@ -888,6 +892,47 @@ def export_from_model(
         files_subpaths = ["openvino_" + model_name + ".xml" for model_name in models_and_export_configs.keys()]
     elif library_name == "qwen3_tts":
         _save_qwen3_tts_config_and_assets(model, output)
+        from optimum.exporters.openvino.qwen3_tts_utils import (
+            StreamDecoderSpec,
+            build_qwen3_tts_openvino_config_metadata,
+            write_qwen3_tts_openvino_config,
+        )
+
+        stream_specs = []
+        decode_upsample_rate = int(
+            getattr(
+                getattr(getattr(model, "speech_tokenizer", None), "model", None),
+                "config",
+                None,
+            )
+            and getattr(model.speech_tokenizer.model.config, "decode_upsample_rate", 1920)
+            or 1920
+        )
+        fused_mode = None
+        fused_top_k = 50
+        for sub_name, (_, sub_cfg) in models_and_export_configs.items():
+            if sub_name.startswith("codec_decoder_stream_"):
+                stream_specs.append(
+                    StreamDecoderSpec(
+                        left_context_frames=int(getattr(sub_cfg, "left_context_frames", 0)),
+                        chunk_frames=int(getattr(sub_cfg, "chunk_frames", 8)),
+                    )
+                )
+                decode_upsample_rate = int(getattr(sub_cfg, "decode_upsample_rate", decode_upsample_rate))
+            elif sub_name == "code_predictor_fused":
+                fused_mode = str(getattr(sub_cfg, "subcode_mode", "greedy"))
+                fused_top_k = int(getattr(sub_cfg, "top_k", 50))
+        qwen3_tts_meta = build_qwen3_tts_openvino_config_metadata(
+            stream_specs=stream_specs,
+            decode_upsample_rate=decode_upsample_rate,
+            fused_subcode_mode=fused_mode,
+            fused_subcode_top_k=fused_top_k,
+        )
+        write_qwen3_tts_openvino_config(
+            output,
+            qwen3_tts_meta,
+            dtype=getattr(ov_config, "dtype", None) if ov_config is not None else None,
+        )
         files_subpaths = ["openvino_" + model_name + ".xml" for model_name in models_and_export_configs.keys()]
     elif is_sensevoice:
         _save_sensevoice_config_and_assets(model, output)
