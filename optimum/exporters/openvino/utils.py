@@ -117,18 +117,16 @@ def is_auto_compression_disabled(model: Any) -> bool:
     Whether `model` is excluded from the automatic, size-based int8 weight compression that
     `main_export` applies when no weight format is requested and nncf is installed.
 
-    LTX-2 is the only such family so far: its transformer and text encoder are both far above
-    `_MAX_UNCOMPRESSED_SIZE`, so they would always be compressed, and int8 weights cost too much
-    video quality for a silent default (measured on LTX-2.0: wwb similarity 0.80 for int8 against the
-    fp32 reference). Compression is still applied when asked for explicitly via `--weight-format` /
-    `--quant-mode`, and to the submodels that have an entry in the int8 config registered for the
-    model in `_DEFAULT_8BIT_WQ_CONFIGS` (e.g. LTX-2.3, LTX-2.5), which is tuned to keep the quality,
-    if the installed NNCF version supports it.
-
-    Every LTX-2 pipeline this exporter registers (see `_DIFFUSERS_TASKS_TO_MODEL_MAPPINGS` in
-    `model_configs.py`) is listed explicitly: `LTX2ImageToVideoPipeline` and `LTX2ConditionPipeline`
-    do not subclass `LTX2Pipeline`.
+    Excluded families:
+      - Qwen3-TTS: 1.7B talker exceeds `_MAX_UNCOMPRESSED_SIZE` and requires component-wise
+        quantization (`int4_sym` / `int8_sym` with sensitive-layer protection, leaving codec,
+        speaker encoder, and subcode in FP16) rather than generic `int8_asym`.
+      - LTX-2: its transformer and text encoder exceed `_MAX_UNCOMPRESSED_SIZE` and lose too much
+        video quality under generic `int8_asym`.
     """
+    if getattr(model, "_qwen3_tts_model", False) or getattr(getattr(model, "config", None), "model_type", None) == "qwen3_tts":
+        return True
+
     if not is_diffusers_available():
         return False
 
@@ -543,6 +541,7 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
     preprocessors: List = None,
     custom_export_configs: Dict[str, "OpenVINOConfig"] = None,
     fn_get_submodels: Callable = None,
+    model_kwargs: Optional[Dict[str, Any]] = None,
 ):
     # Qwen3-TTS is split into the fewest graphs its call structure allows, so that the export
     # carries no PyTorch weights at all. The generation orchestration (sampling, m-RoPE index
@@ -550,6 +549,7 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
     #
     #   talker_model          28-layer decoder + codec_head, one call per 12.5 Hz frame
     #   code_predictor_model   5-layer decoder + per-depth lm_head, num_code_groups-1 per frame
+    #   code_predictor_fused   (optional) single-dispatch cached 15-group subcode graph
     #   text_embeddings        text token ids -> talker hidden states (projection baked in)
     #   talker_embeddings      first-codebook ids -> talker hidden states
     #   code_predictor_embeddings  per-depth residual tables, stacked and picked by step
@@ -565,13 +565,42 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
     from optimum.exporters.openvino.model_configs import (
         Qwen3TTSCodecDecoderOpenVINOConfig,
         Qwen3TTSCodecEncoderOpenVINOConfig,
+        Qwen3TTSCodecStreamDecoderOpenVINOConfig,
         Qwen3TTSDecoderStackOpenVINOConfig,
         Qwen3TTSEmbeddingOpenVINOConfig,
         Qwen3TTSSpeakerEncoderOpenVINOConfig,
         Qwen3TTSSteppedDecoderStackOpenVINOConfig,
         Qwen3TTSSteppedEmbeddingOpenVINOConfig,
+        Qwen3TTSSubcodeFusedOpenVINOConfig,
         Qwen3TTSTextEmbeddingOpenVINOConfig,
     )
+    from optimum.exporters.openvino.qwen3_tts_utils import (
+        parse_stream_decoder_specs,
+        should_export_qwen3_tts_codec_encoder,
+    )
+
+    model_kwargs = model_kwargs or {}
+    stream_decoder_specs = parse_stream_decoder_specs(model_kwargs.get("stream_decoder_specs"))
+    export_codec_encoder = should_export_qwen3_tts_codec_encoder(model, model_kwargs)
+    export_fused_subcode = model_kwargs.get("export_fused_subcode", False)
+    export_stepped_code_predictor = model_kwargs.get("export_stepped_code_predictor", True)
+    fused_subcode_mode = "greedy"
+    if isinstance(export_fused_subcode, str):
+        normalized = export_fused_subcode.strip().lower()
+        if normalized in ("greedy", "sampled"):
+            fused_subcode_mode = normalized
+            export_fused_subcode = True
+        elif normalized in ("false", "0", "off", "no", "none", ""):
+            export_fused_subcode = False
+        else:
+            raise ValueError(
+                f"export_fused_subcode must be bool, 'greedy', or 'sampled'; got {export_fused_subcode!r}"
+            )
+    else:
+        export_fused_subcode = bool(export_fused_subcode)
+        if "fused_subcode_mode" in model_kwargs:
+            fused_subcode_mode = str(model_kwargs["fused_subcode_mode"]).strip().lower()
+    fused_subcode_top_k = int(model_kwargs.get("fused_subcode_top_k", 50))
 
     talker = model.talker
     code_predictor = talker.code_predictor
@@ -581,19 +610,53 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
 
     custom_export_configs = {
         "talker_model": Qwen3TTSDecoderStackOpenVINOConfig(talker_config, task="feature-extraction"),
-        "code_predictor_model": Qwen3TTSSteppedDecoderStackOpenVINOConfig(
-            code_predictor_config, task="feature-extraction"
-        ),
         "text_embeddings": Qwen3TTSTextEmbeddingOpenVINOConfig(talker_config, task="feature-extraction"),
         "talker_embeddings": Qwen3TTSEmbeddingOpenVINOConfig(talker_config, task="feature-extraction"),
         "code_predictor_embeddings": Qwen3TTSSteppedEmbeddingOpenVINOConfig(
             code_predictor_config, task="feature-extraction"
         ),
-        "codec_encoder": Qwen3TTSCodecEncoderOpenVINOConfig(codec_model.config, task="feature-extraction"),
         "codec_decoder": Qwen3TTSCodecDecoderOpenVINOConfig(
             codec_model.config.decoder_config, task="feature-extraction"
         ),
     }
+    if export_codec_encoder:
+        custom_export_configs["codec_encoder"] = Qwen3TTSCodecEncoderOpenVINOConfig(
+            codec_model.config, task="feature-extraction"
+        )
+    if export_stepped_code_predictor:
+        custom_export_configs["code_predictor_model"] = Qwen3TTSSteppedDecoderStackOpenVINOConfig(
+            code_predictor_config, task="feature-extraction"
+        )
+        # The code predictor is fed embeddings in the talker's width and narrows them itself, so
+        # its graph input is sized by the talker rather than by its own hidden size.
+        custom_export_configs["code_predictor_model"].input_hidden_size = talker_config.hidden_size
+
+    if export_fused_subcode:
+        custom_export_configs["code_predictor_fused"] = Qwen3TTSSubcodeFusedOpenVINOConfig(
+            code_predictor_config,
+            task="feature-extraction",
+            subcode_mode=fused_subcode_mode,
+            top_k=fused_subcode_top_k,
+            talker_hidden_size=talker_config.hidden_size,
+            num_code_groups=getattr(talker_config, "num_code_groups", len(code_predictor.lm_head) + 1),
+            subcode_vocab_size=code_predictor_config.vocab_size,
+        )
+
+    decode_upsample_rate = int(
+        getattr(
+            codec_model.config,
+            "decode_upsample_rate",
+            getattr(codec_model.decoder, "total_upsample", 1920),
+        )
+    )
+    for spec in stream_decoder_specs:
+        custom_export_configs[spec.submodel_name] = Qwen3TTSCodecStreamDecoderOpenVINOConfig(
+            codec_model.config.decoder_config,
+            task="feature-extraction",
+            left_context_frames=spec.left_context_frames,
+            chunk_frames=spec.chunk_frames,
+            decode_upsample_rate=decode_upsample_rate,
+        )
 
     def _get_qwen3_tts_submodels(model):
         # Each graph is traced from the ``qwen_tts`` module that owns it; its patcher replaces the
@@ -602,20 +665,22 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
         codec_model = model.speech_tokenizer.model
         submodels = {
             "talker_model": talker,
-            "code_predictor_model": talker.code_predictor,
             "text_embeddings": talker,
             "talker_embeddings": talker.model,
             "code_predictor_embeddings": talker.code_predictor.model,
-            "codec_encoder": codec_model,
             "codec_decoder": codec_model.decoder,
         }
+        if export_codec_encoder:
+            submodels["codec_encoder"] = codec_model
+        if export_stepped_code_predictor:
+            submodels["code_predictor_model"] = talker.code_predictor
+        if export_fused_subcode:
+            submodels["code_predictor_fused"] = talker
+        for spec in stream_decoder_specs:
+            submodels[spec.submodel_name] = codec_model.decoder
         if model.speaker_encoder is not None:
             submodels["speaker_encoder"] = model.speaker_encoder
         return submodels
-
-    # The code predictor is fed embeddings in the talker's width and narrows them itself, so
-    # its graph input is sized by the talker rather than by its own hidden size.
-    custom_export_configs["code_predictor_model"].input_hidden_size = talker_config.hidden_size
 
     # The speaker encoder only exists on the voice-clone (``base``) variants.
     if model.speaker_encoder is not None:

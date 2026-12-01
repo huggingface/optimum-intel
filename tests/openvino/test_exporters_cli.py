@@ -994,19 +994,19 @@ class OVCLIExportTestCase(unittest.TestCase):
     ]
 
     if is_qwen_tts_available():
-        # int4 is applied per component for Qwen3-TTS: only the talker is quantized to 4 bits,
-        # everything else falls back to 8, and the codec and speaker encoder stay floating point.
+        # int4 is applied to talker_model (protecting codec_head/Gather/norms), while the
+        # code predictor, embeddings, codec, and speaker encoder stay floating point by default.
         SUPPORTED_4BIT_CONFIGURATIONS.append(
             (
                 "text-to-audio",
                 "qwen3_tts",
                 "int4",
                 {
-                    "talker_model": {"int4": 28, "int8": 2},
-                    "code_predictor_model": {"int8": 16},
-                    "text_embeddings": {"int8": 2},
-                    "talker_embeddings": {"int8": 2},
-                    "code_predictor_embeddings": {"int8": 2},
+                    "talker_model": {"int4": 28},
+                    "code_predictor_model": {},
+                    "text_embeddings": {},
+                    "talker_embeddings": {},
+                    "code_predictor_embeddings": {},
                     "speaker_encoder": {},
                     "codec_encoder": {},
                     "codec_decoder": {},
