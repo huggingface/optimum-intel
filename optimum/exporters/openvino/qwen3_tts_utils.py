@@ -1,0 +1,242 @@
+#  Copyright 2026 The HuggingFace Team. All rights reserved.
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+"""Helpers for Qwen3-TTS OpenVINO production export (fused subcode, static streaming decoders, metadata)."""
+
+from __future__ import annotations
+
+import torch
+
+
+QWEN3_TTS_NEG_INF = -3.4028234663852886e38
+
+
+def rotate_half(x: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
+
+
+def apply_rotary_pos_emb(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    cos = cos.unsqueeze(1)
+    sin = sin.unsqueeze(1)
+    q_embed = (q * cos) + (rotate_half(q) * sin)
+    k_embed = (k * cos) + (rotate_half(k) * sin)
+    return q_embed, k_embed
+
+
+def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
+    if n_rep == 1:
+        return hidden_states
+    batch, num_kv_heads, slen, head_dim = hidden_states.shape
+    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_kv_heads, n_rep, slen, head_dim)
+    return hidden_states.reshape(batch, num_kv_heads * n_rep, slen, head_dim)
+
+
+def build_subcode_causal_mask(
+    cache_position: torch.Tensor, query_len: int, max_sub_len: int, dtype: torch.dtype
+) -> torch.Tensor:
+    columns = torch.arange(max_sub_len, device=cache_position.device, dtype=cache_position.dtype)
+    allowed = columns.view(1, -1) <= cache_position.view(-1, 1)
+    mask = torch.where(
+        allowed,
+        torch.zeros((), dtype=dtype, device=cache_position.device),
+        torch.full((), QWEN3_TTS_NEG_INF, dtype=dtype, device=cache_position.device),
+    )
+    return mask.view(1, 1, query_len, max_sub_len)
+
+
+def run_subcode_attention(
+    layer,
+    hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    past_key: torch.Tensor,
+    past_value: torch.Tensor,
+    cache_position: torch.Tensor,
+):
+    attn = layer.self_attn
+    input_shape = hidden_states.shape[:-1]
+    hidden_shape = (*input_shape, -1, attn.head_dim)
+
+    query_states = attn.q_proj(hidden_states).view(hidden_shape)
+    if getattr(attn, "q_norm", None) is not None:
+        query_states = attn.q_norm(query_states)
+    query_states = query_states.transpose(1, 2)
+
+    key_states = attn.k_proj(hidden_states).view(hidden_shape)
+    if getattr(attn, "k_norm", None) is not None:
+        key_states = attn.k_norm(key_states)
+    key_states = key_states.transpose(1, 2)
+
+    value_states = attn.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+
+    cos, sin = position_embeddings
+    query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+
+    scatter_index = cache_position.view(1, 1, -1, 1).expand(
+        key_states.shape[0],
+        key_states.shape[1],
+        key_states.shape[2],
+        key_states.shape[3],
+    )
+    full_key = past_key.scatter(2, scatter_index, key_states)
+    full_value = past_value.scatter(2, scatter_index, value_states)
+
+    num_kv_groups = getattr(attn, "num_key_value_groups", query_states.shape[1] // full_key.shape[1])
+    key_for_attn = repeat_kv(full_key, num_kv_groups)
+    value_for_attn = repeat_kv(full_value, num_kv_groups)
+
+    attn_output = torch.nn.functional.scaled_dot_product_attention(
+        query_states,
+        key_for_attn,
+        value_for_attn,
+        attn_mask=attention_mask,
+        dropout_p=0.0,
+        is_causal=False,
+        scale=getattr(attn, "scaling", attn.head_dim**-0.5),
+    )
+    attn_output = attn_output.transpose(1, 2).reshape(*input_shape, -1).contiguous()
+    return attn.o_proj(attn_output), full_key, full_value
+
+
+def run_subcode_predictor_step(
+    code_predictor,
+    inputs_embeds: torch.Tensor,
+    cache_position: torch.Tensor,
+    past_key_values: list[torch.Tensor],
+    max_sub_len: int,
+):
+    predictor_model = code_predictor.model
+    hidden_states = code_predictor.small_to_mtp_projection(inputs_embeds)
+    position_ids = cache_position.view(1, -1)
+    position_embeddings = predictor_model.rotary_emb(hidden_states, position_ids)
+    attention_mask = build_subcode_causal_mask(cache_position, hidden_states.shape[1], max_sub_len, hidden_states.dtype)
+    present_key_values = []
+
+    for layer_index, decoder_layer in enumerate(predictor_model.layers):
+        past_key = past_key_values[layer_index * 2]
+        past_value = past_key_values[layer_index * 2 + 1]
+
+        residual = hidden_states
+        normed = decoder_layer.input_layernorm(hidden_states)
+        attn_output, present_key, present_value = run_subcode_attention(
+            decoder_layer,
+            normed,
+            attention_mask,
+            position_embeddings,
+            past_key,
+            past_value,
+            cache_position,
+        )
+        hidden_states = residual + attn_output
+
+        residual = hidden_states
+        hidden_states = decoder_layer.post_attention_layernorm(hidden_states)
+        hidden_states = residual + decoder_layer.mlp(hidden_states)
+        present_key_values.extend([present_key, present_value])
+
+    return predictor_model.norm(hidden_states), present_key_values
+
+
+def sample_subcode_gumbel_topk(
+    logits: torch.Tensor,
+    uniform_noise: torch.Tensor,
+    temperature: torch.Tensor,
+    top_k: int,
+    vocab_size: int,
+) -> torch.Tensor:
+    scores = logits.to(torch.float32)
+    temp_raw = temperature.reshape(()).to(torch.float32)
+    is_greedy = temp_raw <= 0.0
+    safe_temp = torch.where(is_greedy, torch.ones_like(temp_raw), torch.clamp(temp_raw, min=1.0e-4))
+    scores = scores / safe_temp
+    effective_top_k = max(1, min(int(top_k), int(vocab_size)))
+    if effective_top_k < int(vocab_size):
+        top_values = torch.topk(scores, effective_top_k, dim=-1).values
+        threshold = top_values[:, -1:].contiguous()
+        scores = torch.where(scores < threshold, torch.full_like(scores, QWEN3_TTS_NEG_INF), scores)
+    noise = torch.clamp(uniform_noise.to(torch.float32), min=1.0e-6, max=0.999999)
+    gumbel = -torch.log(-torch.log(noise))
+    gumbel = torch.where(is_greedy, torch.zeros_like(gumbel), gumbel)
+    return torch.argmax(scores + gumbel, dim=-1, keepdim=True).to(torch.long)
+
+
+def run_fused_subcode_loop(
+    talker,
+    past_hidden: torch.Tensor,
+    first_code: torch.Tensor,
+    tts_pad_embed: torch.Tensor,
+    uniform_noise: torch.Tensor | None = None,
+    temperature: torch.Tensor | None = None,
+    top_k: int = 50,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run all residual code-predictor depths inside one traceable graph.
+
+    Returns ``(codes [B, num_code_groups], next_embed [B, 1, talker_hidden_size])`` where
+    ``next_embed = sum_embed + tts_pad_embed``.
+    """
+    first_embedding = talker.get_input_embeddings()
+    code_predictor = talker.code_predictor
+    predictor_model = code_predictor.model
+    predictor_cfg = predictor_model.config
+    lm_head = code_predictor.lm_head
+    sub_embeddings = code_predictor.get_input_embeddings()
+
+    num_sub_groups = len(lm_head)
+    max_sub_len = num_sub_groups + 2
+    kv_heads = predictor_cfg.num_key_value_heads
+    head_dim = getattr(predictor_cfg, "head_dim", predictor_cfg.hidden_size // predictor_cfg.num_attention_heads)
+    vocab_size = int(predictor_cfg.vocab_size)
+
+    first_embed = first_embedding(first_code).to(past_hidden.dtype)
+    zero_cache = (
+        past_hidden.new_zeros((1, 1, 1, 1)).expand(past_hidden.shape[0], kv_heads, max_sub_len, head_dim).clone()
+    )
+    past_key_values = [zero_cache for _ in range(len(predictor_model.layers) * 2)]
+
+    hidden_states, past_key_values = run_subcode_predictor_step(
+        code_predictor,
+        torch.cat([past_hidden, first_embed], dim=1),
+        torch.arange(2, dtype=torch.long, device=past_hidden.device),
+        past_key_values,
+        max_sub_len,
+    )
+
+    sub_codes = []
+    sub_embeds = []
+    logits = lm_head[0](hidden_states[:, -1:, :])[:, -1, :]
+
+    for index in range(num_sub_groups):
+        if uniform_noise is not None and temperature is not None:
+            next_code = sample_subcode_gumbel_topk(logits, uniform_noise[:, index, :], temperature, top_k, vocab_size)
+        else:
+            next_code = torch.argmax(logits.to(torch.float32), dim=-1, keepdim=True).to(torch.long)
+        sub_codes.append(next_code)
+        next_embed_step = sub_embeddings[index](next_code).to(past_hidden.dtype)
+        sub_embeds.append(next_embed_step)
+        if index + 1 < num_sub_groups:
+            hidden_states, past_key_values = run_subcode_predictor_step(
+                code_predictor,
+                next_embed_step,
+                torch.tensor([index + 2], dtype=torch.long, device=past_hidden.device),
+                past_key_values,
+                max_sub_len,
+            )
+            logits = lm_head[index + 1](hidden_states[:, -1:, :])[:, -1, :]
+
+    codes = torch.cat([first_code] + sub_codes, dim=1)
+    sum_embed = torch.cat([first_embed] + sub_embeds, dim=1).sum(1, keepdim=True)
+    next_embed = sum_embed + tts_pad_embed
+    return codes, next_embed

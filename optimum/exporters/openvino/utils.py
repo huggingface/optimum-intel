@@ -543,6 +543,7 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
     preprocessors: List = None,
     custom_export_configs: Dict[str, "OpenVINOConfig"] = None,
     fn_get_submodels: Callable = None,
+    model_kwargs: Optional[Dict[str, Any]] = None,
 ):
     # Qwen3-TTS is split into the fewest graphs its call structure allows, so that the export
     # carries no PyTorch weights at all. The generation orchestration (sampling, m-RoPE index
@@ -550,6 +551,7 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
     #
     #   talker_model          28-layer decoder + codec_head, one call per 12.5 Hz frame
     #   code_predictor_model   5-layer decoder + per-depth lm_head, num_code_groups-1 per frame
+    #   code_predictor_fused   (optional) single-dispatch cached 15-group subcode graph
     #   text_embeddings        text token ids -> talker hidden states (projection baked in)
     #   talker_embeddings      first-codebook ids -> talker hidden states
     #   code_predictor_embeddings  per-depth residual tables, stacked and picked by step
@@ -570,8 +572,30 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
         Qwen3TTSSpeakerEncoderOpenVINOConfig,
         Qwen3TTSSteppedDecoderStackOpenVINOConfig,
         Qwen3TTSSteppedEmbeddingOpenVINOConfig,
+        Qwen3TTSSubcodeFusedOpenVINOConfig,
         Qwen3TTSTextEmbeddingOpenVINOConfig,
     )
+
+    model_kwargs = model_kwargs or {}
+    export_fused_subcode = model_kwargs.get("export_fused_subcode", False)
+    export_stepped_code_predictor = model_kwargs.get("export_stepped_code_predictor", True)
+    fused_subcode_mode = "greedy"
+    if isinstance(export_fused_subcode, str):
+        normalized = export_fused_subcode.strip().lower()
+        if normalized in ("greedy", "sampled"):
+            fused_subcode_mode = normalized
+            export_fused_subcode = True
+        elif normalized in ("false", "0", "off", "no", "none", ""):
+            export_fused_subcode = False
+        else:
+            raise ValueError(
+                f"export_fused_subcode must be bool, 'greedy', or 'sampled'; got {export_fused_subcode!r}"
+            )
+    else:
+        export_fused_subcode = bool(export_fused_subcode)
+        if "fused_subcode_mode" in model_kwargs:
+            fused_subcode_mode = str(model_kwargs["fused_subcode_mode"]).strip().lower()
+    fused_subcode_top_k = int(model_kwargs.get("fused_subcode_top_k", 50))
 
     talker = model.talker
     code_predictor = talker.code_predictor
@@ -581,9 +605,6 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
 
     custom_export_configs = {
         "talker_model": Qwen3TTSDecoderStackOpenVINOConfig(talker_config, task="feature-extraction"),
-        "code_predictor_model": Qwen3TTSSteppedDecoderStackOpenVINOConfig(
-            code_predictor_config, task="feature-extraction"
-        ),
         "text_embeddings": Qwen3TTSTextEmbeddingOpenVINOConfig(talker_config, task="feature-extraction"),
         "talker_embeddings": Qwen3TTSEmbeddingOpenVINOConfig(talker_config, task="feature-extraction"),
         "code_predictor_embeddings": Qwen3TTSSteppedEmbeddingOpenVINOConfig(
@@ -594,6 +615,24 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
             codec_model.config.decoder_config, task="feature-extraction"
         ),
     }
+    if export_stepped_code_predictor:
+        custom_export_configs["code_predictor_model"] = Qwen3TTSSteppedDecoderStackOpenVINOConfig(
+            code_predictor_config, task="feature-extraction"
+        )
+        # The code predictor is fed embeddings in the talker's width and narrows them itself, so
+        # its graph input is sized by the talker rather than by its own hidden size.
+        custom_export_configs["code_predictor_model"].input_hidden_size = talker_config.hidden_size
+
+    if export_fused_subcode:
+        custom_export_configs["code_predictor_fused"] = Qwen3TTSSubcodeFusedOpenVINOConfig(
+            code_predictor_config,
+            task="feature-extraction",
+            subcode_mode=fused_subcode_mode,
+            top_k=fused_subcode_top_k,
+            talker_hidden_size=talker_config.hidden_size,
+            num_code_groups=getattr(talker_config, "num_code_groups", len(code_predictor.lm_head) + 1),
+            subcode_vocab_size=code_predictor_config.vocab_size,
+        )
 
     def _get_qwen3_tts_submodels(model):
         # Each graph is traced from the ``qwen_tts`` module that owns it; its patcher replaces the
@@ -602,20 +641,19 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
         codec_model = model.speech_tokenizer.model
         submodels = {
             "talker_model": talker,
-            "code_predictor_model": talker.code_predictor,
             "text_embeddings": talker,
             "talker_embeddings": talker.model,
             "code_predictor_embeddings": talker.code_predictor.model,
             "codec_encoder": codec_model,
             "codec_decoder": codec_model.decoder,
         }
+        if export_stepped_code_predictor:
+            submodels["code_predictor_model"] = talker.code_predictor
+        if export_fused_subcode:
+            submodels["code_predictor_fused"] = talker
         if model.speaker_encoder is not None:
             submodels["speaker_encoder"] = model.speaker_encoder
         return submodels
-
-    # The code predictor is fed embeddings in the talker's width and narrows them itself, so
-    # its graph input is sized by the talker rather than by its own hidden size.
-    custom_export_configs["code_predictor_model"].input_hidden_size = talker_config.hidden_size
 
     # The speaker encoder only exists on the voice-clone (``base``) variants.
     if model.speaker_encoder is not None:

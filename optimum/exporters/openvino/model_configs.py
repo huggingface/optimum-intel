@@ -83,6 +83,7 @@ from optimum.exporters.openvino.input_generators import (
     DummyQwen3OmniMoeVisionInputGenerator,
     DummyQwen3TTSComponentInputGenerator,
     DummyQwen3TTSDecoderStackInputGenerator,
+    DummyQwen3TTSSubcodeFusedInputGenerator,
     DummyQwen3VLLMInputGenerator,
     DummyQwen3VLVisionEmbedInputGenerator,
     DummyQwenImage21I2ITextInputGenerator,
@@ -252,6 +253,7 @@ from optimum.exporters.openvino.model_patcher import (
     Qwen3TTSDecoderStackPatcher,
     Qwen3TTSEmbeddingPatcher,
     Qwen3TTSSpeakerEncoderPatcher,
+    Qwen3TTSSubcodeFusedPatcher,
     Qwen3VLLanguageModelPatcher,
     Qwen3VLVisionEmbMergerPatcher,
     QwenImage21I2ITextEncoderModelPatcher,
@@ -8994,3 +8996,67 @@ class Qwen3TTSCodecDecoderOpenVINOConfig(Qwen3TTSComponentOpenVINOConfig):
     @property
     def outputs(self) -> Dict[str, Dict[int, str]]:
         return {"waveform": {0: "batch_size", 2: "audio_length"}}
+
+
+class Qwen3TTSSubcodeFusedOpenVINOConfig(Qwen3TTSComponentOpenVINOConfig):
+    """OpenVINO export configuration for the fused single-dispatch Qwen3-TTS code predictor."""
+
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyQwen3TTSSubcodeFusedInputGenerator,)
+    _MODEL_PATCHER = Qwen3TTSSubcodeFusedPatcher
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        task: str = "feature-extraction",
+        subcode_mode: str = "greedy",
+        top_k: int = 50,
+        talker_hidden_size: Optional[int] = None,
+        num_code_groups: Optional[int] = None,
+        subcode_vocab_size: Optional[int] = None,
+        **kwargs,
+    ):
+        super().__init__(config=config, task=task, **kwargs)
+        mode = str(subcode_mode or "greedy").strip().lower()
+        if mode not in ("greedy", "sampled"):
+            raise ValueError(f"subcode_mode must be 'greedy' or 'sampled', got {subcode_mode!r}")
+        self.subcode_mode = mode
+        self.top_k = int(top_k)
+        self.talker_hidden_size = talker_hidden_size
+        self.num_code_groups = num_code_groups
+        self.subcode_vocab_size = subcode_vocab_size
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        if self.subcode_mode == "sampled":
+            return {
+                "past_hidden": {0: "batch_size"},
+                "first_code": {0: "batch_size"},
+                "uniform_noise": {0: "batch_size"},
+                "temperature": {},
+                "tts_pad_embed": {},
+            }
+        return {
+            "past_hidden": {0: "batch_size"},
+            "first_code": {0: "batch_size"},
+            "tts_pad_embed": {},
+        }
+
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        return {
+            "codes": {0: "batch_size"},
+            "next_embed": {0: "batch_size"},
+        }
+
+    def generate_dummy_inputs(self, framework: str = "pt", **kwargs):
+        if self.talker_hidden_size is not None:
+            kwargs.setdefault("talker_hidden_size", self.talker_hidden_size)
+        if self.num_code_groups is not None:
+            kwargs.setdefault("num_code_groups", self.num_code_groups)
+        if self.subcode_vocab_size is not None:
+            kwargs.setdefault("subcode_vocab_size", self.subcode_vocab_size)
+        generator = self.DUMMY_INPUT_GENERATOR_CLASSES[0](self.task, self._normalized_config, **kwargs)
+        return {
+            name: generator.generate(name, framework=framework, int_dtype=self.int_dtype, float_dtype=self.float_dtype)
+            for name in self.inputs
+        }

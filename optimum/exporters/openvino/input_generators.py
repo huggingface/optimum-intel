@@ -3273,3 +3273,57 @@ class DummyQwen3TTSComponentInputGenerator(DummyInputGenerator):
                 shape, max_value=self.config.codebook_size, framework=framework, dtype=int_dtype
             )
         raise ValueError(f"Unsupported input name {input_name} for {self.__class__.__name__}")
+
+
+class DummyQwen3TTSSubcodeFusedInputGenerator(DummyInputGenerator):
+    """Generates dummy inputs for the fused single-dispatch Qwen3-TTS code predictor.
+
+    Defaults to ``batch_size=2`` so tracing preserves the dynamic batch dimension instead of
+    constant-folding batch-1 reshapes, enabling one IR for single-stream and continuous batching.
+    """
+
+    SUPPORTED_INPUT_NAMES = (
+        "past_hidden",
+        "first_code",
+        "uniform_noise",
+        "temperature",
+        "tts_pad_embed",
+    )
+
+    def __init__(
+        self,
+        task: str,
+        normalized_config,
+        batch_size: int = 2,
+        talker_hidden_size: Optional[int] = None,
+        num_code_groups: Optional[int] = None,
+        subcode_vocab_size: Optional[int] = None,
+        **kwargs,
+    ):
+        self.task = task
+        self.normalized_config = normalized_config
+        self.config = normalized_config.config
+        # Keep batch_size >= 2 during trace so batch axis does not fold to constant 1.
+        self.batch_size = max(2, int(batch_size))
+        self.talker_hidden_size = int(talker_hidden_size or self.config.hidden_size)
+        self.num_code_groups = int(num_code_groups or getattr(self.config, "num_code_groups", 16))
+        self.subcode_vocab_size = int(subcode_vocab_size or getattr(self.config, "vocab_size", 2048))
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        if input_name == "past_hidden":
+            shape = [self.batch_size, 1, self.talker_hidden_size]
+            return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
+        if input_name == "first_code":
+            shape = [self.batch_size, 1]
+            return self.random_int_tensor(
+                shape, max_value=max(2, self.subcode_vocab_size), framework=framework, dtype=int_dtype
+            )
+        if input_name == "uniform_noise":
+            shape = [self.batch_size, self.num_code_groups - 1, self.subcode_vocab_size]
+            return self.random_float_tensor(shape, framework=framework, dtype=float_dtype, min_value=0.05, max_value=0.95)
+        if input_name == "temperature":
+            return torch.tensor([0.9], dtype=torch.float32)
+        if input_name == "tts_pad_embed":
+            shape = [1, 1, self.talker_hidden_size]
+            return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
+        raise ValueError(f"Unsupported input name {input_name} for {self.__class__.__name__}")
