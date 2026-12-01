@@ -7402,7 +7402,7 @@ class ConvSequenceTransform(torch.nn.Module):
         decoder_kernel_applied = new_upd_conv_state.sum(dim=-1, keepdim=True)
         decoder_kernel_applied = decoder_kernel_applied.squeeze(2)
         if self.use_conv_bias:
-            decoder_kernel_applied += self.conv_bias
+            decoder_kernel_applied = decoder_kernel_applied + self.conv_bias
         decoder_kernel_applied = decoder_kernel_applied.unsqueeze(-1)
 
         # Select the correct result
@@ -7460,7 +7460,9 @@ def mamba_mixer_forward(
         hidden_states, conv_state = self.conv_sequence_transform(
             hidden_states, cache_position, cache_params.conv_states[self.layer_idx]
         )
-        cache_params.conv_states[self.layer_idx] = conv_state
+        # store updated state in a dict instead of mutating the input list in place
+        # (in-place list item assignment is rejected by openvino since 2026.5)
+        cache_params.updated_conv_states[self.layer_idx] = conv_state
     else:
         ssm_state = torch.zeros(
             (batch_size, self.intermediate_size, self.ssm_state_size), device=hidden_states.device, dtype=dtype
@@ -7497,7 +7499,7 @@ def mamba_mixer_forward(
     scan_output = scan_output * self.act(gate)
 
     if cache_params is not None:
-        cache_params.ssm_states[self.layer_idx].copy_(ssm_state)
+        cache_params.updated_ssm_states[self.layer_idx] = ssm_state
 
     # 4. Final linear projection
     contextualized_states = self.out_proj(scan_output.transpose(1, 2))  # [batch, seq_len, hidden_size]
@@ -7541,6 +7543,8 @@ class MambaPatcher(ModelPatcher):
                 self.ssm_state_size = config.state_size
                 self.conv_kernel_size = config.conv_kernel
                 self.device = torch.device(device) if device is not None else torch.device("cpu")
+                self.updated_conv_states = {}
+                self.updated_ssm_states = {}
 
                 if conv_states is not None:
                     self.conv_states = conv_states
@@ -7601,7 +7605,10 @@ class MambaPatcher(ModelPatcher):
 
             if use_cache:
                 present_ssm_conv_states = []
-                for ssm_state, conv_state in zip(result.cache_params.ssm_states, result.cache_params.conv_states):
+                for ssm_state, conv_state in zip(
+                    [result.cache_params.updated_ssm_states[i] for i in range(len(result.cache_params.ssm_states))],
+                    [result.cache_params.updated_conv_states[i] for i in range(len(result.cache_params.ssm_states))],
+                ):
                     present_ssm_conv_states.append(
                         (
                             ssm_state,
