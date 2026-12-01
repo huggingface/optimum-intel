@@ -3856,7 +3856,7 @@ class MiniCPMV4_7OpenVINOConfig(BaseVLMOpenVINOConfig):
     """
 
     MIN_TRANSFORMERS_VERSION = "5.18.0"
-    MAX_TRANSFORMERS_VERSION = None
+    MAX_TRANSFORMERS_VERSION = "5.23.0"
     SUPPORTED_BEHAVIORS = [model_type.value for model_type in MiniCPMV4_7ConfigBehavior]
     NORMALIZED_CONFIG_CLASS = NormalizedVisionConfig
     DUMMY_INPUT_GENERATOR_CLASSES = (DummyMiniCPMV4_7VisionInputGenerator,)
@@ -7191,6 +7191,16 @@ class RobertaOpenVINOConfig(DistilBertOpenVINOConfig):
 @register_in_tasks_manager("camembert", *COMMON_TEXT_TASKS)
 class CamembertOpenVINOConfig(DistilBertOpenVINOConfig):
     pass
+
+
+@register_in_tasks_manager(
+    "eurobert",
+    *["feature-extraction", "fill-mask", "text-classification", "token-classification"],
+)
+class EuroBertOpenVINOConfig(DistilBertOpenVINOConfig):
+    # EuroBERT is natively available in transformers starting with 5.3. The model takes `input_ids` and
+    # `attention_mask` only (default `position_ids` are built in the forward pass), same contract as DistilBert.
+    MIN_TRANSFORMERS_VERSION = "5.3"
 
 
 @register_in_tasks_manager("flaubert", *COMMON_TEXT_TASKS)
