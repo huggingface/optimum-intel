@@ -26,7 +26,7 @@ from transformers.generation import GenerationMixin
 from transformers.models.speecht5.modeling_speecht5 import SpeechT5HifiGan
 from transformers.utils import is_torch_available
 
-from openvino import Model, save_model
+from openvino import Model, opset13, save_model
 from openvino.exceptions import OVTypeError
 from openvino.tools.ovc import convert_model
 from optimum.exporters.openvino.dflash_utils import (
@@ -213,6 +213,20 @@ def _save_model(
         "qwen4_text",
     }:
         add_mtp_hidden_states_rt_info(model, config)
+
+    if source_model.config.model_type == "gemma4" and config.stateful and "input_ids" in config.inputs:
+        from optimum.intel.openvino.modeling_dflash import add_hidden_state_outputs
+        from optimum.intel.openvino.modeling_gemma4_mtp import get_shared_kv_source_layers
+
+        text_config = source_model.config.get_text_config()
+        hidden_state = add_hidden_state_outputs(model, [text_config.num_hidden_layers - 1])[0]
+        model.output(hidden_state).set_names({"mtp_last_hidden_state"})
+        cache_updates = {sink.get_variable_id(): sink.input_value(0) for sink in model.get_sinks()}
+        for attention, layer in get_shared_kv_source_layers(text_config).items():
+            for kind in ("key", "value"):
+                port = cache_updates[f"past_key_values.{layer}.{kind}present.{layer}.{kind}"]
+                port.set_names({f"mtp_{attention}_{kind}"})
+                model.add_results([opset13.result(port)])
 
     save_model(model, path, compress_to_fp16)
     del model
@@ -1271,6 +1285,7 @@ def _get_submodels_and_export_configs(
         not custom_architecture
         and library_name == "transformers"
         and model.config.model_type in MULTI_MODAL_TEXT_GENERATION_MODELS
+        and not (model.config.model_type == "gemma4" and task in {"text-generation", "text-generation-with-past"})
     ):
         return _get_multi_modal_submodels_and_export_configs(
             model, task, library_name, int_dtype, float_dtype, preprocessors, model_kwargs, stateful
