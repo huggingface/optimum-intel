@@ -22,7 +22,8 @@ from parameterized import parameterized
 from transformers import AutoProcessor, set_seed
 from utils_tests import F32_CONFIG, MODEL_NAMES, OPENVINO_DEVICE, SEED
 
-from optimum.intel import OVModelForSpeechSeq2Seq
+from optimum.intel import OVModelForQwen3ASRForcedAligner, OVModelForSpeechSeq2Seq
+from optimum.intel.openvino.utils import TemporaryDirectory
 from optimum.intel.utils.import_utils import is_transformers_version
 
 
@@ -538,3 +539,142 @@ class OVASRTest(unittest.TestCase):
             "pt_model": pt_model,
             "attention_mask": None,
         }
+
+
+@pytest.mark.skipif(
+    is_transformers_version("<", "5.13"),
+    reason="HuggingFace-native Qwen3-ASR checkpoints need transformers>=5.13.",
+)
+class OVQwen3ASRHFTest(unittest.TestCase):
+    """
+    HuggingFace-native Qwen3-ASR (`Qwen3ASRForConditionalGeneration`) and the Qwen3 forced aligner
+    (`Qwen3ASRForTokenClassification`), exported as audio encoder, text embeddings and language model.
+    """
+
+    # the default CPU key/value cache precision is compressed, which moves the decode logits by about 1e-4
+    F32_KV_CONFIG = {**F32_CONFIG, "KV_CACHE_PRECISION": "f32"}
+
+    def _generate_audio_data(self):
+        # long enough for several attention windows, with spectral content that changes over time
+        sample_rate = 16000
+        duration = 30
+        t = np.linspace(0, duration, sample_rate * duration, endpoint=False)
+        audio_data = (0.5 * np.sin(2 * np.pi * (200 + 40 * t) * t)).astype(np.float32)
+        return audio_data, sample_rate
+
+    def _get_asr_inputs(self, processor, audio_data, context=""):
+        # `apply_transcription_request(audio, prompt=context)` writes the context into the system message; the tiny
+        # fixture's chat template predates that call, so the same chat is built here
+        text_prompt = processor.apply_chat_template(
+            [
+                {"role": "system", "content": context},
+                {"role": "user", "content": [{"type": "audio", "audio": ""}]},
+            ],
+            add_generation_prompt=True,
+            tokenize=False,
+        )
+        self.assertIn(context, text_prompt)
+        return processor(text=text_prompt, audio=audio_data, return_tensors="pt")
+
+    @parameterized.expand([("no_context", ""), ("context", "Vocabulary: OpenVINO, Qwen.")])
+    def test_compare_to_transformers(self, test_name, context):
+        from transformers import Qwen3ASRForConditionalGeneration
+
+        model_id = MODEL_NAMES["qwen3_asr_hf"]
+        set_seed(SEED)
+        processor = AutoProcessor.from_pretrained(model_id)
+        audio_data, _ = self._generate_audio_data()
+        inputs = self._get_asr_inputs(processor, audio_data, context)
+
+        pt_model = Qwen3ASRForConditionalGeneration.from_pretrained(model_id, dtype=torch.float32).eval()
+        ov_model = OVModelForSpeechSeq2Seq.from_pretrained(
+            model_id, export=True, ov_config=self.F32_KV_CONFIG, device=OPENVINO_DEVICE
+        )
+        self.assertEqual(sorted(ov_model.ov_models), ["audio_encoder", "language_model", "text_embeddings"])
+
+        # the audio encoder graph ends with the multi-modal projector
+        with torch.no_grad():
+            pt_features = pt_model.get_audio_features(
+                inputs["input_features"], inputs["input_features_mask"]
+            ).pooler_output
+        ov_features, _ = ov_model.audio_encoder.encode(inputs["input_features"], inputs["input_features_mask"])
+        ov_features = torch.as_tensor(ov_features)
+        self.assertEqual(tuple(ov_features.shape), tuple(pt_features.shape))
+        torch.testing.assert_close(ov_features, pt_features, atol=1e-4, rtol=1e-4)
+
+        gen_kwargs = {"max_new_tokens": 10, "do_sample": False, "output_logits": True, "return_dict_in_generate": True}
+        with torch.no_grad():
+            pt_outputs = pt_model.generate(**inputs, **gen_kwargs)
+        ov_outputs = ov_model.generate(**inputs, **gen_kwargs)
+        self.assertTrue(torch.equal(pt_outputs.sequences, ov_outputs.sequences))
+        for pt_logits, ov_logits in zip(pt_outputs.logits, ov_outputs.logits):
+            torch.testing.assert_close(ov_logits, pt_logits, atol=1e-4, rtol=1e-4)
+
+        del pt_model, ov_model
+        gc.collect()
+
+    def test_save_and_load(self):
+        model_id = MODEL_NAMES["qwen3_asr_hf"]
+        processor = AutoProcessor.from_pretrained(model_id)
+        inputs = self._get_asr_inputs(processor, self._generate_audio_data()[0])
+        ov_model = OVModelForSpeechSeq2Seq.from_pretrained(
+            model_id, export=True, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
+        )
+        expected = ov_model.generate(**inputs, max_new_tokens=5, do_sample=False)
+        with TemporaryDirectory() as tmp_dir:
+            ov_model.save_pretrained(tmp_dir)
+            loaded = OVModelForSpeechSeq2Seq.from_pretrained(tmp_dir, ov_config=F32_CONFIG, device=OPENVINO_DEVICE)
+            self.assertEqual(type(loaded).__name__, "_OVModelForQwen3ASR")
+            self.assertTrue(torch.equal(loaded.generate(**inputs, max_new_tokens=5, do_sample=False), expected))
+            del loaded
+        del ov_model
+        gc.collect()
+
+    def test_forced_aligner_compare_to_transformers(self):
+        from transformers import Qwen3ASRForTokenClassification
+
+        model_id = MODEL_NAMES["qwen3_asr_forced_aligner"]
+        set_seed(SEED)
+        processor = AutoProcessor.from_pretrained(model_id)
+        audio_data, _ = self._generate_audio_data()
+        inputs, word_lists = processor.prepare_forced_aligner_inputs(
+            audio=audio_data, transcript="hello world this is a test", language="English"
+        )
+
+        pt_model = Qwen3ASRForTokenClassification.from_pretrained(model_id, dtype=torch.float32).eval()
+        ov_model = OVModelForQwen3ASRForcedAligner.from_pretrained(
+            model_id, export=True, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
+        )
+        with torch.no_grad():
+            pt_logits = pt_model(**inputs).logits
+        ov_logits = ov_model(**inputs).logits
+        torch.testing.assert_close(ov_logits, pt_logits, atol=1e-4, rtol=1e-4)
+
+        timestamp_token_id = pt_model.config.timestamp_token_id
+        pt_timestamps = processor.decode_forced_alignment(
+            logits=pt_logits,
+            input_ids=inputs["input_ids"],
+            word_lists=word_lists,
+            timestamp_token_id=timestamp_token_id,
+        )
+        ov_timestamps = processor.decode_forced_alignment(
+            logits=ov_logits,
+            input_ids=inputs["input_ids"],
+            word_lists=word_lists,
+            timestamp_token_id=ov_model.config.timestamp_token_id,
+        )
+        self.assertEqual(pt_timestamps, ov_timestamps)
+
+        # a second call starts from a fresh language model state
+        torch.testing.assert_close(ov_model(**inputs).logits, ov_logits)
+
+        with TemporaryDirectory() as tmp_dir:
+            ov_model.save_pretrained(tmp_dir)
+            loaded = OVModelForQwen3ASRForcedAligner.from_pretrained(
+                tmp_dir, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
+            )
+            torch.testing.assert_close(loaded(**inputs).logits, ov_logits)
+            del loaded
+
+        del pt_model, ov_model
+        gc.collect()

@@ -76,6 +76,7 @@ from optimum.exporters.openvino.input_generators import (
     DummyQwen2VLVisionEmbedInputGenerator,
     DummyQwen3_5LMInputGenerator,
     DummyQwen3_5SequenceClassificationLMInputGenerator,
+    DummyQwen3ASRAudioInputGenerator,
     DummyQwen3OmniMoeAudioInputGenerator,
     DummyQwen3OmniMoeCode2WavInputGenerator,
     DummyQwen3OmniMoeLMInputGenerator,
@@ -239,6 +240,8 @@ from optimum.exporters.openvino.model_patcher import (
     Qwen3_5MTPModelPatcher,
     Qwen3_5MTPModule,
     Qwen3_5VisionEmbMergerPatcher,
+    Qwen3ASRAudioEncoderPatcher,
+    Qwen3ASRForTokenClassificationLanguageModelPatcher,
     Qwen3ASRLanguageModelPatcher,
     Qwen3MoeModelPatcher,
     Qwen3NextModelPatcher,
@@ -709,8 +712,10 @@ class Qwen3ASRTextOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
     DUMMY_INPUT_GENERATOR_CLASSES = (DummyQwen2VLLMInputGenerator, Qwen3ASRDummySeq2SeqPastKeyValuesGenerator)
     DUMMY_PKV_GENERATOR_CLASS = Qwen3ASRDummySeq2SeqPastKeyValuesGenerator
     NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
+    # transformers==4.57.6 for the `qwen_asr` checkpoints, transformers>=5.13 for the HuggingFace-native ones
+    # (see `Qwen3ASROpenVINOConfig`)
     MIN_TRANSFORMERS_VERSION = "4.57.6"
-    MAX_TRANSFORMERS_VERSION = "4.57.6"
+    MAX_TRANSFORMERS_VERSION = None
     _MODEL_PATCHER = OVDecoderModelPatcher
 
 
@@ -5170,6 +5175,15 @@ class WhisperOpenVINOConfig(AudioToTextOpenVINOConfig):
         return common_outputs
 
 
+def _is_qwen3_asr_hf_config(config) -> bool:
+    """
+    Whether a Qwen3-ASR config comes from a HuggingFace-native checkpoint (e.g. `Qwen/Qwen3-ASR-0.6B-hf`, loaded by
+    transformers>=5.13 as `Qwen3ASRForConditionalGeneration`) rather than from a checkpoint of the `qwen_asr` package
+    (e.g. `Qwen/Qwen3-ASR-0.6B`, transformers==4.57.6), which nests the audio and text configs in `thinker_config`.
+    """
+    return getattr(config, "thinker_config", None) is None
+
+
 class Qwen3ASRConfigBehavior(str, enum.Enum):
     AUDIO_ENCODER = "audio_encoder"
     TEXT_EMBEDDINGS = "text_embeddings"
@@ -5185,13 +5199,23 @@ class Qwen3ASRConfigBehavior(str, enum.Enum):
     library_name="transformers",
 )
 class Qwen3ASROpenVINOConfig(BaseVLMOpenVINOConfig):
-    """OpenVINO export config for Qwen3-ASR model."""
+    """
+    OpenVINO export config for Qwen3-ASR, exported as an audio encoder (audio tower and projection), the text
+    embeddings and a language model. Two checkpoint layouts are supported:
+    - `qwen_asr` package checkpoints (e.g. `Qwen/Qwen3-ASR-0.6B`), transformers==4.57.6, where the audio tower
+      includes the projection and the language model is `thinker.model` with M-RoPE;
+    - HuggingFace-native checkpoints (e.g. `Qwen/Qwen3-ASR-0.6B-hf`), transformers>=5.13, where the projection is the
+      separate `model.multi_modal_projector` and the language model is a Qwen3 decoder (`model.language_model`).
+    Both produce the same three OpenVINO models with the same inputs and outputs.
+    """
 
     SUPPORTED_BEHAVIORS = [behavior.value for behavior in Qwen3ASRConfigBehavior]
-    DUMMY_INPUT_GENERATOR_CLASSES = (DummyQwen3OmniMoeAudioInputGenerator,)
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyQwen3ASRAudioInputGenerator,)
     NORMALIZED_CONFIG_CLASS = NormalizedConfig
+    # the class bounds cover both layouts, the bounds of the loaded layout are set in `__init__`
     MIN_TRANSFORMERS_VERSION = "4.57.6"
-    MAX_TRANSFORMERS_VERSION = "4.57.6"
+    MAX_TRANSFORMERS_VERSION = None
+    _LANGUAGE_MODEL_PATCHER = Qwen3ASRLanguageModelPatcher
 
     def __init__(
         self,
@@ -5212,6 +5236,12 @@ class Qwen3ASROpenVINOConfig(BaseVLMOpenVINOConfig):
         )
         self._behavior = behavior
         self._orig_config = config
+        if _is_qwen3_asr_hf_config(config):
+            self.MIN_TRANSFORMERS_VERSION = "5.13.0"
+            self.MAX_TRANSFORMERS_VERSION = None
+        else:
+            self.MIN_TRANSFORMERS_VERSION = "4.57.6"
+            self.MAX_TRANSFORMERS_VERSION = "4.57.6"
         thinker_config = getattr(config, "thinker_config", config)
         audio_config = getattr(thinker_config, "audio_config", None)
         if behavior == Qwen3ASRConfigBehavior.AUDIO_ENCODER and audio_config is not None:
@@ -5225,6 +5255,23 @@ class Qwen3ASROpenVINOConfig(BaseVLMOpenVINOConfig):
 
         if behavior == Qwen3ASRConfigBehavior.LANGUAGE:
             return model
+
+        if _is_qwen3_asr_hf_config(model.config):
+            # HuggingFace-native layout: `model.model` holds `audio_tower`, `multi_modal_projector` and
+            # `language_model`, for both `Qwen3ASRForConditionalGeneration` and `Qwen3ASRForTokenClassification`
+            base_model = model.model
+            if behavior == Qwen3ASRConfigBehavior.TEXT_EMBEDDINGS:
+                text_embeddings = base_model.get_input_embeddings()
+                text_embeddings.config = model.config.text_config
+                return text_embeddings
+            if behavior == Qwen3ASRConfigBehavior.AUDIO_ENCODER:
+                audio_encoder = base_model.audio_tower
+                # the exported audio encoder ends with the projection, as in the `qwen_asr` layout; it is kept out of
+                # the module tree here and attached by `Qwen3ASRAudioEncoderPatcher` for the export only
+                object.__setattr__(audio_encoder, "_ov_multi_modal_projector", base_model.multi_modal_projector)
+                return audio_encoder
+            raise ValueError(f"Unsupported Qwen3-ASR behavior: {behavior}")
+
         if behavior == Qwen3ASRConfigBehavior.TEXT_EMBEDDINGS:
             text_embeddings = model.thinker.model.get_input_embeddings()
             text_embeddings.config = model.thinker.config.text_config
@@ -5241,18 +5288,27 @@ class Qwen3ASROpenVINOConfig(BaseVLMOpenVINOConfig):
 
         thinker_config = getattr(self._orig_config, "thinker_config", self._orig_config)
         if behavior == Qwen3ASRConfigBehavior.TEXT_EMBEDDINGS:
-            return get_vlm_text_embeddings_config(
-                "qwen3_asr_text", thinker_config.text_config, self.int_dtype, self.float_dtype
-            )
-        if behavior == Qwen3ASRConfigBehavior.LANGUAGE:
-            return get_vlm_text_generation_config(
+            export_config = get_vlm_text_embeddings_config(
                 "qwen3_asr_text",
                 thinker_config.text_config,
                 self.int_dtype,
                 self.float_dtype,
-                model_patcher=Qwen3ASRLanguageModelPatcher,
-                inputs_update={"position_ids": {1: "batch_size", 2: "sequence_length"}},
+                min_transformers_version=self.MIN_TRANSFORMERS_VERSION,
             )
+            export_config.MAX_TRANSFORMERS_VERSION = self.MAX_TRANSFORMERS_VERSION
+            return export_config
+        if behavior == Qwen3ASRConfigBehavior.LANGUAGE:
+            export_config = get_vlm_text_generation_config(
+                "qwen3_asr_text",
+                thinker_config.text_config,
+                self.int_dtype,
+                self.float_dtype,
+                model_patcher=self._LANGUAGE_MODEL_PATCHER,
+                inputs_update={"position_ids": {1: "batch_size", 2: "sequence_length"}},
+                min_transformers_version=self.MIN_TRANSFORMERS_VERSION,
+            )
+            export_config.MAX_TRANSFORMERS_VERSION = self.MAX_TRANSFORMERS_VERSION
+            return export_config
         return self.__class__(
             self._orig_config,
             task=self.task,
@@ -5264,7 +5320,7 @@ class Qwen3ASROpenVINOConfig(BaseVLMOpenVINOConfig):
 
     def patch_model_for_export(self, model: PreTrainedModel, model_kwargs: Optional[Dict[str, Any]] = None):
         if self._behavior == Qwen3ASRConfigBehavior.AUDIO_ENCODER:
-            return Qwen3OmniMoeAudioEncoderPatcher(self, model, model_kwargs or {})
+            return Qwen3ASRAudioEncoderPatcher(self, model, model_kwargs or {})
         return super().patch_model_for_export(model, model_kwargs)
 
     @property
@@ -5283,6 +5339,23 @@ class Qwen3ASROpenVINOConfig(BaseVLMOpenVINOConfig):
         if self._behavior == Qwen3ASRConfigBehavior.AUDIO_ENCODER:
             return {"audio_features": {0: "num_chunks", 1: "aftercnn_sequence_length"}}
         raise ValueError(f"Outputs are defined by the config for Qwen3-ASR behavior {self._behavior}")
+
+
+@register_in_tasks_manager("qwen3_asr", *["token-classification"], library_name="transformers")
+class Qwen3ASRForTokenClassificationOpenVINOConfig(Qwen3ASROpenVINOConfig):
+    """
+    Qwen3ASRForTokenClassification, the Qwen3 forced aligner (e.g. `Qwen/Qwen3-ForcedAligner-0.6B-hf`), which predicts
+    word timestamps for a known transcript: the same audio encoder and text embeddings as Qwen3-ASR, and a language
+    model that ends in the `score` classification head instead of `lm_head`, giving the class logits of every token.
+    Only the HuggingFace-native layout exists for it.
+    """
+
+    MIN_TRANSFORMERS_VERSION = "5.13.0"
+    MAX_TRANSFORMERS_VERSION = None
+    _LANGUAGE_MODEL_PATCHER = Qwen3ASRForTokenClassificationLanguageModelPatcher
+
+    def __init__(self, config: "PretrainedConfig", task: str = "token-classification", **kwargs):
+        super().__init__(config, task=task, **kwargs)
 
 
 @register_in_tasks_manager(

@@ -105,6 +105,7 @@ from utils_tests import (
     _ARCHITECTURES_TO_EXPECTED_INT8,
     check_compression_state_per_model,
     get_supported_model_for_library,
+    is_test_name_transformers_compatible,
     is_model_type_transformers_compatible,
     TEST_NAME_TO_MODEL_TYPE,
     OPENVINO_DEVICE,
@@ -1192,6 +1193,7 @@ class OVWeightCompressionTest(unittest.TestCase):
         (OVModelForVisualCausalLM, "llava_next_video", False),
         (OVModelForVisualCausalLM, "minicpmv", True),
         (OVModelForSpeechSeq2Seq, "qwen3_asr", True),
+        (OVModelForSpeechSeq2Seq, "qwen3_asr_hf", False),
         (OVModelForSpeechSeq2Seq, "fun_asr", True),
         (OVModelForSpeechSeq2Seq, "sense_voice", False),
         (OVModelForVisualCausalLM, "videochat_flash_qwen", True),
@@ -1224,6 +1226,7 @@ class OVWeightCompressionTest(unittest.TestCase):
         for config in SUPPORTED_ARCHITECTURES_WITH_AUTO_COMPRESSION
         if TEST_NAME_TO_MODEL_TYPE.get(config[1], config[1])
         in get_supported_model_for_library("transformers") | get_supported_model_for_library("funasr")
+        and is_test_name_transformers_compatible(config[1])
     ]
 
     SUPPORTED_ARCHITECTURES_WITH_HYBRID_QUANTIZATION = [

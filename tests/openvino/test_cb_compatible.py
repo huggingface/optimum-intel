@@ -20,7 +20,14 @@ import openvino as ov
 from openvino._offline_transformations import paged_attention_transformation
 from parameterized import parameterized
 from transformers import AutoConfig
-from utils_tests import MODEL_NAMES, OPENVINO_DEVICE, REMOTE_CODE_MODELS, get_supported_model_for_library
+from utils_tests import (
+    MODEL_NAMES,
+    OPENVINO_DEVICE,
+    REMOTE_CODE_MODELS,
+    TEST_NAME_TO_MODEL_TYPE,
+    get_supported_model_for_library,
+    is_test_name_transformers_compatible,
+)
 
 from optimum.exporters.openvino import main_export
 from optimum.intel.openvino.utils import TemporaryDirectory
@@ -33,6 +40,10 @@ from optimum.intel.utils.import_utils import is_qwen_tts_available, is_transform
 # state to page, and the transformation rejects them by design.
 ARCH_TO_CB_COMPATIBLE_SUBMODELS = {
     "qwen3_asr": {
+        "task": "automatic-speech-recognition",
+        "submodels": ("language_model",),
+    },
+    "qwen3_asr_hf": {
         "task": "automatic-speech-recognition",
         "submodels": ("language_model",),
     },
@@ -98,7 +109,11 @@ _NON_TRANSFORMERS_ARCHS = {"qwen3_tts": is_qwen_tts_available()}
 ARCH_TO_CB_COMPATIBLE_SUBMODELS = {
     arch: expected
     for arch, expected in ARCH_TO_CB_COMPATIBLE_SUBMODELS.items()
-    if arch in get_supported_model_for_library("transformers") or _NON_TRANSFORMERS_ARCHS.get(arch, False)
+    if (
+        TEST_NAME_TO_MODEL_TYPE.get(arch, arch) in get_supported_model_for_library("transformers")
+        and is_test_name_transformers_compatible(arch)
+    )
+    or _NON_TRANSFORMERS_ARCHS.get(arch, False)
 }
 
 # DFlash and DSpark drafts have the model type of their backbone decoder (qwen3), so they are added after the

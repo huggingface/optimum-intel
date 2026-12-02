@@ -31,6 +31,7 @@ from utils_tests import (
     SDPA_ARCHS_ONNX_EXPORT_NOT_SUPPORTED,
     TEST_NAME_TO_MODEL_TYPE,
     get_supported_model_for_library,
+    is_test_name_transformers_compatible,
 )
 
 from optimum.exporters.openvino import export_from_model, main_export
@@ -59,6 +60,7 @@ from optimum.intel import (
     OVModelForMultimodalLM,
     OVModelForPix2Struct,
     OVModelForQuestionAnswering,
+    OVModelForQwen3ASRForcedAligner,
     OVModelForSeq2SeqLM,
     OVModelForSequenceClassification,
     OVModelForSpeechSeq2Seq,
@@ -143,6 +145,8 @@ class ExportModelTest(unittest.TestCase):
         "lfm3_omni": OVModelForVisualCausalLM,
         "minicpm5_moe": OVModelForCausalLM,
         "qwen3_asr": OVModelForSpeechSeq2Seq,
+        "qwen3_asr_hf": OVModelForSpeechSeq2Seq,
+        "qwen3_asr_forced_aligner": OVModelForQwen3ASRForcedAligner,
         "fun_asr": OVModelForSpeechSeq2Seq,
         "sense_voice": OVModelForSpeechSeq2Seq,
         "mamba": OVModelForCausalLM,
@@ -185,6 +189,7 @@ class ExportModelTest(unittest.TestCase):
             # task registry entry, so the registry lookup above cannot see it; it needs `qwen_tts`.
             or (model_type == "qwen3_tts" and is_qwen_tts_available())
         )
+        and is_test_name_transformers_compatible(model_type)
         and (
             model_type != "ltx2.5"
             or (is_transformers_version(">=", "5.10.0") and is_diffusers_version(">=", "0.40.0"))
