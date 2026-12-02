@@ -9282,11 +9282,7 @@ def granite_moe_hybrid_mamba_mixer_forward(
     recurrent_state = recurrent_state.float()
 
     # A (H,), dt (B,T,H), B (B,T,G,N), x (B,T,H,P), C (B,T,G,N), state (B,H,P,N)
-    output_cell = self.selective_ssm_recurrent_cell(A, dt, B, x, C, recurrent_state)
-
-    num_elems = batch_size * seq_len * self.num_heads * self.head_dim
-    y = output_cell[:num_elems].reshape(batch_size, seq_len, self.num_heads, self.head_dim)
-    new_recurrent_state = output_cell[num_elems:].reshape(recurrent_state.shape)
+    y, new_recurrent_state = self.selective_ssm_recurrent_cell(A, dt, B, x, C, recurrent_state)
 
     # D skip connection (independent of the recurrent state)
     y = y + x * self.D.view(1, 1, -1, 1)
@@ -10874,7 +10870,7 @@ def patched_recurrent_gated_delta_rule(
         else initial_state.to(value)
     )
 
-    output_cell = self.recurrent_attention_cell(
+    core_attn_out, last_recurrent_state = self.recurrent_attention_cell(
         query,  # (B, H, T, D1)
         key,  # (B, H, T, D1)
         value,  # (B, H, T, D2)
@@ -10882,10 +10878,6 @@ def patched_recurrent_gated_delta_rule(
         beta,  # (B, H, T)
         last_recurrent_state,  # (B, H, D1, D2)
     )
-
-    num_elems = value.numel()
-    core_attn_out = output_cell[:num_elems].reshape(value.shape)
-    last_recurrent_state = output_cell[num_elems:].reshape(last_recurrent_state.shape)
 
     if not output_final_state:
         last_recurrent_state = None
@@ -11069,11 +11061,7 @@ class RecurrentAttentionCell(torch.nn.Module):
             last_recurrent_state = last_recurrent_state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
             core_attn_out[:, :, i] = (last_recurrent_state * q_t.unsqueeze(-1)).sum(dim=-2)
 
-        # This is a workaround to ensure a single output from the torch.nn.Module.
-        # The OpenVINO ModuleExtension mechanism has a limitation and expects
-        # the module to produce only one output.
-        output_cell = torch.cat([core_attn_out.flatten(), last_recurrent_state.flatten()], dim=0)
-        return output_cell
+        return core_attn_out, last_recurrent_state
 
 
 class Qwen3NextModelPatcher(OVDecoderModelPatcher):
@@ -11309,9 +11297,7 @@ class SelectiveSSMRecurrentCell(torch.nn.Module):
             last_state = last_state * dA[:, i, :, None, None] + dBx_t
             core_out[:, i] = (last_state * C[:, i].unsqueeze(-2)).sum(dim=-1)
 
-        # Single flattened output (OpenVINO ModuleExtension expects one tensor).
-        output_cell = torch.cat([core_out.flatten(), last_state.flatten()], dim=0)
-        return output_cell
+        return core_out, last_state
 
 
 # OpenVINO has a bug due to which Clamp(-inf, inf) doesn't work correctly: CVS-185473.
