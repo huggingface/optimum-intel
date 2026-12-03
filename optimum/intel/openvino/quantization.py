@@ -286,29 +286,19 @@ class OVCalibrationDatasetBuilder:
 
         if isinstance(self.model, OVModelForCausalLM):
             return self._prepare_causal_lm_calibration_data(config)
-        elif isinstance(self.model, OVModelForCTC):
-            if config.processor is None:
-                raise ValueError(
-                    "`processor` must be specified in order to run data-aware quantization. Please provide it as a"
-                    "model id, or a path to a directory containing all the required configuration files."
-                )
-            dataset_metadata = PREDEFINED_SPEECH_TO_TEXT_DATASETS[config.dataset]
-            dataset = self.load_dataset(
-                dataset_metadata["id"],
-                num_samples=config.num_samples,
-                dataset_split=dataset_metadata["split"],
-                streaming=dataset_metadata["streaming"],
-                data_dir=dataset_metadata.get("data_dir", None),
-                revision=dataset_metadata.get("revision", None),
-            )
-            return self._prepare_ctc_calibration_data(config, dataset)
         elif isinstance(
             self.model,
-            (OVModelForVisualCausalLM, _OVModelForWhisper, OVModelForZeroShotImageClassification, OVSamModel),
+            (
+                OVModelForCTC,
+                OVModelForVisualCausalLM,
+                _OVModelForWhisper,
+                OVModelForZeroShotImageClassification,
+                OVSamModel,
+            ),
         ):
             if config.processor is None:
                 raise ValueError(
-                    "`processor` must be specified in order to run data-aware quantization. Please provide it as a"
+                    "`processor` must be specified in order to run data-aware quantization. Please provide it as a "
                     "model id, or a path to a directory containing all the required configuration files."
                 )
 
@@ -328,6 +318,17 @@ class OVCalibrationDatasetBuilder:
                     num_samples=config.num_samples,
                     dataset_split=dataset_metadata["split"],
                 )
+            elif isinstance(self.model, OVModelForCTC):
+                dataset_metadata = PREDEFINED_SPEECH_TO_TEXT_DATASETS[config.dataset]
+                dataset = self.load_dataset(
+                    dataset_metadata["id"],
+                    num_samples=config.num_samples,
+                    dataset_split=dataset_metadata["split"],
+                    streaming=dataset_metadata["streaming"],
+                    data_dir=dataset_metadata.get("data_dir", None),
+                    revision=dataset_metadata.get("revision", None),
+                )
+                return self._prepare_ctc_calibration_data(config, dataset)
             elif isinstance(self.model, _OVModelForWhisper):
                 dataset_metadata = PREDEFINED_SPEECH_TO_TEXT_DATASETS[config.dataset]
                 return self.build_from_dataset_name(
