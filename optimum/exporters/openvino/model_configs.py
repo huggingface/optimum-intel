@@ -8920,6 +8920,13 @@ class Qwen4ExpOpenVINOConfig(Qwen3_5OpenVINOConfig):
         return super().outputs
 
 
+@register_in_tasks_manager("qwen4_moe", *["image-text-to-text"], library_name="transformers")
+class Qwen4MoeOpenVINOConfig(Qwen4ExpOpenVINOConfig):
+    """The `Qwen4Moe` classes of transformers are the `Qwen4Exp` ones under another name."""
+
+    MIN_TRANSFORMERS_VERSION = "5.26.0"
+
+
 @register_in_tasks_manager(
     "kokoro",
     *["text-to-audio"],

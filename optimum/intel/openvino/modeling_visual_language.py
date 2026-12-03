@@ -262,7 +262,10 @@ class OVModelWithEmbedForCausalLM(OVModelForCausalLM):
             if past_len:
                 position_ids = position_ids[..., -inputs_embeds.shape[1] :]
 
-            if self.config.model_type in ["qwen3_5", "qwen3_5_moe", "qwen4_exp"] and position_ids.ndim != 3:
+            if (
+                self.config.model_type in ["qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe"]
+                and position_ids.ndim != 3
+            ):
                 position_ids = np.repeat(np.expand_dims(position_ids, 0), 4, axis=0)
             elif (
                 self.config.model_type in ["qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_asr"]
@@ -1413,7 +1416,7 @@ class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, GenerationMixin
         ):
             additional_kwargs["per_layer_inputs"] = extra_outputs[0]
 
-        if self.config.model_type == "qwen4_exp" and extra_outputs:
+        if self.config.model_type in ("qwen4_exp", "qwen4_moe") and extra_outputs:
             additional_kwargs["ngram_embeddings"] = extra_outputs[0]
 
         return self.language_model.forward(
@@ -9508,6 +9511,7 @@ MODEL_TYPE_TO_CLS_MAPPING = {
     "qwen3_5_moe": _OVQwen3_5ForCausalLM,
     "qwen3_5_moe_text": _OVQwen3_5ForCausalLM,
     "qwen4_exp": _OVQwen4ExpForCausalLM,
+    "qwen4_moe": _OVQwen4ExpForCausalLM,
     "qwen3_omni_moe": _OVQwen3OmniMoeForCausalLM,
     "minicpmo": _OVMiniCPMOForCausalLM,
     "videochat_flash_qwen": _OVVideoChatFlashQwenForCausalLM,
