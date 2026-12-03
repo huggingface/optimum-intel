@@ -201,6 +201,7 @@ from optimum.exporters.openvino.model_patcher import (
     MairaImageEmbeddingModelPatcher,
     MambaPatcher,
     MiniCPM3Patcher,
+    MiniCPM5MoeModelPatcher,
     MiniCPMModelPatcher,
     MiniCPMV4_7LanguageModelPatcher,
     MiniCPMV4_7VisionEmbeddingsModule,
@@ -744,6 +745,17 @@ class MiniCPMOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
     DUMMY_PKV_GENERATOR_CLASS = MistralDummyPastKeyValuesGenerator
     NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
     _MODEL_PATCHER = MiniCPMModelPatcher
+
+
+@register_in_tasks_manager(
+    "minicpm5_moe", *["text-generation", "text-generation-with-past"], library_name="transformers"
+)
+class MiniCPM5MoeOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
+    MIN_TRANSFORMERS_VERSION = "5.25.0"
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyTextInputGenerator, MistralDummyPastKeyValuesGenerator)
+    DUMMY_PKV_GENERATOR_CLASS = MistralDummyPastKeyValuesGenerator
+    NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
+    _MODEL_PATCHER = MiniCPM5MoeModelPatcher
 
 
 @register_in_tasks_manager("minicpm3", *["text-generation", "text-generation-with-past"], library_name="transformers")
@@ -3844,7 +3856,7 @@ class MiniCPMV4_7OpenVINOConfig(BaseVLMOpenVINOConfig):
     """
 
     MIN_TRANSFORMERS_VERSION = "5.18.0"
-    MAX_TRANSFORMERS_VERSION = None
+    MAX_TRANSFORMERS_VERSION = "5.23.0"
     SUPPORTED_BEHAVIORS = [model_type.value for model_type in MiniCPMV4_7ConfigBehavior]
     NORMALIZED_CONFIG_CLASS = NormalizedVisionConfig
     DUMMY_INPUT_GENERATOR_CLASSES = (DummyMiniCPMV4_7VisionInputGenerator,)
