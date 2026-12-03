@@ -29,7 +29,11 @@ from transformers.utils import is_torch_available
 
 from openvino import Core, Model, Type, save_model
 from optimum.exporters.openvino.base import OpenVINOConfig
-from optimum.exporters.openvino.dflash_utils import DFLASH_ARCHITECTURES, DSPARK_ARCHITECTURES
+from optimum.exporters.openvino.dflash_utils import (
+    DFLASH_ARCHITECTURES,
+    config_architecture,
+    parse_and_validate_dflash_config,
+)
 from optimum.exporters.tasks import TasksManager
 from optimum.intel.utils.import_utils import (
     DIFFUSERS_IMPORT_ERROR,
@@ -119,7 +123,7 @@ def infer_task(
                     token=token,
                     library_name=library_name,
                 )
-            except KeyError as e:
+            except (KeyError, RuntimeError) as e:
                 try:
                     config = AutoConfig.from_pretrained(model_name_or_path, trust_remote_code=trust_remote_code)
                     with_past_arch_list = [
@@ -127,6 +131,7 @@ def infer_task(
                         "Zamba2ForCausalLM",
                         "LlamaForCausalLMEagle3",
                         "Eagle3LlamaForCausalLM",
+                        *_NATIVE_DRAFT_MODEL_CLASSES,
                     ]
                     if any(arch in config.architectures for arch in with_past_arch_list):
                         # VLM Eagle3 models (targeting VLM architectures like Qwen3-VL)
@@ -177,7 +182,7 @@ def infer_task(
                     raise e
             else:
                 raise
-        if original_task == "auto" and (config.architectures or [None])[0] in _NATIVE_DRAFT_MODEL_CLASSES:
+        if original_task == "auto" and config_architecture(config) in _NATIVE_DRAFT_MODEL_CLASSES:
             task = "text-generation-with-past"
         if hasattr(config, "export_model_type"):
             model_type = config.export_model_type
@@ -244,16 +249,23 @@ _NATIVE_DRAFT_MODEL_CLASSES = {
     "DFlashDraftModel": "Qwen3DFlashForCausalLM",
     "Qwen3DSparkModel": "Qwen3DSparkForCausalLM",
     "MuseGlimmerAssistantModel": "get_muse_glimmer_assistant_draft_model_class",
+    "DFlash2DraftModel": "Qwen3DFlash2ForCausalLM",
 }
 
 
-def load_native_draft_model(architecture: str, model_name_or_path: str, **kwargs):
+def load_native_draft_model(architecture: str, model_name_or_path: str, config=None, **kwargs):
     from optimum.exporters.openvino import model_patcher
 
     model_class = getattr(model_patcher, _NATIVE_DRAFT_MODEL_CLASSES[architecture])
     # The MuseGlimmer drafter class is built lazily because it needs transformers >= 5.15.
     if not isinstance(model_class, type):
         model_class = model_class()
+    # Drafts saved by transformers >= 5 keep rope_theta only in rope_parameters, which transformers < 5
+    # ignores, so their rotary embedding would silently fall back to the default theta.
+    rope_parameters = getattr(config, "rope_parameters", None)
+    if is_transformers_version("<", "5") and isinstance(rope_parameters, dict) and "rope_theta" in rope_parameters:
+        config.rope_theta = rope_parameters["rope_theta"]
+        kwargs["config"] = config
     return model_class.from_pretrained(model_name_or_path, **kwargs)
 
 
@@ -413,6 +425,7 @@ def main_export(
     do_gptq_patching = False
     do_quant_patching = False
     patch_16bit = False
+    architecture = None
     loading_kwargs = model_loading_kwargs or {}
     if variant is not None:
         loading_kwargs["variant"] = variant
@@ -434,12 +447,13 @@ def main_export(
         quantization_config = getattr(config, "quantization_config", None)
         quant_method = quantization_config.get("quant_method", None) if quantization_config else None
 
-        # update config to load custom draft models (eagle3 text-only/VLM variants, dflash)
-        archs = getattr(config, "architectures", None)
-        if isinstance(archs, list) and archs:
-            draft_classes = _CUSTOM_DRAFT_MODEL_MAP.get(archs[0])
-            if draft_classes is not None:
-                loading_kwargs["config"] = update_config_for_custom_draft_model(config, *draft_classes)
+        architecture = config_architecture(config)
+        if architecture in DFLASH_ARCHITECTURES:
+            parse_and_validate_dflash_config(config)
+        # update config to load custom draft models (eagle3 text-only/VLM variants)
+        draft_classes = _CUSTOM_DRAFT_MODEL_MAP.get(architecture)
+        if draft_classes is not None:
+            loading_kwargs["config"] = update_config_for_custom_draft_model(config, *draft_classes)
 
         # mxfp4 quantized model will be dequantized to bf16
         if quant_method == "mxfp4" and is_transformers_version(">=", "4.55"):
@@ -683,13 +697,11 @@ def main_export(
                 model = _SenseVoiceForCTC.from_pretrained(model_name_or_path, cache_dir=cache_dir, token=token)
             else:
                 model = _FunASRForSpeechSeq2Seq.from_pretrained(model_name_or_path, cache_dir=cache_dir, token=token)
-        elif (
-            library_name == "transformers"
-            and (getattr(config, "architectures", None) or [None])[0] in _NATIVE_DRAFT_MODEL_CLASSES
-        ):
+        elif architecture in _NATIVE_DRAFT_MODEL_CLASSES:
             model = load_native_draft_model(
-                config.architectures[0],
+                architecture,
                 model_name_or_path,
+                config=config,
                 subfolder=subfolder,
                 revision=revision,
                 cache_dir=cache_dir,
@@ -779,8 +791,7 @@ def main_export(
         preprocessors = load_preprocessors(
             model_name_or_path, subfolder=subfolder, trust_remote_code=trust_remote_code, model_type=model_type
         )
-        architectures = getattr(model.config, "architectures", None) or []
-        if architectures and architectures[0] in DFLASH_ARCHITECTURES | DSPARK_ARCHITECTURES:
+        if architecture in DFLASH_ARCHITECTURES:
             # These drafts always run with the target model's tokenizer. Most are published without one, and
             # transformers 5 then builds a placeholder tokenizer from the config.
             preprocessors = [p for p in preprocessors if not isinstance(p, PreTrainedTokenizerBase)]

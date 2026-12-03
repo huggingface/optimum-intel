@@ -179,6 +179,27 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
             "ConvertToSwishCPU",
         ],
     },
+    # gated attention, sigmoid + bias router, packed experts in the tiled 3-GEMM form fused to GatherMatmul on CPU
+    "minicpm5_moe": {
+        "convert": [
+            "SDPAFusion",
+            "MakeStateful",
+            "TransposeMatMul",
+        ],
+        "compile": [
+            "StatefulSDPAFusion",
+            "SDPASubgraphFusion",
+            "CommonDecompositions",
+            "RoPEFusionGPTNEOX",
+            "RoPEFusionPreprocess",
+            "RoPEFusion",
+            "CausalMaskPreprocessFusion",
+            "ConvertTiledMoeBlockToGatherMatmuls",
+            "ConvertMatMulToFC",
+            "ConvertToPowerStatic",
+            "ConvertToSwishCPU",
+        ],
+    },
     # hybrid short conv + full / sliding window attention, sandwich RMSNorm, per-layer-type RoPE
     "lfm3": {
         "convert": [
@@ -566,6 +587,34 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
     for arch, v in ARCH_TO_EXPECTED_TRANSFORMATIONS.items()
     if arch in get_supported_model_for_library("transformers") or _NON_TRANSFORMERS_ARCHS.get(arch, False)
 }
+
+
+# DFlash and DSpark drafts have the model type of their backbone decoder (qwen3), so they are added after the
+# transformers filter above. They load through OVModelForCausalLM, as in test_exporters_cli.
+_DFLASH_DRAFT_TRANSFORMATIONS = {
+    "model_class": "OVModelForCausalLM",
+    "convert": [
+        "SDPAFusion",
+        "MakeStateful",
+    ],
+    "compile": [
+        "StatefulSDPAFusion",
+        "SDPASubgraphFusion",
+        "CommonDecompositions",
+        "ConvertBroadcast3",
+        "RoPEFusionGPTNEOX",
+        "RoPEFusionPreprocess",
+        "RoPEFusion",
+        "RMSFusion",
+        "ConvertMatMulToFC",
+        "ConvertToSwishCPU",
+    ],
+}
+ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen3_dflash"] = _DFLASH_DRAFT_TRANSFORMATIONS
+ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen3_dflash2"] = _DFLASH_DRAFT_TRANSFORMATIONS
+# DSpark drafts describe their RoPE in the rope_parameters of transformers 5, which earlier versions misread.
+if is_transformers_version(">=", "5"):
+    ARCH_TO_EXPECTED_TRANSFORMATIONS["minicpmv4_7_dspark"] = _DFLASH_DRAFT_TRANSFORMATIONS
 
 
 # Diffusion architectures are loaded through a pipeline class and live in the diffusers library (not
