@@ -49,6 +49,7 @@ from optimum.intel import (
     OVLatentConsistencyModelPipeline,
     OVModelForAudioClassification,
     OVModelForCausalLM,
+    OVModelForCTC,
     OVModelForFeatureExtraction,
     OVModelForImageClassification,
     OVModelForMaskedLM,
@@ -1175,6 +1176,7 @@ class OVWeightCompressionTest(unittest.TestCase):
         (OVModelForSequenceClassification, "albert", False),
         (OVModelForQuestionAnswering, "distilbert", False),
         (OVModelForAudioClassification, "wav2vec2", False),
+        (OVModelForCTC, "lasr_ctc", False),
         (OVModelForFeatureExtraction, "blenderbot", False),
         (OVStableDiffusionPipeline, "stable-diffusion", False),
         (OVStableDiffusionXLPipeline, "stable-diffusion-xl", False),
@@ -2035,6 +2037,57 @@ class OVWeightCompressionTest(unittest.TestCase):
             ),
         )
         self.assertTrue(all(len(sample["input_ids"][0]) == 64 for sample in dataset["model"].get_data()))
+
+    @unittest.skipUnless(is_transformers_version(">=", "5.0"), "LASR-CTC requires transformers>=5.0")
+    def test_ctc_dataset_from_config_uses_audio_inputs(self):
+        model = OVModelForCTC.from_pretrained(MODEL_NAMES["lasr_ctc"], export=True, load_in_8bit=False)
+        num_mel_bins = model.config.encoder_config.num_mel_bins
+
+        class FakeAudioDataset:
+            def take(self, n):
+                return [{"audio": {"array": np.zeros(16, dtype=np.float32), "sampling_rate": 16000}}] * n
+
+        def fake_processor(audio, sampling_rate, return_tensors):
+            return {
+                "input_features": torch.randn(1, 32, num_mel_bins),
+                "attention_mask": torch.ones(1, 32, dtype=torch.long),
+            }
+
+        dataset_builder = OVCalibrationDatasetBuilder(model)
+        with (
+            unittest.mock.patch.object(OVCalibrationDatasetBuilder, "load_dataset", return_value=FakeAudioDataset()),
+            unittest.mock.patch(
+                "optimum.intel.openvino.quantization.AutoProcessor.from_pretrained", return_value=fake_processor
+            ),
+        ):
+            dataset = dataset_builder.build_from_quantization_config(
+                OVQuantizationConfig(bits=8, dataset="librispeech", num_samples=2, processor="fake")
+            )
+        samples = list(dataset["model"].get_data())
+        self.assertEqual(2, len(samples))
+        self.assertEqual((1, 32, num_mel_bins), tuple(samples[0]["input_features"].shape))
+
+        with self.assertRaises(ValueError):
+            dataset_builder.build_from_quantization_config(
+                OVQuantizationConfig(bits=8, dataset="librispeech", num_samples=2)
+            )
+
+    @unittest.skipUnless(is_transformers_version(">=", "5.0"), "LASR-CTC requires transformers>=5.0")
+    def test_ctc_preprocessed_dataset_uses_dataloader(self):
+        from datasets import Dataset
+
+        model = OVModelForCTC.from_pretrained(MODEL_NAMES["lasr_ctc"], export=True, load_in_8bit=False)
+        num_mel_bins = model.config.encoder_config.num_mel_bins
+        dataset = Dataset.from_dict(
+            {
+                "input_features": [np.random.randn(32, num_mel_bins).astype(np.float32).tolist() for _ in range(2)],
+                "attention_mask": [[1] * 32 for _ in range(2)],
+            }
+        )
+        calibration_dataset = OVCalibrationDatasetBuilder(model).build_from_dataset(
+            OVQuantizationConfig(bits=8, dataset="librispeech"), dataset
+        )
+        self.assertEqual(2, len(list(calibration_dataset["model"].get_data())))
 
     @parameterized.expand(
         [

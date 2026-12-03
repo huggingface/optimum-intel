@@ -103,6 +103,12 @@ jobs:
         run: |
           pytest tests/openvino/${{ matrix.test-pattern }} -k "not (qwen3_asr or fun_asr or sense_voice)" --durations=0
 
+      - if: ${{ matrix.test-pattern == '*export*' && matrix.transformers-version == 'latest' }}
+        name: Test LASR-CTC (MedASR)
+        run: |
+          # test_asr.py and test_cb_compatible.py are not matched by the test-pattern globs; LASR-CTC needs transformers>=5
+          pytest tests/openvino/test_asr.py tests/openvino/test_cb_compatible.py -k "lasr_ctc" --durations=0
+
       - if: ${{ matrix.test-pattern == '*modeling*' }}
         name: Install Nightly OpenVINO
         run: |

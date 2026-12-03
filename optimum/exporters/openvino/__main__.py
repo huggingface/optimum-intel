@@ -895,6 +895,8 @@ def _main_quantize(
             `model_kwargs={"output_attentions": True}` is passed).
 
     """
+    from transformers.models.auto.modeling_auto import MODEL_FOR_CTC_MAPPING_NAMES
+
     from optimum.intel.openvino.configuration import OVWeightQuantizationConfig
     from optimum.intel.openvino.modeling_dflash import is_dflash_draft_model
     from optimum.intel.openvino.utils import _HEAD_TO_AUTOMODELS
@@ -969,17 +971,25 @@ def _main_quantize(
             ):
                 # a VLM with a sequence classification head is exported as VLM parts
                 model_cls_name = "OVModelForVisualSequenceClassification"
+            elif (
+                library_name == "transformers"
+                and task == "automatic-speech-recognition"
+                and model_type in MODEL_FOR_CTC_MAPPING_NAMES
+            ):
+                # single-graph CTC models are not served by the encoder-decoder OVModelForSpeechSeq2Seq
+                model_cls_name = "OVModelForCTC"
             model_cls = getattr(__import__("optimum.intel", fromlist=[model_cls_name]), model_cls_name)
         except (AttributeError, ImportError, KeyError) as e:
             raise RuntimeError(f"Wasn't able to locate OpenVINO class for task {original_task} ({task}).") from e
 
     # Step 2. Load the exported model
+    load_kwargs = {} if model_cls.__name__ == "OVModelForCTC" else {"use_cache": task.endswith("with-past")}
     model = model_cls.from_pretrained(
         output,
         compile=False,
         trust_remote_code=trust_remote_code,
         cache_dir=cache_dir,
-        use_cache=task.endswith("with-past"),
+        **load_kwargs,
         **(model_kwargs or {}),
     )
 

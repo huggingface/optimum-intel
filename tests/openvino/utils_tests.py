@@ -291,6 +291,7 @@ HUB_MODEL_NAMES = {
     "qwen3_vl_eagle3": "optimum-intel-internal-testing/tiny-random-qwen3-vl-eagle3",
     "qwen3_vl_eagle3_target": "optimum-intel-internal-testing/tiny-random-qwen3-vl-layer10",
     "videochat_flash_qwen": "optimum-intel-internal-testing/tiny-videochat-flash-qwen",
+    "lasr_ctc": "Parual/tiny-random-lasr-ctc-optimum-intel",
 }
 
 
@@ -371,6 +372,7 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
     "granitemoehybrid": {"model": 70 if is_transformers_version(">=", "5.13") else 118},
     "nemotron_h": {"model": 46},
     "wav2vec2": {"model": 34},
+    "lasr_ctc": {"model": 32},
     "distilbert": {"model": 66},
     "t5": {
         "encoder": 64,
@@ -1153,6 +1155,15 @@ def get_transformers_versions(model_type, library_name="transformers", task=None
 def is_model_type_transformers_compatible(model_type, library_name="transformers", task=None):
     min_transformers, max_transformers = get_transformers_versions(model_type, library_name, task)
     return is_transformers_version(">=", min_transformers) and is_transformers_version("<=", max_transformers)
+
+
+def save_even_kernel_lasr_ctc(output_dir, conv_kernel_size=4):
+    """Saves a randomly initialized tiny LASR-CTC whose depthwise conv has an even kernel (uneven `same` padding)."""
+    from transformers import AutoConfig, AutoModelForCTC
+
+    config = AutoConfig.from_pretrained(MODEL_NAMES["lasr_ctc"])
+    config.encoder_config.conv_kernel_size = conv_kernel_size
+    AutoModelForCTC.from_config(config).save_pretrained(output_dir)
 
 
 def get_supported_model_for_library(library_name):

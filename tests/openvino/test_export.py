@@ -52,6 +52,7 @@ from optimum.intel import (
     OVLTXPipeline,
     OVModelForAudioClassification,
     OVModelForCausalLM,
+    OVModelForCTC,
     OVModelForCustomTasks,
     OVModelForFeatureExtraction,
     OVModelForImageClassification,
@@ -168,6 +169,7 @@ class ExportModelTest(unittest.TestCase):
         "deepseek_ocr2": OVModelForVisualCausalLM,
         "minicpmv4_7": OVModelForVisualCausalLM,
         "minicpm_ocr": OVModelForVisualCausalLM,
+        "lasr_ctc": OVModelForCTC,
     }
 
     if is_diffusers_version(">=", "0.41.0.dev0"):
