@@ -112,7 +112,7 @@ if is_transformers_version(">=", "5.18"):
 
 
 if is_transformers_version(">=", "5.17.0"):
-    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration, Qwen4ExpModel
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpModel
     from transformers.vision_utils import get_vision_interpolation_indices_and_weights, get_vision_position_ids
 
 
@@ -8163,6 +8163,50 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
             self.ngram_history = self.ngram_history[np.asarray(beam_idx)]
         return super()._reorder_cache(past_key_values, beam_idx)
 
+    def _expand_inputs_for_generation(self, expand_size=1, is_encoder_decoder=False, input_ids=None, **model_kwargs):
+        # Own implementation for all transformers versions: `Qwen4ExpForConditionalGeneration` overrides this method in
+        # transformers 5.17, later versions drop the override and expand the encoded images / videos instead
+        # (`mm_encoder_outputs`). The OpenVINO model encodes in `forward`, so the vision inputs, that have no batch
+        # dimension, are expanded here: the images / videos of a prompt are repeated as a group.
+        if expand_size == 1:
+            return input_ids, model_kwargs
+
+        merge_size = self.config.vision_config.spatial_merge_size
+        for pixels_name, grid_name, token_id in (
+            ("pixel_values", "image_grid_thw", self.config.image_token_id),
+            ("pixel_values_videos", "video_grid_thw", self.config.video_token_id),
+        ):
+            pixels, grid = model_kwargs.pop(pixels_name, None), model_kwargs.pop(grid_name, None)
+            if pixels is None or grid is None:
+                continue
+            # number of images / videos per prompt: the placeholder tokens of a prompt cover whole images / videos
+            num_patches = grid.prod(dim=-1)
+            num_tokens = (num_patches // merge_size**2).cumsum(0)
+            ends = torch.searchsorted(num_tokens, (input_ids == token_id).sum(dim=-1).cumsum(0))
+            # a prompt without placeholders gets an empty group
+            ends = torch.where((input_ids == token_id).any(dim=-1), ends + 1, -1).cummax(0).values.clamp(min=0)
+            counts = torch.diff(ends, prepend=ends.new_zeros(1)).tolist()
+            grids = torch.split(grid, counts)
+            patches = torch.split(pixels, [int(g.prod(dim=-1).sum()) for g in grids])
+            model_kwargs[pixels_name] = torch.cat([p.repeat(expand_size, 1) for p in patches])
+            model_kwargs[grid_name] = torch.cat([g.repeat(expand_size, 1) for g in grids])
+        vision_inputs = {
+            name: model_kwargs.pop(name)
+            for name in ("pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw")
+            if name in model_kwargs
+        }
+
+        # the batch dimension of the [4, batch, sequence] position ids is 1
+        position_ids = model_kwargs.pop("position_ids", None)
+        input_ids, model_kwargs = super()._expand_inputs_for_generation(
+            expand_size=expand_size, is_encoder_decoder=is_encoder_decoder, input_ids=input_ids, **model_kwargs
+        )
+        if position_ids is not None:
+            batch_dim = 1 if position_ids.ndim == 3 else 0
+            model_kwargs["position_ids"] = position_ids.repeat_interleave(expand_size, dim=batch_dim)
+        model_kwargs.update(vision_inputs)
+        return input_ids, model_kwargs
+
     def generate(self, *args, **kwargs):
         self.ngram_history = None
         return super().generate(*args, **kwargs)
@@ -8171,13 +8215,6 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
 if is_transformers_version(">=", "5.17.0"):
     _OVQwen4ExpForCausalLM.get_placeholder_mask = Qwen4ExpModel.get_placeholder_mask
     _OVQwen4ExpForCausalLM.get_vision_position_ids = Qwen4ExpModel.get_vision_position_ids
-    # expands the 4D position ids along the batch dimension (beam search, num_return_sequences)
-    _OVQwen4ExpForCausalLM._expand_inputs_for_generation = (
-        Qwen4ExpForConditionalGeneration._expand_inputs_for_generation
-    )
-    _OVQwen4ExpForCausalLM._get_image_nums_and_video_nums = (
-        Qwen4ExpForConditionalGeneration._get_image_nums_and_video_nums
-    )
 
 
 class _OVMuseGlimmerForCausalLM(OVModelForVisualCausalLM):

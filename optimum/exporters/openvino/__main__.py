@@ -1056,13 +1056,19 @@ def _apply_model_size_based_quantization(
             raise ImportError("Quantization of the weights requires nncf, please install it with `pip install nncf`")
 
         from optimum.intel.openvino.configuration import _GPTOSSQuantizationConfig
-        from optimum.intel.openvino.quantization import _weight_only_quantization
+        from optimum.intel.openvino.quantization import (
+            _int8_embedding_table_quantization,
+            _weight_only_quantization,
+        )
 
         if isinstance(quantization_config, _GPTOSSQuantizationConfig):
             # A workaround for GPT-OSS model is required to run quantization twice, this way it is possible to
             # selectively quantize some weights to 4 bits and some to 8 bits.
             _weight_only_quantization(submodel, quantization_config.quantization_config1)
             _weight_only_quantization(submodel, quantization_config.quantization_config2, verify_not_optimized=False)
+        elif "ngram_embeddings" in submodel_path.name:
+            # in chunks, as in OVQuantizer: the n-gram table of qwen4_exp is too large for NNCF
+            _int8_embedding_table_quantization(submodel)
         else:
             _weight_only_quantization(submodel, quantization_config)
         compressed_submodel_path = submodel_path.parent / f"{submodel_path.stem}_compressed.xml"
