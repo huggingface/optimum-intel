@@ -79,7 +79,11 @@ from optimum.exporters.openvino.stateful import ensure_stateful_is_available, mo
 from optimum.exporters.openvino.utils import save_config
 from optimum.intel.openvino.configuration import OVConfig, OVQuantizationConfigBase, OVWeightQuantizationConfig
 from optimum.intel.openvino.modeling_base import OVBaseModel, OVModelPart
-from optimum.intel.openvino.modeling_decoder import CausalLMOutputWithPast, OVModelForCausalLM
+from optimum.intel.openvino.modeling_decoder import (
+    CausalLMOutputWithPast,
+    OVModelForCausalLM,
+    _pop_generation_cache,
+)
 from optimum.intel.openvino.modeling_dflash import OVDFlashTargetMixin, OVStatefulCacheProxy
 from optimum.intel.openvino.utils import (
     OV_LANGUAGE_MODEL_NAME,
@@ -8439,6 +8443,7 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
     ):
         # transformers >= 5.17: the 4D position ids are prepared by `_prepare_position_ids_for_generation` and
         # extended at every step; `mm_token_type_ids` is only needed for them at the pre-fill stage.
+        past_key_values = _pop_generation_cache(past_key_values, kwargs)
         if inputs_embeds is not None:
             raise ValueError("Qwen3.8-Flash-Next generation needs `input_ids` to compute the n-gram embeddings.")
         if past_key_values is not None:
@@ -8459,6 +8464,14 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
             "image_grid_thw": image_grid_thw,
             "video_grid_thw": video_grid_thw,
         }
+
+    def _update_model_kwargs_for_generation(self, outputs, model_kwargs, *args, **kwargs):
+        model_kwargs = super()._update_model_kwargs_for_generation(outputs, model_kwargs, *args, **kwargs)
+        if is_transformers_version(">=", "5.24"):
+            # `generate` passes on (and reorders in beam search) only `cache`, the output has `past_key_values`,
+            # see `_pop_generation_cache`
+            model_kwargs["cache"] = outputs.past_key_values
+        return model_kwargs
 
     def _reorder_cache(self, past_key_values, beam_idx):
         if self.ngram_history is not None:
