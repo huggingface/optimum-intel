@@ -333,7 +333,7 @@ class ExportModelTest(unittest.TestCase):
                         ov_model.language_model.model.has_rt_info(["runtime_options", "ACTIVATIONS_SCALE_FACTOR"])
                     )
                     if model_type == "qwen4_exp" and has_mtp:
-                        # the MTP head input is located in the language model through rt_info, not exposed as output
+                        # the MTP head input is located through rt_info
                         self.assertTrue(ov_model.language_model.model.has_rt_info("mtp_hidden_states"))
                         self.assertNotIn("last_hidden_state", ov_model.language_model.output_names)
                     if model_type in {"gemma3n", "gemma4_unified"}:

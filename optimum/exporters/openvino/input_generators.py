@@ -3276,10 +3276,7 @@ class DummyQwen3TTSComponentInputGenerator(DummyInputGenerator):
 
 
 class DummyQwen4ExpLMInputGenerator(DummyTextInputGenerator):
-    """
-    Dummy inputs of the Qwen3.8-Flash-Next (`qwen4_exp`) language model: 4D position ids (text, T, H, W) and the
-    hashed n-gram embeddings of the PLE layers `ngram_embeddings` [batch, sequence, num_ple_layers, ple_embed_dim].
-    """
+    """Adds 4D `position_ids` and `ngram_embeddings` of the PLE layers."""
 
     SUPPORTED_INPUT_NAMES = DummyTextInputGenerator.SUPPORTED_INPUT_NAMES + ("ngram_embeddings",)
 
@@ -3294,8 +3291,7 @@ class DummyQwen4ExpLMInputGenerator(DummyTextInputGenerator):
             shape = (self.batch_size, self.sequence_length, self.num_ple_layers, self.ple_embed_dim)
             return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
         if input_name == "attention_mask":
-            # over the past and the current tokens: the past caches of Qwen4ExpDummyPastKeyValuesGenerator have
-            # `sequence_length` tokens
+            # over the past and the current tokens
             shape = (self.batch_size, 2 * self.sequence_length)
             return self.random_int_tensor(shape, min_value=1, max_value=2, framework=framework, dtype=int_dtype)
         generated_input = super().generate(input_name, framework, int_dtype, float_dtype)
@@ -3305,7 +3301,7 @@ class DummyQwen4ExpLMInputGenerator(DummyTextInputGenerator):
 
 
 class DummyQwen4ExpNGramInputGenerator(DummyTextInputGenerator):
-    """Dummy inputs of the Qwen3.8-Flash-Next n-gram embeddings model: token ids and the previous n-1 tokens."""
+    """Token ids and the previous `ngram_size - 1` tokens."""
 
     SUPPORTED_INPUT_NAMES = ("input_ids", "ngram_history")
 
@@ -3317,30 +3313,24 @@ class DummyQwen4ExpNGramInputGenerator(DummyTextInputGenerator):
 
 
 def _qwen4_exp_rotary_dim(config, head_dim: int) -> int:
-    # number of rotated dimensions of the (M-)RoPE of qwen4_exp: `partial_rotary_factor` of the head
+    # number of rotated dimensions
     rope_parameters = getattr(config, "rope_parameters", None) or {}
     factor = getattr(config, "partial_rotary_factor", None) or rope_parameters.get("partial_rotary_factor", 1.0)
     return int(head_dim * factor)
 
 
 def qwen4_exp_uses_qsa(config) -> bool:
-    # the attention layers of qwen4_exp are Qwen Sparse Attention (QSA) with an indexer if the config defines it, and
-    # plain full attention otherwise (dense variants such as Qwen4-27B have no `indexer_*` parameters)
+    # dense variants may have no QSA indexer
     return getattr(config, "indexer_budget", None) is not None
 
 
 def qwen4_exp_ple_layer_ids(config) -> List[int]:
-    # layers with hashed n-gram embeddings (PLE); the config of qwen4 has no such attribute
+    # `qwen4` has no PLE layers
     return getattr(config, "ple_layer_ids", None) or []
 
 
 class Qwen4ExpDummyPastKeyValuesGenerator(DummyPastKeyValuesGenerator):
-    """
-    Dummy `cache_params` of the qwen4_exp language model, in the order of
-    `Qwen4ExpTextOpenVINOConfig.add_past_key_values`: [conv, ssm] per Gated DeltaNet layer, [key, value] per attention
-    layer, then for QSA attention the raw index keys, the block index keys and the incomplete block RoPE per layer, and
-    the PLE short conv state per PLE layer.
-    """
+    """`cache_params` in the order of Qwen4ExpTextOpenVINOConfig.add_past_key_values."""
 
     SUPPORTED_INPUT_NAMES = ("cache_params",)
 
@@ -3409,13 +3399,7 @@ class Qwen4ExpDummyPastKeyValuesGenerator(DummyPastKeyValuesGenerator):
 
 
 class Qwen4ExpMTPDummyInputGenerator(DummyInputGenerator):
-    """
-    Dummy inputs of the Qwen3.8-Flash-Next MTP head: the hyper-connection streams of the main model `hidden_states`
-    [batch, sequence, hc_count * hidden], `inputs_embeds`, `attention_mask` over the past and the current tokens,
-    4D `position_ids` and `cache_params` in the order of `Qwen4ExpMTPOpenVINOConfig.add_past_key_values`:
-    [key, value] per layer, the raw index keys of the incomplete block per layer, the block index keys per layer,
-    the cos / sin of the first token of the incomplete block per layer.
-    """
+    """Inputs of the MTP head, `cache_params` in the order of Qwen4ExpMTPOpenVINOConfig.add_past_key_values."""
 
     SUPPORTED_INPUT_NAMES = ("hidden_states", "inputs_embeds", "attention_mask", "position_ids", "cache_params")
 

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from packaging.version import Version
-from transformers import AutoImageProcessor, PretrainedConfig, PreTrainedTokenizerBase, ProcessorMixin
+from transformers import AutoImageProcessor, PretrainedConfig, ProcessorMixin
 from transformers.utils import is_torch_available
 
 from openvino import Dimension, PartialShape, Symbol
@@ -937,7 +937,7 @@ def load_preprocessors(
     if model_type == "fun_asr":
         # FunASR has no root tokenizer; it lives in the bundled Qwen3 LLM subfolder. Load it so that
         # the OpenVINO tokenizer/detokenizer IR gets exported alongside the model.
-        from transformers import AutoTokenizer
+        from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
         # Drop any spurious tokenizer picked up from the root (e.g. a default empty BertTokenizer),
         # otherwise maybe_convert_tokenizers would export that broken tokenizer instead of the Qwen3 one.
@@ -983,11 +983,10 @@ def load_preprocessors(
         except Exception as ex:
             logger.warning(f"MiniCPM-V 4.7 processor could not be loaded from {src_name_or_path}: {ex}")
     if model_type == "qwen4_moe" and not any(isinstance(p, ProcessorMixin) for p in preprocessors):
-        # The root of the original checkpoints has a tiktoken vocabulary, and the tokenizer and processor configs point
-        # at remote code; the regular tokenizer and chat template are in the `tokenizer-compat` subfolder.
+        # the root tokenizer and processor need remote code
         try:
             tokenizer, processor = load_qwen4_moe_processor(src_name_or_path, subfolder=subfolder)
-            # replaces a tokenizer converted from the root vocabulary, that has no chat template
+            # the root tokenizer has no chat template
             preprocessors = [tokenizer, processor, processor.image_processor, processor.video_processor]
         except Exception as ex:
             logger.warning(f"Qwen4-MoE processor could not be loaded from {src_name_or_path}: {ex}")
@@ -1007,7 +1006,7 @@ def load_qwen4_moe_processor(model_name_or_path: Union[str, Path], subfolder: st
         chat_template=tokenizer.chat_template,
     )
     for component in (tokenizer, processor.image_processor, processor.video_processor):
-        # references to remote code must not be saved with the exported model
+        # do not save references to remote code
         if hasattr(component, "auto_map"):
             del component.auto_map
     return tokenizer, processor

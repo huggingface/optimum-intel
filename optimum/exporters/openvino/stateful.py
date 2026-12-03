@@ -288,8 +288,7 @@ def patch_stateful_hybrid_ssm(ov_model: ov.Model):
                 other_tensors.append(ov_tensor)
         return kv_names, ssm_names, other_tensors
 
-    # besides KV-cache, conv and SSM states, hybrid models may keep other per-layer states:
-    # QSA block index keys and incomplete-block raw index keys and RoPE, PLE short conv states (qwen4_exp)
+    # the last four are the QSA and PLE states of qwen4
     ssm_prefix_input_names = [
         "cache_params.past.ssm",
         "cache_params.past.conv",

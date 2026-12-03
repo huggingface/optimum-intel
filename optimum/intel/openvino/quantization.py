@@ -1827,7 +1827,7 @@ def _int8_embedding_table_quantization(model: openvino.Model, chunk_size: int = 
     for gather in model.get_ops():
         if gather.get_type_name() != "Gather":
             continue
-        # Constant -> Gather, or Constant (f16, bf16) -> Convert -> Gather
+        # optional decompression Convert
         table_output = gather.input_value(0)
         table = table_output.get_node()
         if table.get_type_name() == "Convert":
@@ -1842,7 +1842,7 @@ def _int8_embedding_table_quantization(model: openvino.Model, chunk_size: int = 
             continue
 
         is_bf16 = table.get_element_type() == openvino.Type.bf16
-        weight = table.data  # numpy has no bf16: the raw bits are exposed as f16
+        weight = table.data  # bf16 is exposed as f16 bits
         num_rows, num_columns = weight.shape
         quantized = np.empty((num_rows, num_columns), dtype=np.int8)
         scale = np.empty((num_rows, 1), dtype=np.float16)
@@ -1856,7 +1856,7 @@ def _int8_embedding_table_quantization(model: openvino.Model, chunk_size: int = 
             quantized[start : start + chunk_size] = compressed.tensor.data
             scale[start : start + chunk_size] = compressed.scale.data
 
-        # the decompression subgraph of NNCF
+        # decompression subgraph of NNCF
         name = table.get_friendly_name()
         quantized_constant = opset.constant(quantized, dtype=openvino.Type.i8, name=name, shared_memory=True)
         scale_constant = opset.constant(scale, dtype=openvino.Type.f16, name=f"{name}/scale", shared_memory=True)

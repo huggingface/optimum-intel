@@ -274,21 +274,8 @@ def convert_recurrent_selective_ssm_cell(context):
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# Qwen Sparse Attention (QSA) and n-gram hashing operations.
-#
-# The torch.nn.Module classes below stand for the OpenVINO operations QSAPrepare-17, SparseAttentionIndexer-17 and
-# SparseAttention-17 (docs/articles_en/documentation/openvino-ir-format/operation-sets/operation-specs/sequence in the
-# OpenVINO repository). Each module:
-#   * keeps the operation attributes as Python attributes,
-#   * returns a placeholder of the right shape and type from `forward` (only called while the model is traced),
-#   * provides `openvino_extensions()` that returns the `ModuleExtension` replacing the module by a single operation
-#     in the traced graph and the `ConversionExtension` that converts this operation with the attributes of the
-#     module instance into the public operation of `openvino.opset17` (OpenVINO nightly).
-#
-# The OpenVINO PyTorch frontend supports a single output per ModuleExtension, so the operations with several outputs
-# (QSAPrepare, SparseAttentionIndexer) return them packed into one tensor; `unpack()` restores the outputs of the spec
-# through `PackedOutput` modules, whose conversion returns the outputs of the operation itself: the packing does not
-# appear in the converted graph, and the public operations stay directly connected.
+# Qwen Sparse Attention (QSA): modules converted into the operations of `openvino.opset17` (OpenVINO nightly). `forward`
+# returns a placeholder for tracing. ModuleExtension has a single output: several outputs are packed and then unpacked.
 # ----------------------------------------------------------------------------------------------------------------------
 
 
@@ -310,18 +297,14 @@ def _qsa_op(name: str):
         )
 
 
-# outputs of the operations packed by `_pack_outputs`, by the id kept in the rt_info of the packing Concat
+# packed outputs by the id in the rt_info of the packing Concat
 _PACKED_OUTPUTS = {}
 _PACKED_OUTPUTS_KEY = "optimum_packed_outputs"
 _packed_outputs_ids = itertools.count()
 
 
 def _pack_outputs(outputs, like):
-    """
-    Packs the outputs of an operation into one 1D tensor of the type of `like`, the single output of a ModuleExtension,
-    and remembers them: the conversion of `PackedOutput` returns them directly, so the packing Concat is left without
-    consumers and is not a part of the converted model.
-    """
+    """Packs the outputs into one tensor. The Concat has no consumers after the conversion of `PackedOutput`."""
     flat = _const_i64([-1])
     pack = ops.concat([ops.reshape(ops.convert_like(output, like), flat, False) for output in outputs], 0)
     key = next(_packed_outputs_ids)
@@ -331,10 +314,7 @@ def _pack_outputs(outputs, like):
 
 
 class _OVOperationModule(torch.nn.Module):
-    """
-    Base class of the modules that are replaced by a single OpenVINO operation at conversion. The `forward` of the QSA
-    operations is only called while tracing and returns zeros of the shape and type of the output.
-    """
+    """Module replaced by a single OpenVINO operation."""
 
     _OP_TYPE = None
     _instance_counter = itertools.count()
@@ -358,12 +338,7 @@ class _OVOperationModule(torch.nn.Module):
 
 
 class PackedOutput(_OVOperationModule):
-    """
-    Output `index` of an operation module whose outputs are packed into one tensor (see `_pack_outputs`). While traced,
-    it is the slice of the packed tensor given by `references`, tensors with the shapes of all the packed outputs in
-    the order of the packing (only tensors: ints derived from traced shapes cannot be passed to a ModuleExtension);
-    its conversion returns the output of the operation itself, so the references end up unused.
-    """
+    """Output `index` of a packed tensor, `references` have the shapes of all the packed outputs."""
 
     _OP_TYPE = "PackedOutput"
 
@@ -387,31 +362,12 @@ class PackedOutput(_OVOperationModule):
 
 
 def _unpack_outputs(selectors, packed, references):
-    """The outputs packed in this order into `packed`, shaped like the tensors `references`."""
+    """The packed outputs with the shapes of `references`."""
     return [selector(packed, *references) for selector in selectors]
 
 
 class QSAPrepare(_OVOperationModule):
-    """
-    The QSAPrepare operation: one block index key per complete block of `key_block_size` raw index keys,
-    obtained by mean-pooling (f32), RMS normalization with `k_norm_weight` and rotate-half RoPE at the first token
-    of the block. It takes the raw index keys and the RoPE of the new tokens only: the keys of the blocks computed by
-    the previous calls come from `past_block_index_keys`, and the raw keys and the RoPE row of the past tokens of the
-    incomplete block from `past_incomplete_raw_keys` / `past_incomplete_rope`; only the blocks completed by the new
-    tokens are computed.
-
-    Batches with padding: sequence `n` has `key_length[n]` valid key tokens, past and current, the last ones of its
-    positions (left padding); `max(0, key_length[n] - L)` of them come from the previous calls. Its blocks start at its
-    first valid token; the rows after its last complete block are zero.
-
-    Inputs: raw_index_keys [N, L, Di], past_block_index_keys [N, Bp, Di], key_length [N], rope_cos [N, L, Dr],
-            rope_sin [N, L, Dr], k_norm_weight [Di], past_incomplete_raw_keys [N, key_block_size - 1, Di],
-            past_incomplete_rope [N, 2 * Dr].
-    Outputs: block_index_keys [N, B, Di] (B = max(key_length // key_block_size)), incomplete_raw_keys
-             [N, key_block_size - 1, Di], incomplete_rope [N, 2 * Dr], returned packed, see `unpack()`.
-    An empty `k_norm_weight` disables the normalization, empty `rope_cos` / `rope_sin` / `past_incomplete_rope`
-    disable the rotation.
-    """
+    """Index keys of the complete key blocks, see `QSAPrepare` of opset17."""
 
     _OP_TYPE = "QSAPrepare"
 
@@ -468,18 +424,7 @@ class QSAPrepare(_OVOperationModule):
 
 
 class SparseAttentionIndexer(_OVOperationModule):
-    """
-    The SparseAttentionIndexer operation: for every query token at the position `p = key_length[n] - L + l` of its
-    sequence scores the `(p + 1) // key_block_size` complete key blocks of the sequence with
-    `sum_h w[h] * ReLU(q[h] . k)` over the index query heads of every selection head and selects the
-    `token_budget // key_block_size` best ones (stable top-k: equal scores -> smaller block index first). A padding
-    query (`p < 0`) selects no blocks.
-
-    Inputs: index_query [N, Hi, L, Di], block_index_keys [N, B, Di], key_length [N] (or [1]),
-            index_weights [N, L, Hi] (optional).
-    Outputs: block_indices [N, Hs, L, KB] of int32 (padded with -1) and block_count [N, Hs, L] of int32, returned
-             packed, see `unpack()`.
-    """
+    """Top-k key blocks of every query, see `SparseAttentionIndexer` of opset17."""
 
     _OP_TYPE = "SparseAttentionIndexer"
 
@@ -532,19 +477,7 @@ class SparseAttentionIndexer(_OVOperationModule):
 
 
 class SparseAttention(_OVOperationModule):
-    """
-    The SparseAttention operation: attention of every query token over the tokens of the key
-    blocks selected for it (`block_indices` / `block_count` of its row `l // query_block_size`) and, in the causal
-    mode, over the incomplete block that contains it.
-
-    Batches with padding: sequence `n` has `key_length[n]` valid key tokens, the last ones of the `S` key positions
-    (left padding); its blocks and positions are counted from its first valid token, padding tokens are never
-    attended and padding queries produce zeros. Without `key_length` there is no padding.
-
-    Inputs: query [N, H, L, E], key [N, Hkv, S, E], value [N, Hkv, S, Ev], block_indices [N, Hs, Lq, KB],
-            block_count [N, Hs, Lq], key_length [N] (optional), scale (optional scalar, needs `key_length`).
-    Output: [N, H, L, Ev].
-    """
+    """Attention over the selected key blocks, see `SparseAttention` of opset17."""
 
     _OP_TYPE = "SparseAttention"
 

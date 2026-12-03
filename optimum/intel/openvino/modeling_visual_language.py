@@ -48,23 +48,6 @@ from transformers.generation.logits_process import (
 from transformers.modeling_outputs import BaseModelOutputWithPooling, SequenceClassifierOutput
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLModel
 from transformers.models.qwen2_vl.modeling_qwen2_vl import Qwen2VLModel
-
-
-try:
-    from transformers.models.qwen2_vl.modeling_qwen2_vl import VisionRotaryEmbedding
-except ImportError:
-    # removed in transformers 5.17 in favor of a config-based Qwen2VLVisionRotaryEmbedding
-    class VisionRotaryEmbedding(torch.nn.Module):
-        def __init__(self, dim: int, theta: float = 10000.0) -> None:
-            super().__init__()
-            inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
-            self.register_buffer("inv_freq", inv_freq, persistent=False)
-
-        def forward(self, seqlen: int) -> torch.Tensor:
-            seq = torch.arange(seqlen, device=self.inv_freq.device, dtype=self.inv_freq.dtype)
-            return torch.outer(seq, self.inv_freq)
-
-
 from transformers.utils import ModelOutput
 
 
@@ -484,13 +467,13 @@ class OVMTPModel(OVModelPart):
 
 
 class OVNGramEmbeddings(OVModelPart):
-    """Hashed n-gram embeddings of the PLE layers (Qwen3.8-Flash-Next): NGramHashFunction + n-gram table lookup."""
+    """Hashed n-gram embeddings of the PLE layers."""
 
     _model_name = "ngram_embeddings"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # the exact 64-bit hash exists only in the CPU plugin, other plugins compute it wrong
+        # only the CPU plugin computes the int64 hash right
         self._device_override = "CPU"
 
     def compile(self):
@@ -4513,7 +4496,6 @@ if is_transformers_version(">=", "4.57"):
     _OVQwen3VLForCausalLM.get_placeholder_mask = Qwen3VLModel.get_placeholder_mask
     _OVQwen3VLForCausalLM.get_rope_index = Qwen3VLModel.get_rope_index
     _OVQwen3VLForCausalLM.get_video_features = Qwen3VLModel.get_video_features
-    # removed from transformers 5.17 (Qwen3-VL export is limited to earlier versions)
     _OVQwen3VLForCausalLM.rot_pos_emb = getattr(Qwen3VLVisionModel, "rot_pos_emb", None)
     _OVQwen3VLForCausalLM.get_vision_position_ids = getattr(Qwen3VLModel, "get_vision_position_ids", None)
 
@@ -8282,16 +8264,9 @@ if is_transformers_version(">=", "5.15"):
 
 
 class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
-    """
-    Qwen3.8-Flash-Next. The vision and text embeddings are the ones of Qwen3.5. The hashed n-gram embeddings of the
-    PLE layers are computed by the separate `ngram_embeddings` model from the current tokens and the previous
-    `ngram_size - 1` tokens of every sequence (`ngram_history`, kept here between the generation steps) and passed
-    to the language model as its `ngram_embeddings` input.
-    Dense variants (Qwen4-27B) have no PLE layers and no `ngram_embeddings` model.
-    """
+    """Qwen3.8-Flash-Next, Qwen4-MoE and Qwen4. `ngram_history` is kept between the generation steps."""
 
-    # `mtp` is optional, as for Qwen3.5: only present for checkpoints exported with an MTP head;
-    # `ngram_embeddings` only for checkpoints with PLE layers
+    # `ngram_embeddings` and `mtp` are optional
     additional_parts = ["vision_embeddings_merger", "vision_embeddings_pos", "ngram_embeddings", "mtp"]
 
     def __init__(
@@ -8331,7 +8306,8 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
         vision_config = config.vision_config
         self.num_grid_per_side = int(vision_config.num_position_embeddings**0.5)
         self.spatial_merge_size = vision_config.spatial_merge_size
-        # axial vision RoPE (Qwen4ExpVisionRotaryEmbedding): head_dim // 4 frequencies for each of the H and W axes
+        # see Qwen4ExpVisionRotaryEmbedding:
+        # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L1805
         spatial_dim = vision_config.hidden_size // vision_config.num_heads // 2
         theta = vision_config.rope_parameters["rope_theta"]
         self.vision_inv_freq = 1.0 / (theta ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
@@ -8339,16 +8315,18 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
         text_config = config.text_config
         eos_token_id = text_config.eos_token_id
         self.ngram_eos_token_id = eos_token_id[0] if isinstance(eos_token_id, list) else eos_token_id
-        # the config of qwen4 has no n-gram parameters
+        # `qwen4` has no n-gram parameters
         self.ngram_context_length = getattr(text_config, "ngram_size", 1) - 1
 
     def rot_pos_emb(self, grid_thw):
-        # angles of the H and W positions, [num_patches, head_dim // 2]
+        # Qwen4ExpVisionRotaryEmbedding.forward without cos / sin, that are in the merger model:
+        # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L1846
         position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size)
         return (position_ids[..., None].float() * self.vision_inv_freq).flatten(1)
 
     def fast_pos_embed_interpolate(self, grid_thw):
-        # bilinear resampling of the learned position grid, self.vision_embeddings_pos replaces nn.Embedding
+        # see Qwen4ExpVisionModel.forward, `pos_embed` is a separate model:
+        # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L2081
         indices, weights = get_vision_interpolation_indices_and_weights(
             grid_thw,
             num_grid_per_side=self.num_grid_per_side,
@@ -8388,7 +8366,7 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
 
     def get_ngram_embeddings(self, input_ids, attention_mask=None, past_key_values=None):
         if self.ngram_embeddings is None:
-            # dense variants (Qwen4-27B) have no PLE layers
+            # no PLE layers
             return None
         batch_size, seq_len = input_ids.shape
         if past_key_values is None or self.ngram_history is None or self.ngram_history.shape[0] != batch_size:
@@ -8396,7 +8374,8 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
                 (batch_size, self.ngram_context_length), self.ngram_eos_token_id, dtype=np.int64
             )
         if attention_mask is not None and seq_len > 1:
-            # as in transformers, padding tokens are replaced by EOS, which also resets the n-gram context
+            # padding is replaced by EOS, see Qwen4ExpTextNGramEmbedding.forward:
+            # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L1249
             input_ids = torch.where(attention_mask[:, -seq_len:].bool(), input_ids, self.ngram_eos_token_id)
         ngram_embeddings, self.ngram_history = self.ngram_embeddings(input_ids, self.ngram_history)
         return ngram_embeddings
@@ -8414,7 +8393,7 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
         **kwargs,
     ):
         if cache_position is None:
-            # positions of the current tokens, used to build the M-RoPE positions when they are not provided
+            # positions of the current tokens
             past_length = self.language_model._past_length if kwargs.get("past_key_values") is not None else 0
             cache_position = torch.arange(past_length, past_length + input_ids.shape[1])
         inputs_embeds, attention_mask, position_ids = super().get_multimodal_embeddings(
@@ -8447,8 +8426,7 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
         next_sequence_length=None,
         **kwargs,
     ):
-        # The 4D position ids are prepared by `_prepare_position_ids_for_generation` and
-        # extended at every step; `mm_token_type_ids` is only needed for them at the pre-fill stage.
+        # `position_ids` are 4D and extended by `generate`
         past_key_values = _pop_generation_cache(past_key_values, kwargs)
         if inputs_embeds is not None:
             raise ValueError("Qwen3.8-Flash-Next generation needs `input_ids` to compute the n-gram embeddings.")
@@ -8473,8 +8451,7 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
 
     def _update_model_kwargs_for_generation(self, outputs, model_kwargs, *args, **kwargs):
         model_kwargs = super()._update_model_kwargs_for_generation(outputs, model_kwargs, *args, **kwargs)
-        # `generate` passes on (and reorders in beam search) only `cache`, the output has `past_key_values`, see
-        # `_pop_generation_cache`
+        # see `_pop_generation_cache`
         model_kwargs["cache"] = outputs.past_key_values
         return model_kwargs
 
@@ -8484,9 +8461,7 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
         return super()._reorder_cache(past_key_values, beam_idx)
 
     def _expand_inputs_for_generation(self, expand_size=1, is_encoder_decoder=False, input_ids=None, **model_kwargs):
-        # transformers expands the encoded images / videos (`mm_encoder_outputs`). The OpenVINO model encodes in
-        # `forward`, so the vision inputs, that have no batch dimension, are expanded here: the images / videos of a
-        # prompt are repeated as a group.
+        # transformers expands the encoded images and videos, here they are encoded in `forward`
         if expand_size == 1:
             return input_ids, model_kwargs
 
@@ -8498,11 +8473,11 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
             pixels, grid = model_kwargs.pop(pixels_name, None), model_kwargs.pop(grid_name, None)
             if pixels is None or grid is None:
                 continue
-            # number of images / videos per prompt: the placeholder tokens of a prompt cover whole images / videos
+            # number of images / videos per prompt
             num_patches = grid.prod(dim=-1)
             num_tokens = (num_patches // merge_size**2).cumsum(0)
             ends = torch.searchsorted(num_tokens, (input_ids == token_id).sum(dim=-1).cumsum(0))
-            # a prompt without placeholders gets an empty group
+            # no placeholders: an empty group
             ends = torch.where((input_ids == token_id).any(dim=-1), ends + 1, -1).cummax(0).values.clamp(min=0)
             counts = torch.diff(ends, prepend=ends.new_zeros(1)).tolist()
             grids = torch.split(grid, counts)
@@ -8515,7 +8490,7 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
             if name in model_kwargs
         }
 
-        # the batch dimension of the [4, batch, sequence] position ids is 1
+        # 4D position ids have the batch dimension 1
         position_ids = model_kwargs.pop("position_ids", None)
         input_ids, model_kwargs = super()._expand_inputs_for_generation(
             expand_size=expand_size, is_encoder_decoder=is_encoder_decoder, input_ids=input_ids, **model_kwargs

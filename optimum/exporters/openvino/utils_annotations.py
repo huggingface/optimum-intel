@@ -246,15 +246,7 @@ def _in_scope(name: str, scope: str) -> bool:
 
 
 def discover_mtp_hidden_states_rt_info(ov_model, text_config) -> Dict[str, Any]:
-    """
-    Return the locator of the main model value consumed by the Multi-Token Prediction (MTP) head of models with
-    hyper-connections (Qwen3.8-Flash-Next): the hyper-connection streams [batch, seq, hc_count * hidden] entering the
-    final `hyper_connection_mixer`, i.e. the output of the last decoder layer. The lm_head input, which speculative
-    decoding pipelines take by default, is the mixer output of width `hidden` and is not the MTP input.
-
-    The streams are the value consumed by the mixer whose producer does not itself depend on other mixer values (the
-    producer may still carry a mixer name, as conversion moves the names of removed nodes to their inputs).
-    """
+    """Locator of the MTP head input: the hyper-connection streams entering the final `hyper_connection_mixer`."""
     scope = "language_model.hyper_connection_mixer"
     hidden_size = int(text_config.hc_count * text_config.hidden_size)
     ops = ov_model.get_ordered_ops()
@@ -278,7 +270,7 @@ def discover_mtp_hidden_states_rt_info(ov_model, text_config) -> Dict[str, Any]:
     if len(candidates) != 1:
         raise ValueError(f"Expected one input of the hyper-connection mixer, found {len(candidates)}.")
     producer, output_index = next(iter(candidates))
-    # friendly names are the persistent locator; duplicate producers are unsafe
+    # friendly names are the locator
     if Counter(op.get_friendly_name() for op in ops)[producer] != 1:
         raise ValueError(f"The friendly name of the MTP hidden-state producer {producer} is not unique.")
     return {
@@ -290,12 +282,8 @@ def discover_mtp_hidden_states_rt_info(ov_model, text_config) -> Dict[str, Any]:
 
 
 def add_mtp_hidden_states_rt_info(ov_model, config: Any):
-    """
-    Annotate the language model with the locator of the MTP head input (`mtp_hidden_states` rt_info, a JSON string
-    {"layer", "producer", "output_index", "hidden_size"}), so that a speculative decoding pipeline can expose it as an
-    output on demand. The graph is left untouched.
-    """
-    # only the language model, not the other models sharing its config (text embeddings, MTP head)
+    """Adds the locator of the MTP head input to the rt_info of the language model."""
+    # only the language model
     if not isinstance(config, LMInputEmbedsConfigHelper):
         return
     text_config = getattr(config, "_config", None)

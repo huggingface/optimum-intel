@@ -1204,7 +1204,7 @@ def _apply_model_size_based_quantization(
             _weight_only_quantization(submodel, quantization_config.quantization_config1)
             _weight_only_quantization(submodel, quantization_config.quantization_config2, verify_not_optimized=False)
         elif "ngram_embeddings" in submodel_path.name:
-            # in chunks, as in OVQuantizer: the n-gram table of qwen4_exp is too large for NNCF
+            # the n-gram table of qwen4 is too large for NNCF
             _int8_embedding_table_quantization(submodel)
         else:
             _weight_only_quantization(submodel, quantization_config)

@@ -8654,11 +8654,7 @@ class Qwen3_5MoeOpenVINOConfig(Qwen3_5OpenVINOConfig):
     library_name="transformers",
 )
 class Qwen4ExpTextOpenVINOConfig(Qwen3_5TextOpenVINOConfig):
-    """
-    Language model of qwen4_exp, exported as part of `qwen4_exp` (image-text-to-text). For Qwen3.8-Flash-Next the
-    hashed n-gram embeddings of its PLE layers are provided by the separate `ngram_embeddings` model; dense variants
-    (Qwen4-27B: plain full attention, dense MLP, no PLE layers) have no such input.
-    """
+    """Language model of `qwen4_exp`, `qwen4_moe` and `qwen4`."""
 
     DUMMY_INPUT_GENERATOR_CLASSES = (DummyQwen4ExpLMInputGenerator, Qwen4ExpDummyPastKeyValuesGenerator)
     DUMMY_PKV_GENERATOR_CLASS = Qwen4ExpDummyPastKeyValuesGenerator
@@ -8692,13 +8688,13 @@ class Qwen4ExpTextOpenVINOConfig(Qwen3_5TextOpenVINOConfig):
             inputs_or_outputs[f"{cache_name_prefix}.key.{i}"] = {0: "batch_size", 2: decoder_sequence_name}
             inputs_or_outputs[f"{cache_name_prefix}.value.{i}"] = {0: "batch_size", 2: decoder_sequence_name}
         for i in range(num_qsa_layers):
-            # raw (not normalized, not rotated) QSA index keys of the tokens of the incomplete block, fixed size
+            # raw index keys of the incomplete block
             inputs_or_outputs[f"{cache_name_prefix}.incomplete_index_key.{i}"] = {0: "batch_size"}
         for i in range(num_qsa_layers):
-            # block index keys of all complete blocks, computed once per block by QSAPrepare
+            # index keys of the complete blocks
             inputs_or_outputs[f"{cache_name_prefix}.block_index_key.{i}"] = {0: "batch_size", 1: decoder_blocks_name}
         for i in range(num_qsa_layers):
-            # cos / sin of the first token of the incomplete block, fixed size
+            # cos / sin of the incomplete block
             inputs_or_outputs[f"{cache_name_prefix}.incomplete_index_rope.{i}"] = {0: "batch_size"}
         for i in range(num_ple_layers):
             inputs_or_outputs[f"{cache_name_prefix}.ple_conv.{i}"] = {0: "batch_size"}
@@ -8718,10 +8714,7 @@ class Qwen4ExpTextOpenVINOConfig(Qwen3_5TextOpenVINOConfig):
 
 
 class Qwen4ExpMTPOpenVINOConfig(OpenVINOConfigWithPast):
-    """
-    Export configuration for the Multi-Token Prediction (MTP) head of Qwen3.8-Flash-Next, see `Qwen4ExpMTPModule`.
-    The head is stateful with the caches of its Qwen Sparse Attention layer, as the language model.
-    """
+    """Multi-Token Prediction head, see `Qwen4ExpMTPModule`."""
 
     NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
     DUMMY_INPUT_GENERATOR_CLASSES = (Qwen4ExpMTPDummyInputGenerator,)
@@ -8758,7 +8751,7 @@ class Qwen4ExpMTPOpenVINOConfig(OpenVINOConfigWithPast):
             inputs_or_outputs[f"{prefix}.key.{i}"] = {0: "batch_size", 2: sequence_name}
             inputs_or_outputs[f"{prefix}.value.{i}"] = {0: "batch_size", 2: sequence_name}
         if not qwen4_exp_uses_qsa(self._config):
-            # plain full attention of dense variants: key / value caches only
+            # no QSA states
             return
         for i in range(num_layers):
             inputs_or_outputs[f"{prefix}.incomplete_index_key.{i}"] = {0: "batch_size"}
@@ -8812,11 +8805,7 @@ class Qwen4ExpConfigBehavior(str, enum.Enum):
 
 @register_in_tasks_manager("qwen4_exp", *["image-text-to-text"], library_name="transformers")
 class Qwen4ExpOpenVINOConfig(Qwen3_5OpenVINOConfig):
-    """
-    Qwen3.8-Flash-Next. Besides the Qwen3.5-like vision and text embeddings models and the language model, the
-    hashed n-gram table of the PLE layers together with its hash function is exported as the separate
-    `ngram_embeddings` model, and the Multi-Token Prediction head, if the checkpoint has one, as the `mtp` model.
-    """
+    """Qwen3.8-Flash-Next, with the n-gram embeddings and the MTP head as separate models."""
 
     SUPPORTED_BEHAVIORS = [
         behavior.value for behavior in Qwen4ExpConfigBehavior if behavior != Qwen4ExpConfigBehavior.MTP
@@ -8841,7 +8830,7 @@ class Qwen4ExpOpenVINOConfig(Qwen3_5OpenVINOConfig):
             behavior=behavior,
             preprocessors=preprocessors,
         )
-        # the MTP head is exported if the checkpoint has one, the n-gram embeddings model if it has PLE layers
+        # optional models
         text_config = getattr(config, "text_config", config)
         self.SUPPORTED_BEHAVIORS = list(type(self).SUPPORTED_BEHAVIORS)
         if not qwen4_exp_ple_layer_ids(text_config):
@@ -8923,12 +8912,12 @@ class Qwen4ExpOpenVINOConfig(Qwen3_5OpenVINOConfig):
 
 @register_in_tasks_manager("qwen4", *["image-text-to-text"], library_name="transformers")
 class Qwen4OpenVINOConfig(Qwen4ExpOpenVINOConfig):
-    """Qwen4: the architecture of `qwen4_exp` with a dense MLP instead of MoE and without PLE layers."""
+    """Qwen4: dense MLP, no PLE layers."""
 
 
 @register_in_tasks_manager("qwen4_moe", *["image-text-to-text"], library_name="transformers")
 class Qwen4MoeOpenVINOConfig(Qwen4ExpOpenVINOConfig):
-    """The `Qwen4Moe` classes of transformers are the `Qwen4Exp` ones under another name."""
+    """Qwen4-MoE: same as `qwen4_exp`."""
 
 
 @register_in_tasks_manager(
