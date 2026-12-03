@@ -558,6 +558,65 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
             "ConvertToSwishCPU",
         ],
     },
+    "qwen4_exp": {
+        # Gated DeltaNet + QSA language model with MoE
+        "model_class": "OVModelForVisualCausalLM",
+        "convert": [
+            "SDPAFusion",
+            "MakeStateful",
+            "TransposeMatMul",
+            "TransposeConvert",
+            "CommonFusions",
+            "ReshapeAMatMul",
+            "LinOpSequenceFusion",
+        ],
+        "compile": [
+            "GatedDeltaNetFusion",
+            "FuseGDNLoop",
+            # QSA fusions
+            "FuseQSAIndexerQuery",
+            "FuseQSAIndexer",
+            "SparseAttentionKVCacheFusion",
+            # hyper-connection fusions
+            "GatedResidualReadFusion",
+            "GatedResidualWriteSinkReshape",
+            "GatedResidualFusion",
+            "SDPASubgraphFusion",
+            "RMSFusion",
+            "RoPEFusionGPTNEOX",
+            "RoPEFusionIOSlicing",
+            "RoPEFusionPreprocess",
+            "RoPEFusion",
+            "CausalMaskPreprocessFusion",
+            "CommonDecompositions",
+            "ConvertSoftMax8ToSoftMax1",
+            "ConvertScatterElementsUpdate12ToScatterElementsUpdate3",
+            "ConvertBroadcast3",
+            "ConvertTiledMoeBlockToGatherMatmuls",
+            "ConvertMatMulToFC",
+            "ConvertToPowerStatic",
+            "ConvertToSwishCPU",
+        ],
+    },
+}
+
+ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4_moe"] = ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4_exp"]
+# dense MLP: without the transformations of MoE
+_QWEN4_MOE_TRANSFORMATIONS = (
+    "TransposeMatMul",
+    "ConvertScatterElementsUpdate12ToScatterElementsUpdate3",
+    "ConvertTiledMoeBlockToGatherMatmuls",
+)
+ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4"] = {
+    **ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4_exp"],
+    **{
+        stage: [
+            name
+            for name in ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4_exp"][stage]
+            if name not in _QWEN4_MOE_TRANSFORMATIONS
+        ]
+        for stage in ("convert", "compile")
+    },
 }
 
 if is_transformers_version(">=", "5.0.0"):

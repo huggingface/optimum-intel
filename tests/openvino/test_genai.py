@@ -369,6 +369,9 @@ if not (is_transformers_version(">=", "5.5") and is_transformers_version("<", "5
 if not (is_transformers_version(">=", "5.10") and is_transformers_version("<", "5.11")):
     _GENAI_VLM_UNSUPPORTED_ARCHITECTURES += ("gemma4_unified",)
 
+# TODO: remove once the model types are supported in OpenVINO GenAI nightly
+_GENAI_VLM_SKIPPED_MODEL_TYPES = ("qwen4", "qwen4_moe")
+
 
 class VLMPipelineTestCase(unittest.TestCase):
     GENAI_UNSUPPORTED_ARCHITECTURES = _GENAI_VLM_UNSUPPORTED_ARCHITECTURES
@@ -416,6 +419,8 @@ class VLMPipelineTestCase(unittest.TestCase):
     @parameterized.expand(SUPPORTED_ARCHITECTURES, skip_on_empty=True)
     def test_compare_outputs(self, model_arch):
         logger.info("Testing %s on device=%s", model_arch, OPENVINO_DEVICE)
+        if model_arch in _GENAI_VLM_SKIPPED_MODEL_TYPES:
+            self.skipTest(f"{model_arch} is not supported in OpenVINO GenAI yet")
         model_id = MODEL_NAMES[model_arch]
         trust_remote_code = model_arch in REMOTE_CODE_MODELS
 
@@ -785,6 +790,8 @@ class LLMPipelineWithSpeculativeDecodingTestCase(unittest.TestCase):
         logger.info("Testing %s VLM %s on device=%s", speculative_decoding_type, model_arch, OPENVINO_DEVICE)
         if is_openvino_version("<", min_openvino_version):
             self.skipTest(f"{speculative_decoding_type} VLM requires openvino-genai >= {min_openvino_version}")
+        if model_arch in _GENAI_VLM_SKIPPED_MODEL_TYPES:
+            self.skipTest(f"{model_arch} is not supported in OpenVINO GenAI yet")
 
         draft_model_name, target_model_name = model_pair
         draft_model_id, target_model_id = MODEL_NAMES[draft_model_name], MODEL_NAMES[target_model_name]

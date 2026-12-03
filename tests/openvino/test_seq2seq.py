@@ -616,6 +616,9 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         "qwen3_5_mtp",
         "qwen3_5_moe",
         "qwen3_5_moe_mtp",
+        "qwen4_exp",
+        "qwen4",
+        "qwen4_moe",
         "qwen3_5_moe_mtp_legacy_weights",
         "qwen3_omni_moe",
         "mistral3",
@@ -698,6 +701,9 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
             "qwen3_5_mtp",
             "qwen3_5_moe",
             "qwen3_5_moe_mtp",
+            "qwen4_exp",
+            "qwen4",
+            "qwen4_moe",
             "qwen3_5_moe_mtp_legacy_weights",
             "gemma4_unified",
             "gemma4_unified-it",
@@ -742,7 +748,7 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         for component_name, component in ov_model.components.items():
             if component_name == "language_model":
                 request_check_fn(component.text_emb_request is None)
-            self.assertEqual(component._device, expected_device)
+            self.assertEqual(component._device, getattr(component, "_device_override", None) or expected_device)
             request_check_fn(component.request is None)
 
     def _check_openvino_model_attributes(self, openvino_model, use_cache: bool = True, stateful: bool = True):

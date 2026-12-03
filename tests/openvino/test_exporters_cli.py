@@ -184,6 +184,9 @@ class OVCLIExportTestCase(unittest.TestCase):
         ("text-to-image", "z-image"),
         ("image-text-to-text", "muse_glimmer"),
         ("image-text-to-text", "minicpmv4_7"),
+        ("image-text-to-text", "qwen4_exp"),
+        ("image-text-to-text", "qwen4"),
+        ("image-text-to-text", "qwen4_moe"),
         ("image-text-to-text", "minicpm_ocr"),
     ]
     # filter architectures depending on min/max transformers supported versions
@@ -267,6 +270,9 @@ class OVCLIExportTestCase(unittest.TestCase):
         "qwen3_vl_embedding": 2,
         "muse_glimmer": 2,
         "minicpmv4_7": 2,
+        "qwen4_exp": 2,
+        "qwen4": 2,
+        "qwen4_moe": 2,
         "minicpm_ocr": 2,
         "minicpm5_moe": 2,
     }
