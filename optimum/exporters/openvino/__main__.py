@@ -970,8 +970,6 @@ def _main_quantize(
                 # a VLM with a sequence classification head is exported as VLM parts
                 model_cls_name = "OVModelForVisualSequenceClassification"
             elif library_name == "transformers" and model_type == "gemma4_assistant":
-                # OVModelForCausalLM._reshape makes axis 1 of every input dynamic, which would also make dynamic
-                # the number of key/value heads of the shared key/value states of the assistant
                 model_cls_name = "OVGemma4AssistantForCausalLM"
             model_cls = getattr(__import__("optimum.intel", fromlist=[model_cls_name]), model_cls_name)
         except (AttributeError, ImportError, KeyError) as e:

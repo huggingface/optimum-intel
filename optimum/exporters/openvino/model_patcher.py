@@ -11646,6 +11646,9 @@ def gemma4_unified_lm_forward(
     return tuple([value if not isinstance(value, list) else tuple(value) for value in outputs_dict.values()])
 
 
+# the export traces positional tensor inputs, while the original forward takes the shared key/value states of the target model as a dict of tuples.
+# returns a dict of the `logits` and `last_hidden_state` outputs instead of a `Gemma4AssistantOutput`.
+# Original code: https://github.com/huggingface/transformers/blob/v5.8.0/src/transformers/models/gemma4_assistant/modeling_gemma4_assistant.py#L135
 def gemma4_assistant_forward(
     self,
     inputs_embeds,
@@ -11673,9 +11676,11 @@ def gemma4_assistant_forward(
     return {"logits": outputs.logits, "last_hidden_state": outputs.last_hidden_state}
 
 
+# The fill value of the logits outside of the selected clusters stays a tensor.
+# `.item()` in the original code freezes the fill value in the traced graph as a constant computed
+# from the dummy inputs, which is wrong for any other input.
+# Original code: https://github.com/huggingface/transformers/blob/v5.8.0/src/transformers/models/gemma4_assistant/modeling_gemma4_assistant.py#L58
 def gemma4_assistant_masked_embedder_forward(self, hidden_states, lm_head_weight):
-    # Same as `Gemma4AssistantMaskedEmbedder.forward`, except that the fill value of the logits outside of the
-    # selected clusters stays a tensor: `.item()` would freeze it in the graph as a constant of the dummy inputs.
     batch, seq_len = hidden_states.shape[:2]
     centroid_logits = self.centroids(hidden_states)
 

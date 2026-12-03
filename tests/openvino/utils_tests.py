@@ -1089,6 +1089,39 @@ def get_num_sdpa(model):
     return num_sdpa
 
 
+def random_gemma4_assistant_inputs(config, batch_size, kv_length, query_length=1, seed=SEED):
+    """Random inputs of the Gemma4 assistant, shaped like the ones the MTP candidate generator feeds it."""
+    generator = torch.Generator().manual_seed(seed)
+    text_config = config.get_text_config()
+    # the sliding-attention cache of the target holds at most `sliding_window - 1` positions
+    sliding_length = min(kv_length, text_config.sliding_window - 1)
+    global_head_dim = text_config.global_head_dim
+    num_global_kv_heads = text_config.num_global_key_value_heads or text_config.num_key_value_heads
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=generator)
+
+    attention_mask = torch.ones(batch_size, kv_length, dtype=torch.long)
+    if batch_size > 1:
+        # left padding of the first sequence
+        attention_mask[0, :2] = 0
+    return {
+        "inputs_embeds": rand(batch_size, query_length, 2 * config.backbone_hidden_size),
+        "position_ids": torch.full((batch_size, query_length), kv_length, dtype=torch.long),
+        "attention_mask": attention_mask,
+        "shared_kv_states": {
+            "full_attention": (
+                rand(batch_size, num_global_kv_heads, kv_length, global_head_dim),
+                rand(batch_size, num_global_kv_heads, kv_length, global_head_dim),
+            ),
+            "sliding_attention": (
+                rand(batch_size, text_config.num_key_value_heads, sliding_length, text_config.head_dim),
+                rand(batch_size, text_config.num_key_value_heads, sliding_length, text_config.head_dim),
+            ),
+        },
+    }
+
+
 TEST_NAME_TO_MODEL_TYPE = {
     "aquila2": "aquila",
     "baichuan2": "baichuan",

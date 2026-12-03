@@ -110,6 +110,35 @@ if TYPE_CHECKING:
     from optimum.intel.openvino.configuration import OVConfig
 
 
+def _add_mtp_tensor_names(model, config: "OpenVINOConfig" = None, source_model = None):
+    """
+    Add MTP tensor names to the model's runtime info.
+
+    Args:
+        model (Model): The OpenVINO model to update.
+        config ("OpenVINOConfig"): The OpenVINO configuration containing model and input details.
+        source_model: The original source model containing the configuration.
+
+    Returns:
+        Model: The updated OpenVINO model with MTP tensor names added to its runtime info.
+    """
+    if source_model.config.model_type == "gemma4" and config.stateful and "input_ids" in config.inputs:
+        from optimum.intel.openvino.modeling_dflash import add_hidden_state_outputs
+        from optimum.intel.openvino.modeling_gemma4_mtp import get_shared_kv_source_layers_indices
+
+        text_config = source_model.config.get_text_config()
+        hidden_state = add_hidden_state_outputs(model, [text_config.num_hidden_layers - 1])[0]
+        model.output(hidden_state).set_names({"mtp_last_hidden_state"})
+        cache_updates = {sink.get_variable_id(): sink.input_value(0) for sink in model.get_sinks()}
+        for attention, layer in get_shared_kv_source_layers_indices(text_config).items():
+            for kind in ("key", "value"):
+                port = cache_updates[f"past_key_values.{layer}.{kind}present.{layer}.{kind}"]
+                port.set_names({f"mtp_{attention}_{kind}"})
+                model.add_results([opset13.result(port)])
+
+    return model
+
+
 def _set_runtime_options(
     models_and_export_configs: Dict[
         str,
@@ -207,26 +236,15 @@ def _save_model(
         }
     ):
         add_hidden_states_rt_info(source_model, model, config)
+
+    _add_mtp_tensor_names(model, config, source_model)
+
     if getattr(getattr(config, "_config", None), "model_type", None) in {
         "qwen4_exp_text",
         "qwen4_moe_text",
         "qwen4_text",
     }:
         add_mtp_hidden_states_rt_info(model, config)
-
-    if source_model.config.model_type == "gemma4" and config.stateful and "input_ids" in config.inputs:
-        from optimum.intel.openvino.modeling_dflash import add_hidden_state_outputs
-        from optimum.intel.openvino.modeling_gemma4_mtp import get_shared_kv_source_layers
-
-        text_config = source_model.config.get_text_config()
-        hidden_state = add_hidden_state_outputs(model, [text_config.num_hidden_layers - 1])[0]
-        model.output(hidden_state).set_names({"mtp_last_hidden_state"})
-        cache_updates = {sink.get_variable_id(): sink.input_value(0) for sink in model.get_sinks()}
-        for attention, layer in get_shared_kv_source_layers(text_config).items():
-            for kind in ("key", "value"):
-                port = cache_updates[f"past_key_values.{layer}.{kind}present.{layer}.{kind}"]
-                port.set_names({f"mtp_{attention}_{kind}"})
-                model.add_results([opset13.result(port)])
 
     save_model(model, path, compress_to_fp16)
     del model

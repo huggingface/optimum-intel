@@ -79,7 +79,7 @@ def is_gemma4_assistant(model_id, config: Optional[PretrainedConfig] = None, **h
 # --------------------------------------------------------------------------------------
 
 
-def get_shared_kv_source_layers(text_config: PretrainedConfig) -> Dict[str, int]:
+def get_shared_kv_source_layers_indices(text_config: PretrainedConfig) -> Dict[str, int]:
     """Indices of the target's layers whose key/value states are shared with the assistant.
 
     The trailing `num_kv_shared_layers` layers of the target reuse the cache of an earlier layer of the same
@@ -281,7 +281,7 @@ class OVGemma4MTPTargetMixin:
             )
 
         text_config = self.config.get_text_config()
-        language_model._mtp_shared_kv_layers = get_shared_kv_source_layers(text_config)
+        language_model._mtp_shared_kv_layers = get_shared_kv_source_layers_indices(text_config)
         # The last hidden state is the value consumed by the lm_head.
         language_model._mtp_hidden_state_name = add_hidden_state_outputs(
             language_model.model, [text_config.num_hidden_layers - 1]
