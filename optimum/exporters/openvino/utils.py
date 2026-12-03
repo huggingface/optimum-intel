@@ -994,18 +994,16 @@ def load_preprocessors(
 
 
 def load_qwen4_moe_processor(model_name_or_path: Union[str, Path], subfolder: str = ""):
-    from transformers import AutoTokenizer, Qwen2VLImageProcessor, Qwen3VLProcessor, Qwen3VLVideoProcessor
+    from transformers import AutoTokenizer, Qwen3VLProcessor
 
+    # Why: the configs in the root refer to remote code, and the tokenizer there (tiktoken) has no chat template.
+    # `tokenizer-compat` of the checkpoint has the tokenizer and the chat template for transformers.
     tokenizer = AutoTokenizer.from_pretrained(
         model_name_or_path, subfolder=os.path.join(subfolder, "tokenizer-compat"), trust_remote_code=False
     )
-    processor = Qwen3VLProcessor(
-        image_processor=Qwen2VLImageProcessor.from_pretrained(model_name_or_path, subfolder=subfolder),
-        video_processor=Qwen3VLVideoProcessor.from_pretrained(model_name_or_path, subfolder=subfolder),
-        tokenizer=tokenizer,
-        chat_template=tokenizer.chat_template,
-    )
-    for component in (tokenizer, processor.image_processor, processor.video_processor):
+    processor = Qwen3VLProcessor.from_pretrained(model_name_or_path, subfolder=subfolder, tokenizer=tokenizer)
+    processor.chat_template = tokenizer.chat_template
+    for component in (tokenizer, processor, processor.image_processor, processor.video_processor):
         # do not save references to remote code
         if hasattr(component, "auto_map"):
             del component.auto_map
