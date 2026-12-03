@@ -107,20 +107,10 @@ jobs:
           uv pip install "transformers>=5.18,<5.24"
           pytest tests/openvino/test_exporters_cli.py tests/openvino/test_dflash.py tests/openvino/test_genai.py -k dspark --durations=0
 
-      # `qwen4_exp`, `qwen4_moe` and `qwen4` need OpenVINO nightly (QSA operations of opset17) and transformers 5.26, which
-      # is not released yet
-      - name: Install transformers main and OpenVINO nightly for Qwen4 and Qwen3.8-Flash-Next
-        run: |
-          uv pip install git+https://github.com/huggingface/transformers.git@main
-          uv pip install --pre -U openvino openvino-tokenizers --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
-
       - name: Qwen4 and Qwen3.8-Flash-Next Validation
-        run: |
-          pytest tests/openvino/${{ matrix.test-pattern }} -k "qwen4" --durations=0
-
-      # test_quantization is not matched by the matrix test-pattern glob, so run it explicitly and only once (the
-      # export job).
-      - name: Qwen4 and Qwen3.8-Flash-Next Quantization Validation
         if: ${{ matrix.test-pattern == '*export*' }}
         run: |
-          pytest tests/openvino/test_quantization.py -k "qwen4" --durations=0
+          # they need transformers 5.26, which is not released yet, and the QSA operations of OpenVINO nightly
+          uv pip install git+https://github.com/huggingface/transformers.git@main
+          uv pip install --pre -U openvino openvino-tokenizers --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
+          RUN_SLOW=true pytest tests/openvino/test_{cb_compatible,export,exporters_cli,quantization,seq2seq,transformations}.py -k "qwen4" --durations=0

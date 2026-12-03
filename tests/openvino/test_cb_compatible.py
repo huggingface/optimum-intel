@@ -63,6 +63,15 @@ ARCH_TO_CB_COMPATIBLE_SUBMODELS = {
         # one of each per Mamba2 layer of the tiny model
         "paged_ops": {"PagedSelectiveSSM": 2, "PagedCausalConv1D": 2},
     },
+    # hybrid Gated DeltaNet + Qwen Sparse Attention (QSA) language model with MoE: its attention has no
+    # ScaledDotProductAttention, the QSA operations become PagedQSAIndexer / PagedSparseAttention. The MTP head is not
+    # checked, its paged graph does not compile on CPU
+    "qwen4_exp": {
+        "task": "image-text-to-text",
+        "submodels": ("language_model",),
+        # per QSA layer, per Gated DeltaNet layer, per Gated DeltaNet and PLE layer of the tiny model
+        "paged_ops": {"PagedQSAIndexer": 2, "PagedGatedDeltaNet": 6, "PagedCausalConv1D": 7},
+    },
     # full attention MoE with gated attention
     "minicpm5_moe": {
         "task": "text-generation-with-past",
@@ -174,8 +183,10 @@ class OVContinuousBatchingCompatibilityTest(unittest.TestCase):
         self.assertEqual(windows, expected, f"{label}: unexpected PagedAttention sliding windows")
 
     def _assert_paged_attention_applicable(self, core, model, label, paged_ops):
-        num_sdpa = Counter(op.get_type_name() for op in model.get_ops())["ScaledDotProductAttention"]
-        self.assertGreater(num_sdpa, 0, f"{label}: no ScaledDotProductAttention to convert")
+        ops = Counter(op.get_type_name() for op in model.get_ops())
+        num_sdpa, num_sparse = ops["ScaledDotProductAttention"], ops["SparseAttention"]
+        num_attention = num_sdpa + num_sparse
+        self.assertGreater(num_attention, 0, f"{label}: no ScaledDotProductAttention or SparseAttention to convert")
 
         try:
             paged_attention_transformation(model)
@@ -187,6 +198,12 @@ class OVContinuousBatchingCompatibilityTest(unittest.TestCase):
         self.assertEqual(
             ops["PagedAttentionExtension"], num_sdpa, f"{label}: not every SDPA became a PagedAttention block"
         )
+        self.assertEqual(ops["SparseAttention"], 0, f"{label}: SparseAttention blocks left unconverted")
+        self.assertEqual(
+            ops["PagedSparseAttention"],
+            num_sparse,
+            f"{label}: not every SparseAttention became a PagedSparseAttention block",
+        )
         for op_type, count in paged_ops.items():
             self.assertEqual(ops[op_type], count, f"{label}: expected {count} {op_type} blocks, got {ops[op_type]}")
         # The paged cache replaces the stateful one entirely. The state operations are what is checked:
@@ -196,7 +213,7 @@ class OVContinuousBatchingCompatibilityTest(unittest.TestCase):
         input_names = {name for port in model.inputs for name in port.get_names()}
         for name in _PAGED_ATTENTION_INPUTS:
             self.assertIn(name, input_names, f"{label}: missing PagedAttention input `{name}`")
-        for layer in range(num_sdpa):
+        for layer in range(num_attention):
             for cache in (f"key_cache.{layer}", f"value_cache.{layer}"):
                 self.assertIn(cache, input_names, f"{label}: missing paged cache input `{cache}`")
 
