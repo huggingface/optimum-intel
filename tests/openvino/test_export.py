@@ -154,6 +154,8 @@ class ExportModelTest(unittest.TestCase):
         "qwen3_5_moe": OVModelForVisualCausalLM,
         "qwen3_5_moe_mtp": OVModelForVisualCausalLM,
         "qwen4_exp": OVModelForVisualCausalLM,
+        "qwen4": OVModelForVisualCausalLM,
+        "qwen4_moe": OVModelForVisualCausalLM,
         "qwen3_5_moe_mtp_legacy_weights": OVModelForVisualCausalLM,
         "gemma4_unified": OVModelForVisualCausalLM,
         "gemma3n": OVModelForVisualCausalLM,
@@ -300,7 +302,8 @@ class ExportModelTest(unittest.TestCase):
                 # Models with a Multi-Token Prediction head export it as a separate submodel;
                 # make sure the openvino_mtp_model.xml file is actually produced.
                 has_mtp = model_type in ("qwen3_5_mtp", "qwen3_5_moe_mtp", "qwen3_5_moe_mtp_legacy_weights") or (
-                    model_type == "qwen4_exp" and model.config.text_config.mtp_num_hidden_layers > 0
+                    model_type in ("qwen4_exp", "qwen4", "qwen4_moe")
+                    and model.config.text_config.mtp_num_hidden_layers > 0
                 )
                 if has_mtp:
                     self.assertTrue(
@@ -332,7 +335,7 @@ class ExportModelTest(unittest.TestCase):
                     self.assertTrue(
                         ov_model.language_model.model.has_rt_info(["runtime_options", "ACTIVATIONS_SCALE_FACTOR"])
                     )
-                    if model_type == "qwen4_exp" and has_mtp:
+                    if model_type in ("qwen4_exp", "qwen4", "qwen4_moe") and has_mtp:
                         # the MTP head input is located through rt_info
                         self.assertTrue(ov_model.language_model.model.has_rt_info("mtp_hidden_states"))
                         self.assertNotIn("last_hidden_state", ov_model.language_model.output_names)

@@ -600,6 +600,25 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
     },
 }
 
+ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4_moe"] = ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4_exp"]
+# dense MLP: without the transformations of MoE
+_QWEN4_MOE_TRANSFORMATIONS = (
+    "TransposeMatMul",
+    "ConvertScatterElementsUpdate12ToScatterElementsUpdate3",
+    "ConvertTiledMoeBlockToGatherMatmuls",
+)
+ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4"] = {
+    **ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4_exp"],
+    **{
+        stage: [
+            name
+            for name in ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4_exp"][stage]
+            if name not in _QWEN4_MOE_TRANSFORMATIONS
+        ]
+        for stage in ("convert", "compile")
+    },
+}
+
 if is_transformers_version(">=", "5.0.0"):
     ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen3_moe"]["convert"].extend(
         [

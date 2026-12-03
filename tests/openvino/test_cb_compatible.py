@@ -70,6 +70,18 @@ ARCH_TO_CB_COMPATIBLE_SUBMODELS = {
         # QSA layers, Gated DeltaNet layers, Gated DeltaNet + PLE layers
         "paged_ops": {"PagedQSAIndexer": 2, "PagedGatedDeltaNet": 6, "PagedCausalConv1D": 7},
     },
+    "qwen4": {
+        "task": "image-text-to-text",
+        "submodels": ("language_model",),
+        # QSA layers, Gated DeltaNet layers
+        "paged_ops": {"PagedQSAIndexer": 2, "PagedGatedDeltaNet": 6, "PagedCausalConv1D": 6},
+    },
+    "qwen4_moe": {
+        "task": "image-text-to-text",
+        "submodels": ("language_model",),
+        # QSA layers, Gated DeltaNet layers, Gated DeltaNet + PLE layers
+        "paged_ops": {"PagedQSAIndexer": 2, "PagedGatedDeltaNet": 6, "PagedCausalConv1D": 7},
+    },
     # full attention MoE with gated attention
     "minicpm5_moe": {
         "task": "text-generation-with-past",

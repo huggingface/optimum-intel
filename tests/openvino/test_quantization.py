@@ -1200,6 +1200,8 @@ class OVWeightCompressionTest(unittest.TestCase):
         (OVModelForVisualCausalLM, "qwen3_5_moe", False),
         (OVModelForVisualCausalLM, "qwen3_5_moe_mtp", False),
         (OVModelForVisualCausalLM, "qwen4_exp", False),
+        (OVModelForVisualCausalLM, "qwen4", False),
+        (OVModelForVisualCausalLM, "qwen4_moe", False),
         (OVModelForVisualCausalLM, "qwen3_5_moe_mtp_legacy_weights", False),
         (OVModelForVisualCausalLM, "gemma4", False),
         (OVModelForVisualCausalLM, "gemma4_moe", False),
