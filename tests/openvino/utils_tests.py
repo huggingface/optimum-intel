@@ -352,6 +352,7 @@ MTP_VLM_MODELS = {
     "qwen3_5_mtp": ("qwen3_5_mtp", "qwen3_5_mtp"),
     "qwen3_5_moe_mtp": ("qwen3_5_moe_mtp", "qwen3_5_moe_mtp"),
     "qwen3_5_moe_mtp_legacy_weights": ("qwen3_5_moe_mtp_legacy_weights", "qwen3_5_moe_mtp_legacy_weights"),
+    "qwen4_exp": ("qwen4_exp", "qwen4_exp"),
 }
 
 _ARCHITECTURES_TO_EXPECTED_INT8 = {

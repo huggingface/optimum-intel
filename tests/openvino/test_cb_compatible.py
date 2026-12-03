@@ -63,7 +63,7 @@ ARCH_TO_CB_COMPATIBLE_SUBMODELS = {
         # one of each per Mamba2 layer of the tiny model
         "paged_ops": {"PagedSelectiveSSM": 2, "PagedCausalConv1D": 2},
     },
-    # Gated DeltaNet + QSA, the paged MTP head does not compile on CPU
+    # Gated DeltaNet + QSA
     "qwen4_exp": {
         "task": "image-text-to-text",
         "submodels": ("language_model",),

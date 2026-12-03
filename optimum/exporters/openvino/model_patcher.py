@@ -15358,8 +15358,11 @@ class Qwen4ExpMTPModule(nn.Module):
         incomplete_index_rope_caches = cache_params[4 * num_layers : 5 * num_layers]
 
         embeds = self.fc_embedding(self.pre_fc_norm_embedding(inputs_embeds))
-        streams = self.pre_fc_norm_hidden(hidden_states).unflatten(-1, (self.hc_count, self.hidden_size))
-        hidden_states = (self.fc_hidden(streams) + embeds.unsqueeze(-2)).flatten(-2)
+        # flat tokens, then the shape of `inputs_embeds`: SDPAToPagedAttention makes its sequence length static
+        batch_size, seq_len, _ = inputs_embeds.shape
+        streams = self.pre_fc_norm_hidden(hidden_states).reshape(-1, self.hc_count, self.hidden_size)
+        hidden_states = self.fc_hidden(streams) + embeds.reshape(-1, 1, self.hidden_size)
+        hidden_states = hidden_states.reshape(batch_size, seq_len, self.hc_count * self.hidden_size)
 
         # cos / sin of the current tokens
         mrope_positions = position_ids[1:] if position_ids.shape[0] == 4 else position_ids
@@ -15367,7 +15370,6 @@ class Qwen4ExpMTPModule(nn.Module):
         if uses_qsa:
             key_length = attention_mask.sum(dim=-1)
         else:
-            seq_len = inputs_embeds.shape[1]
             causal_mask = _qwen4_exp_causal_mask(attention_mask, seq_len, key_caches[0].shape[2], inputs_embeds.dtype)
 
         present = [[] for _ in range(5)]
