@@ -23,13 +23,11 @@ import torch
 from parameterized import parameterized
 from transformers import AutoConfig, AutoModelForCausalLM
 from utils_tests import (
-    _ARCHITECTURES_TO_EXPECTED_INT8,
     F32_CONFIG,
     GEMMA4_MTP_MODELS,
     MODEL_NAMES,
     SEED,
-    check_compression_state_per_model,
-    get_num_quantized_nodes,
+    random_gemma4_assistant_inputs,
 )
 
 from optimum.exporters.openvino import main_export
@@ -39,12 +37,11 @@ from optimum.intel import (
     OVGemma4AssistantForCausalLM,
     OVModelForCausalLM,
     OVModelForVisualCausalLM,
-    OVWeightQuantizationConfig,
 )
 from optimum.intel.openvino.modeling_gemma4_mtp import (
     ASSISTANT_INPUT_NAMES,
     ASSISTANT_OUTPUT_NAMES,
-    get_shared_kv_source_layers,
+    get_shared_kv_source_layers_indices,
     is_gemma4_assistant,
 )
 from optimum.intel.openvino.utils import TemporaryDirectory
@@ -52,39 +49,6 @@ from optimum.intel.utils.import_utils import is_transformers_version
 
 
 ASSISTANT_ARCH, TARGET_ARCH = GEMMA4_MTP_MODELS["gemma4_assistant"]
-
-
-def _random_assistant_inputs(config, batch_size, kv_length, query_length=1, seed=SEED):
-    """Random inputs of the assistant, shaped like the ones the MTP candidate generator feeds it."""
-    generator = torch.Generator().manual_seed(seed)
-    text_config = config.get_text_config()
-    # the sliding-attention cache of the target holds at most `sliding_window - 1` positions
-    sliding_length = min(kv_length, text_config.sliding_window - 1)
-    global_head_dim = text_config.global_head_dim
-    num_global_kv_heads = text_config.num_global_key_value_heads or text_config.num_key_value_heads
-
-    def rand(*shape):
-        return torch.randn(*shape, generator=generator)
-
-    attention_mask = torch.ones(batch_size, kv_length, dtype=torch.long)
-    if batch_size > 1:
-        # left padding of the first sequence
-        attention_mask[0, :2] = 0
-    return {
-        "inputs_embeds": rand(batch_size, query_length, 2 * config.backbone_hidden_size),
-        "position_ids": torch.full((batch_size, query_length), kv_length, dtype=torch.long),
-        "attention_mask": attention_mask,
-        "shared_kv_states": {
-            "full_attention": (
-                rand(batch_size, num_global_kv_heads, kv_length, global_head_dim),
-                rand(batch_size, num_global_kv_heads, kv_length, global_head_dim),
-            ),
-            "sliding_attention": (
-                rand(batch_size, text_config.num_key_value_heads, sliding_length, text_config.head_dim),
-                rand(batch_size, text_config.num_key_value_heads, sliding_length, text_config.head_dim),
-            ),
-        },
-    }
 
 
 @unittest.skipIf(is_transformers_version("<", "5.8"), "Gemma4 assistants need transformers >= 5.8")
@@ -136,7 +100,7 @@ class OVGemma4AssistantTest(unittest.TestCase):
         # follow the logits of the selected clusters.
         with TemporaryDirectory() as tmpdir:
             model = OVGemma4AssistantForCausalLM.from_pretrained(self._export(tmpdir), ov_config=F32_CONFIG)
-            inputs = _random_assistant_inputs(self.config, batch_size=1, kv_length=6)
+            inputs = random_gemma4_assistant_inputs(self.config, batch_size=1, kv_length=6)
             scaled = dict(inputs)
             scaled["inputs_embeds"] = inputs["inputs_embeds"] * 4.0
             logits = model(**inputs).logits
@@ -160,7 +124,7 @@ class OVGemma4AssistantTest(unittest.TestCase):
             self.assertTrue((Path(saved_dir) / "openvino_model.xml").is_file())
             reloaded = OVAssistantForCausalLM.from_pretrained(saved_dir, ov_config=F32_CONFIG)
             self.assertIsInstance(reloaded, OVGemma4AssistantForCausalLM)
-            inputs = _random_assistant_inputs(self.config, batch_size=1, kv_length=6)
+            inputs = random_gemma4_assistant_inputs(self.config, batch_size=1, kv_length=6)
             self.assertTrue(torch.equal(model(**inputs).logits, reloaded(**inputs).logits))
 
     def test_rejects_a_model_that_is_not_an_assistant(self):
@@ -181,7 +145,7 @@ class OVGemma4AssistantTest(unittest.TestCase):
         ]
     )
     def test_inference_matches_transformers(self, _, batch_size, kv_length, query_length):
-        inputs = _random_assistant_inputs(self.config, batch_size, kv_length, query_length)
+        inputs = random_gemma4_assistant_inputs(self.config, batch_size, kv_length, query_length)
         with torch.no_grad():
             expected = self.reference(**inputs)
 
@@ -208,53 +172,20 @@ class OVGemma4AssistantTest(unittest.TestCase):
             model = OVGemma4AssistantForCausalLM.from_pretrained(self._export(tmpdir), ov_config=F32_CONFIG)
             for batch_size, kv_length in ((1, 5), (3, 11), (1, 5), (2, 40)):
                 with self.subTest(batch_size=batch_size, kv_length=kv_length):
-                    inputs = _random_assistant_inputs(self.config, batch_size, kv_length)
+                    inputs = random_gemma4_assistant_inputs(self.config, batch_size, kv_length)
                     with torch.no_grad():
                         expected = self.reference(**inputs)
                     result = model(**inputs)
                     self.assertTrue(torch.allclose(result.logits, expected.logits, atol=1e-4, rtol=1e-3))
 
     def test_attention_mask_is_optional(self):
-        inputs = _random_assistant_inputs(self.config, batch_size=1, kv_length=8)
+        inputs = random_gemma4_assistant_inputs(self.config, batch_size=1, kv_length=8)
         with TemporaryDirectory() as tmpdir:
             model = OVGemma4AssistantForCausalLM.from_pretrained(self._export(tmpdir), ov_config=F32_CONFIG)
             with_mask = model(**inputs)
             inputs.pop("attention_mask")
             without_mask = model(**inputs)
         self.assertTrue(torch.equal(with_mask.logits, without_mask.logits))
-
-    @parameterized.expand([("int8", 8, -1), ("int4", 4, 16)])
-    def test_weight_compression(self, _, bits, group_size):
-        with TemporaryDirectory() as tmpdir:
-            self._export(tmpdir)
-            model = OVGemma4AssistantForCausalLM.from_pretrained(
-                tmpdir,
-                quantization_config=OVWeightQuantizationConfig(bits=bits, group_size=group_size, sym=False),
-                ov_config=F32_CONFIG,
-            )
-            _, num_weight_nodes = get_num_quantized_nodes(model)
-            self.assertGreater(num_weight_nodes[f"int{bits}"], 0)
-
-            inputs = _random_assistant_inputs(self.config, batch_size=1, kv_length=6)
-            with torch.no_grad():
-                expected = self.reference(**inputs)
-            result = model(**inputs)
-            self.assertEqual(result.logits.shape, expected.logits.shape)
-            self.assertTrue(torch.isfinite(result.logits).all())
-            # compression is lossy, but the projected hidden state stays close to the reference
-            cosine = torch.nn.functional.cosine_similarity(
-                result.last_hidden_state.flatten(), expected.last_hidden_state.flatten(), dim=0
-            )
-            self.assertGreater(cosine.item(), 0.9 if bits == 8 else 0.5)
-
-    def test_int8_weight_compression_node_count(self):
-        with TemporaryDirectory() as tmpdir:
-            self._export(tmpdir)
-            model = OVGemma4AssistantForCausalLM.from_pretrained(
-                tmpdir, quantization_config=OVWeightQuantizationConfig(bits=8), ov_config=F32_CONFIG
-            )
-            expected_int8 = {k: {"int8": v} for k, v in _ARCHITECTURES_TO_EXPECTED_INT8[ASSISTANT_ARCH].items()}
-            check_compression_state_per_model(self, model.ov_models, expected_int8)
 
 
 @unittest.skipIf(is_transformers_version("<", "5.8"), "Gemma4 assistants need transformers >= 5.8")
@@ -267,7 +198,7 @@ class OVGemma4MTPTest(unittest.TestCase):
         self.assertEqual(
             text_config.layer_types[: -text_config.num_kv_shared_layers], ["sliding_attention", "full_attention"]
         )
-        self.assertEqual(get_shared_kv_source_layers(text_config), {"full_attention": 1, "sliding_attention": 0})
+        self.assertEqual(get_shared_kv_source_layers_indices(text_config), {"full_attention": 1, "sliding_attention": 0})
 
         text_config.layer_types = [
             "sliding_attention",
@@ -277,12 +208,12 @@ class OVGemma4MTPTest(unittest.TestCase):
             "full_attention",
         ]
         text_config.num_kv_shared_layers = 2
-        self.assertEqual(get_shared_kv_source_layers(text_config), {"full_attention": 2, "sliding_attention": 1})
+        self.assertEqual(get_shared_kv_source_layers_indices(text_config), {"full_attention": 2, "sliding_attention": 1})
 
         # a target whose layers with their own cache have no full-attention layer cannot feed the assistant
         text_config.layer_types = ["sliding_attention", "sliding_attention", "full_attention", "full_attention"]
         with self.assertRaises(ValueError):
-            get_shared_kv_source_layers(text_config)
+            get_shared_kv_source_layers_indices(text_config)
 
     def test_speculative_decoding_is_lossless(self):
         with TemporaryDirectory() as tmpdirname:
