@@ -216,6 +216,10 @@ def compare_models(model_one: Model, model_two: Model, compare_names: bool = Tru
 
 
 DOWNLOAD_ATTEMPTS = 4
+
+# Keep the failure report short: a changed IR can differ in hundreds of ops.
+MAX_DIFFS_SHOWN = 5
+MAX_DIFF_LINE_LENGTH = 200
 DOWNLOAD_BACKOFF = 5  # seconds, doubled after every failed attempt
 
 
@@ -227,8 +231,7 @@ def download_reference_ir(model_id: str) -> Optional[Path]:
     skip it. Everything else (429, 5xx, timeouts) is retried and then raised: a flaky Hub must not
     silently turn this suite into a green no-op.
     """
-    # Some fixtures are generated on the fly into a local directory (see `_create_tiny_kokoro_model`
-    # in utils_tests.py), so their "model id" is a filesystem path with no Hub reference behind it.
+    # Some fixtures may be local directories rather than Hub ids, with no Hub reference behind them.
     if os.path.isdir(model_id):
         return None
 
@@ -463,9 +466,9 @@ class TestIRStability:
         if all_differences:
             diff_lines = []
             for component, diffs in all_differences.items():
-                diff_lines.append(f"\n[{component}]")
-                for diff in diffs:
-                    diff_lines.append(f"  {diff}")
+                diff_lines.append(f"\n[{component}] {len(diffs)} difference(s), showing first {MAX_DIFFS_SHOWN}:")
+                for diff in diffs[:MAX_DIFFS_SHOWN]:
+                    diff_lines.append(f"  {diff[:MAX_DIFF_LINE_LENGTH]}")
 
             diff_msg = "\n".join(diff_lines)
 

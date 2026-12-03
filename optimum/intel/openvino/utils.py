@@ -42,6 +42,7 @@ OV_XML_FILE_NAME = "openvino_model.xml"
 OV_ENCODER_NAME = "openvino_encoder_model.xml"
 OV_DECODER_NAME = "openvino_decoder_model.xml"
 OV_DECODER_WITH_PAST_NAME = "openvino_decoder_with_past_model.xml"
+OV_AUDIO_ENCODER_MODEL_NAME = "openvino_audio_encoder_model.xml"
 OV_TEXT_EMBEDDINGS_MODEL_NAME = "openvino_text_embeddings_model.xml"
 OV_LANGUAGE_MODEL_NAME = "openvino_language_model.xml"
 OV_VISION_EMBEDDINGS_MODEL_NAME = "openvino_vision_embeddings_model.xml"
@@ -233,6 +234,8 @@ PREDEFINED_SAM_DATASETS = {
         "id": "detection-datasets/coco",
         "split": "train",
         "streaming": True,
+        # pinned so that datasets<4 doesn't fetch features from the dataset viewer, which now uses the 4.x "List" type
+        "revision": "cf0b22332314a937e9dc8a1957b21725430bb41d",
     }
 }
 

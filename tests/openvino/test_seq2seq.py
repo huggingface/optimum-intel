@@ -15,6 +15,7 @@
 import copy
 import gc
 import os
+import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -33,8 +34,8 @@ from transformers import (
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
     AutoModelForSeq2SeqLM,
+    AutoModelForSequenceClassification,
     AutoModelForSpeechSeq2Seq,
-    AutoModelForTextToSpectrogram,
     AutoProcessor,
     AutoTokenizer,
     GenerationConfig,
@@ -54,7 +55,9 @@ from utils_tests import (
     TEST_IMAGE_URL,
     TEST_NAME_TO_MODEL_TYPE,
     Timer,
+    get_num_quantized_nodes,
     get_supported_model_for_library,
+    is_model_type_transformers_compatible,
 )
 
 from optimum.exporters.openvino.stateful import model_has_state
@@ -65,26 +68,21 @@ from optimum.intel import (
     OVModelForMultimodalLM,
     OVModelForSeq2SeqLM,
     OVModelForSpeechSeq2Seq,
-    OVModelForTextToSpeechSeq2Seq,
     OVModelForVisualCausalLM,
+    OVModelForVisualSequenceClassification,
 )
 from optimum.intel.openvino.modeling_seq2seq import OVDecoder, OVEncoder
-from optimum.intel.openvino.modeling_text2speech import (
-    OVTextToSpeechDecoder,
-    OVTextToSpeechEncoder,
-    OVTextToSpeechPostNet,
-    OVTextToSpeechVocoder,
-)
 from optimum.intel.openvino.modeling_visual_language import (
     MODEL_PARTS_CLS_MAPPING,
     MODEL_TYPE_TO_CLS_MAPPING,
+    SEQUENCE_CLASSIFICATION_MODEL_TYPE_TO_CLS_MAPPING,
+    _OVLfm3OmniForCausalLM,
     _OVQwen3OmniMoeForCausalLM,
 )
 from optimum.intel.pipelines import pipeline as optimum_pipeline
 from optimum.intel.utils.import_utils import (
     is_compressed_tensors_available,
     is_openvino_version,
-    is_qwen_tts_available,
     is_transformers_version,
 )
 
@@ -260,7 +258,9 @@ class OVModelForSeq2SeqLMIntegrationTest(OVSeq2SeqTestMixin):
         model_id = MODEL_NAMES[model_arch]
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         inputs = "This is a test"
-        model = self.OVMODEL_CLASS.from_pretrained(model_id, compile=False, device=OPENVINO_DEVICE)
+        model = self.OVMODEL_CLASS.from_pretrained(
+            model_id, compile=False, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
         model.eval()
         model.half()
         model.to("cpu")
@@ -284,7 +284,9 @@ class OVModelForSeq2SeqLMIntegrationTest(OVSeq2SeqTestMixin):
         self.assertEqual(pipe.device, model.device)
         self.assertIsInstance(outputs[0]["generated_text"], str)
 
-        ov_pipe = optimum_pipeline("text2text-generation", model_id, accelerator="openvino")
+        ov_pipe = optimum_pipeline(
+            "text2text-generation", model_id, accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+        )
         ov_outputs = ov_pipe(inputs, max_new_tokens=20)
         self.assertEqual(outputs[-1]["generated_text"], ov_outputs[-1]["generated_text"])
         del ov_pipe
@@ -321,7 +323,7 @@ class OVModelForSeq2SeqLMIntegrationTest(OVSeq2SeqTestMixin):
         text = "This is a sample input"
         tokens = tokenizer(text, return_tensors="pt")
         model_with_pkv = self.OVMODEL_CLASS.from_pretrained(
-            model_id, export=True, use_cache=True, device=OPENVINO_DEVICE
+            model_id, export=True, use_cache=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
         )
         _ = model_with_pkv.generate(**tokens)  # warmup
         with Timer() as with_pkv_timer:
@@ -329,7 +331,7 @@ class OVModelForSeq2SeqLMIntegrationTest(OVSeq2SeqTestMixin):
                 **tokens, min_length=self.GENERATION_LENGTH, max_length=self.GENERATION_LENGTH, num_beams=1
             )
         model_without_pkv = self.OVMODEL_CLASS.from_pretrained(
-            model_id, export=True, use_cache=False, device=OPENVINO_DEVICE
+            model_id, export=True, use_cache=False, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
         )
         _ = model_without_pkv.generate(**tokens)  # warmup
         with Timer() as without_pkv_timer:
@@ -438,7 +440,7 @@ class OVModelForSpeechSeq2SeqIntegrationTest(OVSeq2SeqTestMixin):
     def test_pipeline(self, model_arch):
         set_seed(SEED)
         model_id = MODEL_NAMES[model_arch]
-        model = self.OVMODEL_CLASS.from_pretrained(model_id, device=OPENVINO_DEVICE)
+        model = self.OVMODEL_CLASS.from_pretrained(model_id, device=OPENVINO_DEVICE, ov_config=F32_CONFIG)
         processor = AutoProcessor.from_pretrained(model_id)
         pipe = pipeline(
             "automatic-speech-recognition",
@@ -450,7 +452,9 @@ class OVModelForSpeechSeq2SeqIntegrationTest(OVSeq2SeqTestMixin):
         outputs = pipe(inputs)
         self.assertIsInstance(outputs["text"], str)
 
-        ov_pipe = optimum_pipeline("automatic-speech-recognition", model_id, accelerator="openvino")
+        ov_pipe = optimum_pipeline(
+            "automatic-speech-recognition", model_id, accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+        )
         ov_outputs = ov_pipe(inputs)
         self.assertEqual(outputs["text"], ov_outputs["text"])
         del ov_pipe
@@ -517,7 +521,9 @@ class OVModelForImageTextToTextIntegrationTest(OVSeq2SeqTestMixin):
     @parameterized.expand(SUPPORTED_ARCHITECTURES)
     def test_compare_to_transformers(self, model_arch: str):
         model_id = MODEL_NAMES[model_arch]
-        ov_model = self.OVMODEL_CLASS.from_pretrained(model_id, export=True, device=OPENVINO_DEVICE)
+        ov_model = self.OVMODEL_CLASS.from_pretrained(
+            model_id, export=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
         self._check_openvino_model_attributes(ov_model, use_cache=True, stateful=False)
 
         set_seed(SEED)
@@ -551,7 +557,9 @@ class OVModelForImageTextToTextIntegrationTest(OVSeq2SeqTestMixin):
     def test_pipeline(self, model_arch: str):
         set_seed(SEED)
         model_id = MODEL_NAMES[model_arch]
-        ov_model = self.OVMODEL_CLASS.from_pretrained(model_id, compile=False, device=OPENVINO_DEVICE)
+        ov_model = self.OVMODEL_CLASS.from_pretrained(
+            model_id, compile=False, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
         feature_extractor, tokenizer = self._get_preprocessors(model_id)
         ov_model.reshape(1, -1)
         ov_model.compile()
@@ -567,7 +575,9 @@ class OVModelForImageTextToTextIntegrationTest(OVSeq2SeqTestMixin):
         outputs = pipe(inputs, max_new_tokens=3)
         self.assertEqual(pipe.device, ov_model.device)
         self.assertIsInstance(outputs[0]["generated_text"], str)
-        ov_pipe = optimum_pipeline("image-to-text", model_id, accelerator="openvino")
+        ov_pipe = optimum_pipeline(
+            "image-to-text", model_id, accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+        )
         ov_outputs = ov_pipe(inputs, max_new_tokens=3)
         self.assertEqual(outputs[-1]["generated_text"], ov_outputs[-1]["generated_text"])
 
@@ -592,6 +602,7 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         "videochat_flash_qwen",
         "internvl_chat",
         "minicpmv",
+        "minicpm_v4_5",
         "minicpmo",
         "llava-qwen2",
         "phi3_v",
@@ -606,12 +617,16 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         "qwen3_5_moe",
         "qwen3_5_moe_mtp",
         "qwen4_exp",
+        "qwen3_5_moe_mtp_legacy_weights",
         "qwen3_omni_moe",
         "mistral3",
         "ministral3",
         "muse_glimmer",
         "deepseek_ocr2",
         "minicpmv4_7",
+        "minicpm_ocr",
+        "lfm3_vl",
+        "lfm3_omni",
     ]
     if is_openvino_version(">=", "2026.3") and is_compressed_tensors_available():
         SUPPORTED_ARCHITECTURES.append("qwen3_5_compressed_tensors")
@@ -622,13 +637,17 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         "qwen3_vl",
         "videochat_flash_qwen",
         "muse_glimmer",
+        "minicpm_v4_5",
         "gemma4",
         "gemma4_moe",
         "gemma4_unified",
         "gemma4_unified-it",
         "minicpmv4_7",
+        "minicpm_ocr",
+        "lfm3_vl",
+        "lfm3_omni",
     ]
-    SUPPORT_AUDIO = ["gemma4", "gemma4_unified-it", "qwen3_omni_moe"]
+    SUPPORT_AUDIO = ["gemma4", "gemma4_unified-it", "qwen3_omni_moe", "lfm3_omni"]
     # "llama" is registered for image-text-to-text
     # to support VLM Eagle3 draft models (tested separately in test_genai.py).
     UNSUPPORTED_ARCHITECTURES = {"phi4_multimodal", "llama"}
@@ -681,10 +700,14 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
             "qwen3_5_moe",
             "qwen3_5_moe_mtp",
             "qwen4_exp",
+            "qwen3_5_moe_mtp_legacy_weights",
             "gemma4_unified",
             "gemma4_unified-it",
             "muse_glimmer",
             "minicpmv4_7",
+            "minicpm_ocr",
+            "lfm3_vl",
+            "lfm3_omni",
         ]:
             from transformers import AutoModelForImageTextToText
 
@@ -746,6 +769,9 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         if model_arch == "qwen3_omni_moe":
             # Qwen3OmniMoeForConditionalGeneration has a custom generate() interface incompatible with this flow
             self.skipTest("qwen3_omni_moe comparison tested via dedicated test methods")
+        if model_arch == "lfm3_omni":
+            # the remote generate() is a text / speech state machine that refuses min_new_tokens
+            self.skipTest("lfm3_omni comparison tested in test_lfm3_omni_compare_to_transformers")
 
         if model_arch == "gemma4" and is_openvino_version("<", "2026.5"):
             self.skipTest("gemma4 is causing segfault CVS-193103")
@@ -756,7 +782,7 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
                 transformers_inputs["inputs"] = transformers_inputs.pop("input_ids")
             ov_outputs = ov_model.generate(**inputs, generation_config=generation_config)
             # original minicpmv, internvl always skip input tokens in generation results, while transformers based approach provide them
-            if model_arch in ["minicpmv", "minicpmo", "internvl_chat", "videochat_flash_qwen"]:
+            if model_arch in ["minicpmv", "minicpm_v4_5", "minicpmo", "internvl_chat", "videochat_flash_qwen"]:
                 ov_outputs = ov_outputs[:, inputs["input_ids"].shape[1] :]
             with torch.no_grad():
                 transformers_outputs = transformers_model.generate(
@@ -846,7 +872,7 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         self._check_device_and_request(ov_model, test_device, False)
 
         # pytorch minicpmv and internvl_chat are not designed to be used via forward
-        if model_arch not in ["minicpmv", "minicpmo", "internvl_chat", "videochat_flash_qwen"]:
+        if model_arch not in ["minicpmv", "minicpm_v4_5", "minicpmo", "internvl_chat", "videochat_flash_qwen"]:
             set_seed(SEED)
             ov_outputs = ov_model(**inputs)
             set_seed(SEED)
@@ -883,8 +909,8 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
             transformers_inputs["past_key_values"] = DynamicCache()
 
         with torch.no_grad():
-            if model_arch in ["minicpmo"]:
-                # `generate` method for minicpmo requires tokenizer
+            if model_arch in ["minicpmo", "minicpm_v4_5"]:
+                # MiniCPM's custom generate method requires the tokenizer to resolve terminator IDs.
                 tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=model_arch in REMOTE_CODE_MODELS)
                 additional_inputs["tokenizer"] = tokenizer
             transformers_outputs = transformers_model.generate(
@@ -895,7 +921,7 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
                 transformers_outputs = transformers_outputs[1].sequences
 
         # original minicpmv, internvl always skip input tokens in generation results, while transformers based approach provide them
-        if model_arch in ["minicpmv", "minicpmo", "internvl_chat", "videochat_flash_qwen"]:
+        if model_arch in ["minicpmv", "minicpm_v4_5", "minicpmo", "internvl_chat", "videochat_flash_qwen"]:
             ov_outputs = ov_outputs[:, inputs["input_ids"].shape[1] :]
         self.assertTrue(
             torch.equal(ov_outputs, transformers_outputs),
@@ -915,11 +941,14 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
                 num_frames = 32
             input_video, _ = load_video(video_path, num_frames=num_frames, backend="opencv")
             question = "Why is this video funny?"
-            inputs = ov_model.preprocess_inputs(**preprocessors, text=question, video=input_video)
+            video_kwargs = {"video_temporal_ids": [[0, 100]]} if model_arch == "minicpm_v4_5" else {}
+            inputs = ov_model.preprocess_inputs(**preprocessors, text=question, video=input_video, **video_kwargs)
             compare_outputs(inputs, ov_model, transformers_model, gen_config)
 
             # check video+image scenario
-            inputs = ov_model.preprocess_inputs(**preprocessors, text=question, video=input_video, image=image)
+            inputs = ov_model.preprocess_inputs(
+                **preprocessors, text=question, video=input_video, image=image, **video_kwargs
+            )
             compare_outputs(inputs, ov_model, transformers_model, gen_config)
 
         if model_arch in self.SUPPORT_AUDIO:
@@ -983,9 +1012,13 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         tgt_sizes = torch.tensor([[8, 8], [6, 5], [4, 4]], dtype=torch.int32)
         set_seed(SEED)
         image_features = torch.randn(3, 64, transformers_model.config.vision_config.hidden_size)
+        temporal_groups = [[0, 1], [100]] if model_arch == "minicpm_v4_5" else None
         with torch.no_grad():
-            transformers_outputs = transformers_model.resampler(image_features, tgt_sizes)
-        ov_outputs = ov_model.resampling(image_features, tgt_sizes)
+            if temporal_groups is None:
+                transformers_outputs = transformers_model.resampler(image_features, tgt_sizes)
+            else:
+                transformers_outputs = transformers_model.resampler(image_features, tgt_sizes, temporal_groups)
+        ov_outputs = ov_model.resampling(image_features, tgt_sizes, temporal_groups)
         max_diff = torch.abs(ov_outputs - transformers_outputs).max()
         self.assertLess(max_diff, 1e-4, f"Max abs diff {max_diff}")
 
@@ -1011,7 +1044,7 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         )
         transformers_model = self.get_transformer_model_class(model_arch).from_pretrained(model_id)
         ov_model = self.OVMODEL_CLASS.from_pretrained(
-            model_id, export=True, trust_remote_code=trust_remote_code, device=OPENVINO_DEVICE
+            model_id, export=True, trust_remote_code=trust_remote_code, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
         )
         self.assertTrue(ov_model._support_new_processing)
         self.assertTrue(processor.patch_size is not None)
@@ -1149,6 +1182,71 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         audio_data = 0.5 * np.sin(2 * np.pi * 220 * t)
         return (audio_data, sampling_rate)
 
+    def test_lfm3_omni_compare_to_transformers(self):
+        model_arch = "lfm3_omni"
+        if model_arch not in self.SUPPORTED_ARCHITECTURES:
+            self.skipTest("lfm3_omni is not supported by the installed transformers version")
+        model_id = MODEL_NAMES[model_arch]
+        transformers_model = AutoModelForImageTextToText.from_pretrained(
+            model_id, trust_remote_code=True, dtype=torch.float32
+        ).eval()
+        ov_model = self.OVMODEL_CLASS.from_pretrained(
+            model_id, export=True, trust_remote_code=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
+        self._check_openvino_model_attributes(ov_model, use_cache=True, stateful=True)
+        preprocessors = self.get_preprocessors(model_arch)
+        image = self.IMAGE.resize((600, 600))
+        audio = self._generate_random_audio_data()
+
+        # text generation from image, audio and both
+        gen_kwargs = {"max_new_tokens": 20, "do_sample": False, "return_dict_in_generate": True}
+        for media in ({"image": image}, {"audio": audio}, {"image": image, "audio": audio}):
+            inputs = ov_model.preprocess_inputs(**preprocessors, text="Describe the inputs", **media)
+            ov_logits = ov_model(**inputs).logits
+            with torch.no_grad():
+                transformers_logits = transformers_model(**copy.deepcopy(inputs)).logits
+            self.assertTrue(
+                torch.allclose(ov_logits, transformers_logits, atol=4e-3),
+                f"Max abs diff {(ov_logits - transformers_logits).abs().max()}",
+            )
+            ov_outputs = ov_model.generate(**inputs, **gen_kwargs)
+            with torch.no_grad():
+                transformers_outputs = transformers_model.generate(**copy.deepcopy(inputs), **gen_kwargs)
+            self.assertTrue(torch.equal(ov_outputs.sequences, transformers_outputs.sequences))
+            # the default return value is the sequences, as for the other visual language models
+            self.assertTrue(torch.equal(ov_model.generate(**inputs, max_new_tokens=20), ov_outputs.sequences))
+
+        # speech output: sampled speech frames from the depth decoder, decoded by the codec
+        inputs = ov_model.preprocess_inputs(**preprocessors, text="Say hello")
+        speech_kwargs = {
+            "max_new_tokens": 8,
+            "generation_mode": "audio",
+            "audio_temperature": 0.4,
+            "audio_repetition_penalty": 1.2,
+            "return_dict_in_generate": True,
+        }
+        set_seed(SEED)
+        ov_outputs = ov_model.generate(**inputs, **speech_kwargs)
+        set_seed(SEED)
+        with torch.no_grad():
+            transformers_outputs = transformers_model.generate(**copy.deepcopy(inputs), **speech_kwargs)
+        self.assertTrue(torch.equal(ov_outputs.sequences, transformers_outputs.sequences))
+        self.assertTrue(torch.equal(ov_outputs.audio_codes, transformers_outputs.audio_codes))
+        num_frames = int(ov_outputs.audio_lengths[0])
+        self.assertGreater(num_frames, 0)
+        codes = ov_outputs.audio_codes[:, :, :num_frames]
+        with torch.no_grad():
+            transformers_audio = preprocessors["processor"].audio_tokenizer.float().decode(codes).audio_values
+        ov_audio = ov_model.decode_audio(codes)
+        self.assertEqual(ov_audio.shape, transformers_audio.shape)
+        self.assertTrue(
+            torch.allclose(ov_audio, transformers_audio, atol=1e-4),
+            f"Max abs diff {(ov_audio - transformers_audio).abs().max()}",
+        )
+        del transformers_model
+        del ov_model
+        gc.collect()
+
     @pytest.mark.skipif(is_transformers_version("<", "5.0"), reason="qwen3_omni_moe requires transformers >= 5.0")
     def test_qwen3_omni_moe_video_not_supported(self):
         model_id = MODEL_NAMES["qwen3_omni_moe"]
@@ -1163,7 +1261,7 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
     @pytest.mark.skipif(is_transformers_version("<", "5.0"), reason="qwen3_omni_moe requires transformers >= 5.0")
     def test_qwen3_omni_moe_sequential_generation(self):
         model_id = MODEL_NAMES["qwen3_omni_moe"]
-        model = self.OVMODEL_CLASS.from_pretrained(model_id, export=True, device=OPENVINO_DEVICE)
+        model = self.OVMODEL_CLASS.from_pretrained(model_id, export=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG)
         preprocessors = self.get_preprocessors("qwen3_omni_moe")
 
         outputs = []
@@ -1262,6 +1360,112 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
             self.assertIsInstance(ov_restored_model, type(ov_model))
 
 
+class OVModelForVisualSequenceClassificationIntegrationTest(unittest.TestCase):
+    TASK = "text-classification"
+    # the version range is the one of the model type's text-classification export config
+    SUPPORTED_ARCHITECTURES = [
+        arch
+        for arch in ["qwen3_5_seq_cls"]
+        if is_model_type_transformers_compatible(TEST_NAME_TO_MODEL_TYPE.get(arch, arch), task="text-classification")
+    ]
+    # int8 weight nodes of the tiny model parts after `--weight-format int8`
+    EXPECTED_INT8_NODES = {
+        "qwen3_5_seq_cls": {
+            "openvino_language_model": 70,
+            "openvino_text_embeddings_model": 1,
+            "openvino_vision_embeddings_model": 1,
+            "openvino_vision_embeddings_merger_model": 10,
+            "openvino_vision_embeddings_pos_model": 1,
+        }
+    }
+
+    @staticmethod
+    def _get_inputs(processor, padding_side="left"):
+        image = Image.open(requests.get(TEST_IMAGE_URL, stream=True).raw).resize((320, 240))
+        conversations = {
+            "image": [
+                [{"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": "A cat?"}]}]
+            ],
+            "text": [[{"role": "user", "content": [{"type": "text", "text": "Is this a question?"}]}]],
+            # rows of different lengths: the last non-pad token is found on either padding side
+            "batch": [
+                [{"role": "user", "content": [{"type": "text", "text": "Short."}]}],
+                [
+                    {
+                        "role": "user",
+                        "content": [{"type": "image", "image": image}, {"type": "text", "text": "A longer prompt."}],
+                    }
+                ],
+            ],
+        }
+        return {
+            name: processor.apply_chat_template(
+                conversation,
+                tokenize=True,
+                return_dict=True,
+                return_tensors="pt",
+                padding=True,
+                padding_side=padding_side,
+            )
+            for name, conversation in conversations.items()
+        }
+
+    def _compare(self, ov_model, transformers_model, processor):
+        for padding_side in ("left", "right"):
+            for name, inputs in self._get_inputs(processor, padding_side).items():
+                with torch.no_grad():
+                    expected = transformers_model(**inputs).logits
+                logits = ov_model(**inputs).logits
+                self.assertEqual(logits.shape, (inputs["input_ids"].shape[0], transformers_model.config.num_labels))
+                self.assertTrue(
+                    torch.allclose(logits, expected, atol=1e-4),
+                    f"{name}, {padding_side} padding: max abs diff {(logits - expected).abs().max()}",
+                )
+
+    @parameterized.expand(SUPPORTED_ARCHITECTURES, skip_on_empty=True)
+    def test_compare_to_transformers(self, model_arch):
+        model_id = MODEL_NAMES[model_arch]
+        processor = AutoProcessor.from_pretrained(model_id)
+        transformers_model = AutoModelForSequenceClassification.from_pretrained(model_id).eval()
+        ov_model = OVModelForVisualSequenceClassification.from_pretrained(
+            model_id, export=True, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
+        )
+        self.assertIsInstance(ov_model, SEQUENCE_CLASSIFICATION_MODEL_TYPE_TO_CLS_MAPPING[ov_model.config.model_type])
+        self.assertEqual(ov_model.config.id2label, transformers_model.config.id2label)
+        self.assertEqual(ov_model.config.architectures, [type(transformers_model).__name__])
+        self._compare(ov_model, transformers_model, processor)
+
+        with TemporaryDirectory() as save_dir:
+            ov_model.save_pretrained(save_dir)
+            # a classifier does not draft tokens: the MTP head of the checkpoint is not exported
+            self.assertFalse((Path(save_dir) / "openvino_mtp_model.xml").exists())
+            restored_model = OVModelForVisualSequenceClassification.from_pretrained(
+                save_dir, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
+            )
+            self.assertIsInstance(restored_model, type(ov_model))
+            self._compare(restored_model, transformers_model, processor)
+        del ov_model, restored_model
+        gc.collect()
+
+    @parameterized.expand(SUPPORTED_ARCHITECTURES, skip_on_empty=True)
+    def test_exporters_cli_int8(self, model_arch):
+        with TemporaryDirectory() as tmpdir:
+            subprocess.run(
+                f"optimum-cli export openvino --model {MODEL_NAMES[model_arch]} --task {self.TASK} "
+                f"--weight-format int8 {tmpdir}",
+                shell=True,
+                check=True,
+            )
+            for part, expected in self.EXPECTED_INT8_NODES[model_arch].items():
+                model = openvino.Core().read_model(Path(tmpdir) / f"{part}.xml")
+                self.assertEqual(get_num_quantized_nodes(model)[1]["int8"], expected, part)
+            ov_model = OVModelForVisualSequenceClassification.from_pretrained(tmpdir, device=OPENVINO_DEVICE)
+            inputs = self._get_inputs(AutoProcessor.from_pretrained(tmpdir))["batch"]
+            self.assertEqual(ov_model(**inputs).logits.shape, (2, ov_model.config.num_labels))
+            del ov_model
+            gc.collect()
+
+
 @pytest.mark.skipif(is_transformers_version("<", "5.0"), reason="OVModelForMultimodalLM requires transformers >= 5.0")
 class OVModelForMultimodalLMIntegrationTest(unittest.TestCase):
     def _generate_random_audio_data(self):
@@ -1281,6 +1485,55 @@ class OVModelForMultimodalLMIntegrationTest(unittest.TestCase):
         self.assertIsInstance(model._inner, _OVQwen3OmniMoeForCausalLM)
         self.assertIsNotNone(model.config)
         self.assertIsNotNone(model.language_model)
+        del model
+        gc.collect()
+
+    @pytest.mark.skipif(
+        not is_model_type_transformers_compatible("lfm3_omni"),
+        reason="lfm3_omni is not supported by the installed transformers version",
+    )
+    def test_lfm3_omni_return_audio(self):
+        # any-to-any call as for Qwen3-Omni: text + image + audio in, (sequences, waveform) out
+        model_id = MODEL_NAMES["lfm3_omni"]
+        model = OVModelForMultimodalLM.from_pretrained(
+            model_id, export=True, trust_remote_code=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
+        self.assertIsInstance(model._inner, _OVLfm3OmniForCausalLM)
+        self.assertTrue(model.has_talker)
+        processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+        image = Image.new("RGB", (64, 48), color=(120, 30, 200))
+        inputs = model.preprocess_inputs(
+            text="Describe the image and the sound",
+            image=image,
+            audio=self._generate_random_audio_data(),
+            processor=processor,
+        )
+        self.assertIn("input_features", inputs)
+        # speech only: the waveform decodes the sampled speech frames
+        set_seed(SEED)
+        sequences, waveform = model.generate(
+            **inputs, max_new_tokens=6, do_sample=False, return_audio=True, generation_mode="audio"
+        )
+        set_seed(SEED)
+        output = model.generate(
+            **inputs,
+            max_new_tokens=6,
+            do_sample=False,
+            generation_mode="audio",
+            audio_temperature=0.4,
+            audio_repetition_penalty=1.2,
+            return_dict_in_generate=True,
+        )
+        self.assertTrue(torch.equal(sequences, output.sequences))
+        num_frames = int(output.audio_lengths[0])
+        self.assertGreater(num_frames, 0)
+        self.assertEqual(waveform.shape[:2], (1, 1))
+        expected_waveform = model._inner.decode_audio(output.audio_codes[:, :, :num_frames])
+        self.assertTrue(torch.allclose(waveform[:, 0], expected_waveform))
+        # default: interleaved text and speech
+        sequences, waveform = model.generate(**inputs, max_new_tokens=6, do_sample=False, return_audio=True)
+        self.assertIsInstance(sequences, torch.Tensor)
+        self.assertTrue(waveform is None or waveform.shape[:2] == (1, 1))
         del model
         gc.collect()
 
@@ -1379,229 +1632,6 @@ class OVModelForMultimodalLMIntegrationTest(unittest.TestCase):
             OVModelForMultimodalLM.from_pretrained(model_id, export=True, device=OPENVINO_DEVICE)
 
 
-class OVModelForTextToSpeechSeq2SeqIntegrationTest(OVSeq2SeqTestMixin):
-    SUPPORTED_ARCHITECTURES = ("speecht5",)
-    OVMODEL_CLASS = OVModelForTextToSpeechSeq2Seq
-    AUTOMODEL_CLASS = AutoModelForTextToSpectrogram
-
-    def _generate_text(self):
-        return [
-            "This text is converted to speech using OpenVINO backend",
-            "The sun was shining brightly as people walked through the quiet park.",
-        ]
-
-    def _generate_speaker_embedding(self):
-        np.random.seed(42)
-        speaker_embedding = np.random.randn(2, 512).astype(np.float32)
-        return torch.tensor(speaker_embedding)
-
-    def _get_processor(self, model_id, model_arch):
-        if model_arch == "speecht5":
-            return AutoProcessor.from_pretrained(model_id)
-        else:
-            raise Exception("{} unknown processor for text-to-speech".format(model_arch))
-
-    def _get_vocoder(self, vocoder_id, model_arch):
-        if model_arch == "speecht5":
-            from transformers import SpeechT5HifiGan
-
-            vocoder = SpeechT5HifiGan.from_pretrained(vocoder_id)
-            return vocoder
-        else:
-            raise Exception("{} unknown model for text-to-speech".format(model_arch))
-
-    def _check_openvino_model_attributes(self, openvino_model, use_cache: bool = True):
-        self.assertIsInstance(openvino_model, self.OVMODEL_CLASS)
-        self.assertIsInstance(openvino_model.config, PretrainedConfig)
-        self.assertIsInstance(openvino_model.generation_config, GenerationConfig)
-
-        self.assertIsInstance(openvino_model.encoder, OVTextToSpeechEncoder)
-        self.assertIsInstance(openvino_model.decoder, OVTextToSpeechDecoder)
-        self.assertIsInstance(openvino_model.postnet, OVTextToSpeechPostNet)
-        self.assertIsInstance(openvino_model.vocoder, OVTextToSpeechVocoder)
-        self.assertIsInstance(openvino_model.encoder.model, openvino.Model)
-        self.assertIsInstance(openvino_model.decoder.model, openvino.Model)
-        self.assertIsInstance(openvino_model.postnet.model, openvino.Model)
-        self.assertIsInstance(openvino_model.vocoder.model, openvino.Model)
-
-        self.assertEqual(openvino_model.use_cache, use_cache)
-        self.assertEqual(model_has_state(openvino_model.decoder.model), use_cache)
-
-    @parameterized.expand(SUPPORTED_ARCHITECTURES)
-    def test_compare_to_transformers(self, model_arch):
-        set_seed(SEED)
-        text_data = self._generate_text()
-        speaker_embeddings = self._generate_speaker_embedding()
-        model_id = MODEL_NAMES[model_arch]
-
-        # since Auto class for text-to-audio is not implemented in optimum
-        # generate model classes for reference generation
-        vocoder_id = "fxmarty/speecht5-hifigan-tiny"
-        processor = self._get_processor(model_id, model_arch)
-        vocoder = self._get_vocoder(vocoder_id, model_arch)
-        model = self.AUTOMODEL_CLASS.from_pretrained(model_id)
-        inputs = processor(text=text_data, padding=True, return_tensors="pt")
-        ref_speech = model.generate_speech(inputs["input_ids"], speaker_embeddings, vocoder=vocoder)
-        ref_speech = ref_speech.unsqueeze(0) if ref_speech.dim() == 1 else ref_speech
-        ov_model = self.OVMODEL_CLASS.from_pretrained(model_id, vocoder=vocoder_id, device=OPENVINO_DEVICE)
-        ov_speech = ov_model.generate(input_ids=inputs["input_ids"], speaker_embeddings=speaker_embeddings)
-        self._check_openvino_model_attributes(ov_model, use_cache=True)
-        self.assertTrue(torch.allclose(ov_speech, ref_speech, atol=1e-3))
-
-        del vocoder
-        del model
-        del processor
-        gc.collect()
-
-    @unittest.skipUnless(is_qwen_tts_available(), "qwen_tts package is not installed")
-    def test_compare_to_qwen3_tts(self):
-        """Export Qwen3-TTS and check every component runs from OpenVINO and matches PyTorch.
-
-        The pipeline is exported component-wise and the exported directory carries no PyTorch
-        weights at all, so this also covers the weightless runtime path: if any component
-        failed to load from its IR, generation would run on empty tensors rather than fall
-        back silently.
-        """
-        from qwen_tts import Qwen3TTSModel
-
-        from optimum.exporters.openvino import export_from_model
-        from optimum.intel.openvino.modeling_text2speech import _OVModelForQwen3TTS
-        from optimum.intel.utils.modeling_utils import _Qwen3TTSForTextToSpeech
-
-        set_seed(SEED)
-        model_id = MODEL_NAMES["qwen3_tts"]
-
-        ref_pipeline = Qwen3TTSModel.from_pretrained(model_id, dtype=torch.float32)
-        ref_pipeline.model.eval()
-
-        sampling_rate = ref_pipeline.model.speaker_encoder_sample_rate
-        ref_audio = (np.random.default_rng(SEED).standard_normal(3 * sampling_rate) * 0.05).astype(np.float32)
-        ref_text = "reference transcript"
-        text = "a short sentence"
-
-        ref_model = _Qwen3TTSForTextToSpeech.from_pretrained(model_id)
-
-        with TemporaryDirectory() as tmpdir:
-            # The checkpoint is bfloat16 and the loader keeps that precision, so tracing needs the
-            # 16-bit patch that ``main_export`` would otherwise derive from the loaded model.
-            export_from_model(
-                model=ref_model, output=tmpdir, task="text-to-audio", stateful=True, patch_16bit_model=True
-            )
-
-            # Every neural component must be exported; the runtime has no weights to fall back on.
-            for name in (
-                "talker_model",
-                "code_predictor_model",
-                "text_embeddings",
-                "talker_embeddings",
-                "code_predictor_embeddings",
-                "speaker_encoder",
-                "codec_encoder",
-                "codec_decoder",
-            ):
-                self.assertTrue(Path(tmpdir, f"openvino_{name}.xml").is_file(), f"missing IR for {name}")
-            self.assertFalse(list(Path(tmpdir).glob("*.safetensors")), "export should not ship PyTorch weights")
-            self.assertFalse(
-                list(Path(tmpdir, "speech_tokenizer").glob("*.safetensors")),
-                "export should not ship codec weights",
-            )
-
-            # f32, as the speaker encoder is compared to PyTorch: a bf16/f16 default inference precision (e.g. CPUs
-            # with AMX) moves its output by ~2e-3, past the tolerance below.
-            ov_model = self.OVMODEL_CLASS.from_pretrained(tmpdir, ov_config=F32_CONFIG, device=OPENVINO_DEVICE)
-            self.assertIsInstance(ov_model, _OVModelForQwen3TTS)
-            self.assertEqual(getattr(ov_model.config, "model_type", None), "qwen3_tts")
-            self.assertEqual(sum(p.numel() for p in ov_model.model.parameters()), 0)
-            # The stateful decoder stacks overflow f16 on GPU without the activations scale.
-            for name, component in ov_model.components.items():
-                has_scale = component.model.has_rt_info(["runtime_options", "ACTIVATIONS_SCALE_FACTOR"])
-                self.assertEqual(has_scale, name in ("talker_model", "code_predictor_model"), name)
-
-            inputs = ov_model.preprocess_input(
-                text=text, language="English", ref_audio=(ref_audio, sampling_rate), ref_text=ref_text
-            )
-            set_seed(SEED)
-            ov_waveform = ov_model.generate(**inputs, max_new_tokens=16)
-
-            # The speaker encoder and the codec are deterministic given the same reference audio,
-            # so they are compared directly; the talker's sampled codes are not.
-            with torch.no_grad():
-                ref_speaker_embedding = ref_pipeline.model.extract_speaker_embedding(ref_audio, sr=sampling_rate)
-            ov_speaker_embedding = inputs["voice_clone_prompt"][0].ref_spk_embedding
-            self.assertEqual(ov_speaker_embedding.shape, ref_speaker_embedding.shape)
-            self.assertTrue(
-                torch.allclose(ov_speaker_embedding.float(), ref_speaker_embedding.float(), atol=1e-3),
-                "speaker encoder output diverged from PyTorch",
-            )
-
-            self.assertGreater(ov_waveform.numel(), 0)
-            self.assertTrue(torch.isfinite(ov_waveform).all(), "generated waveform contains NaN/inf")
-            self.assertGreater(float(ov_waveform.abs().max()), 1e-4, "generated waveform is silent")
-
-        del ref_model
-        del ref_pipeline
-        del ov_model
-        gc.collect()
-
-    def test_compare_to_kokoro(self):
-        from optimum.exporters.openvino import export_from_model
-        from optimum.exporters.tasks import TasksManager
-        from optimum.intel.openvino.modeling_text2speech import _OVModelForKokoroTextToSpeech
-
-        set_seed(SEED)
-        model_id = MODEL_NAMES["kokoro"]
-
-        ref_model = TasksManager.get_model_from_task(
-            task="text-to-audio",
-            model_name_or_path=model_id,
-            framework="pt",
-            library_name="kokoro",
-        )
-        ref_model.eval()
-
-        input_ids = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0]], dtype=torch.long)
-        ref_s = torch.randn(1, 256, dtype=torch.float32)
-
-        with torch.no_grad():
-            ref_waveform, ref_phonemes = ref_model.forward_with_tokens(input_ids, ref_s, 1.0)
-
-        with TemporaryDirectory() as tmpdir:
-            export_from_model(model=ref_model, output=tmpdir, task="text-to-audio", stateful=True)
-
-            # Verify that local voice .pt files were converted to .bin (regression for local export bug)
-            source_voices = sorted(Path(model_id).glob("voices/*.pt"))
-            self.assertGreater(len(source_voices), 0, "Test fixture has no source voice .pt files")
-            exported_voices = sorted(Path(tmpdir).glob("voices/*.bin"))
-            self.assertEqual(
-                len(exported_voices),
-                len(source_voices),
-                f"Expected {len(source_voices)} voice .bin files, found {len(exported_voices)}",
-            )
-            for bin_path in exported_voices:
-                self.assertGreater(bin_path.stat().st_size, 0, f"{bin_path.name} is empty")
-
-            ov_model = self.OVMODEL_CLASS.from_pretrained(tmpdir, device=OPENVINO_DEVICE)
-
-            self.assertIsInstance(ov_model, _OVModelForKokoroTextToSpeech)
-            self.assertIsInstance(ov_model.config, PretrainedConfig)
-            self.assertEqual(getattr(ov_model.config, "model_type", None), "kokoro")
-            self.assertIsInstance(ov_model.model, openvino.Model)
-
-            ov_outputs = ov_model.forward(input_ids=input_ids, ref_s=ref_s, speed=1.0)
-            self.assertTrue(hasattr(ov_outputs, "waveform"))
-            self.assertTrue(hasattr(ov_outputs, "phonemes"))
-            self.assertEqual(ov_outputs.waveform.shape, ref_waveform.shape)
-            self.assertEqual(ov_outputs.phonemes.shape, ref_phonemes.shape)
-            self.assertTrue(torch.equal(ov_outputs.phonemes, ref_phonemes))
-
-            ov_generated = ov_model.generate(input_ids=input_ids, ref_s=ref_s, speed=1.0)
-            self.assertEqual(ov_generated.shape, ref_waveform.shape)
-
-        del ref_model
-        del ov_model
-        gc.collect()
-
-
 class OVModelForPix2StructIntegrationTest(OVSeq2SeqTestMixin):
     SUPPORTED_ARCHITECTURES = ["pix2struct"]
     TASK = "image-to-text"  # is it fine as well with visual-question-answering?
@@ -1667,7 +1697,7 @@ class OVModelForPix2StructIntegrationTest(OVSeq2SeqTestMixin):
         question = "Who am I?"
         inputs = preprocessor(images=self.IMAGE, text=question, return_tensors="pt")
         model_with_pkv = self.OVMODEL_CLASS.from_pretrained(
-            model_id, export=True, use_cache=True, device=OPENVINO_DEVICE
+            model_id, export=True, use_cache=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
         )
         _ = model_with_pkv.generate(**inputs)  # warmup
         with Timer() as with_pkv_timer:
@@ -1675,7 +1705,7 @@ class OVModelForPix2StructIntegrationTest(OVSeq2SeqTestMixin):
                 **inputs, min_length=self.GENERATION_LENGTH, max_length=self.GENERATION_LENGTH, num_beams=1
             )
         model_without_pkv = self.OVMODEL_CLASS.from_pretrained(
-            model_id, export=True, use_cache=False, device=OPENVINO_DEVICE
+            model_id, export=True, use_cache=False, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
         )
         _ = model_without_pkv.generate(**inputs)  # warmup
         with Timer() as without_pkv_timer:

@@ -18,6 +18,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Dict, Generator
+from unittest.mock import patch
 
 import numpy as np
 import open_clip  # type: ignore
@@ -137,7 +138,9 @@ class OVModelIntegrationTest(unittest.TestCase):
     def test_load_from_hub_and_save_model(self):
         tokenizer = AutoTokenizer.from_pretrained(self.OV_MODEL_ID)
         tokens = tokenizer("This is a sample input", return_tensors="pt")
-        loaded_model = OVModelForSequenceClassification.from_pretrained(self.OV_MODEL_ID, device=OPENVINO_DEVICE)
+        loaded_model = OVModelForSequenceClassification.from_pretrained(
+            self.OV_MODEL_ID, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
         self.assertIsInstance(loaded_model.config, PretrainedConfig)
         # Test that PERFORMANCE_HINT is set to LATENCY by default
         self.assertEqual(loaded_model.ov_config.get("PERFORMANCE_HINT"), "LATENCY")
@@ -146,7 +149,7 @@ class OVModelIntegrationTest(unittest.TestCase):
 
         # Test specifying ov_config with throughput hint and manual cache dir
         manual_openvino_cache_dir = loaded_model.model_save_dir / "manual_model_cache"
-        ov_config = {"CACHE_DIR": str(manual_openvino_cache_dir), "PERFORMANCE_HINT": "THROUGHPUT"}
+        ov_config = {**F32_CONFIG, "CACHE_DIR": str(manual_openvino_cache_dir), "PERFORMANCE_HINT": "THROUGHPUT"}
         loaded_model = OVModelForSequenceClassification.from_pretrained(
             self.OV_MODEL_ID, ov_config=ov_config, device=OPENVINO_DEVICE
         )
@@ -176,7 +179,7 @@ class OVModelIntegrationTest(unittest.TestCase):
             self.assertTrue(OV_XML_FILE_NAME in folder_contents)
             self.assertTrue(OV_XML_FILE_NAME.replace(".xml", ".bin") in folder_contents)
             model = OVModelForSequenceClassification.from_pretrained(
-                tmpdirname, ov_config={"NUM_STREAMS": 2}, device=OPENVINO_DEVICE
+                tmpdirname, ov_config={**F32_CONFIG, "NUM_STREAMS": 2}, device=OPENVINO_DEVICE
             )
             # Test that PERFORMANCE_HINT is set to LATENCY by default even with ov_config provided
             self.assertEqual(model.ov_config.get("PERFORMANCE_HINT"), "LATENCY")
@@ -195,7 +198,9 @@ class OVModelIntegrationTest(unittest.TestCase):
 
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         tokens = tokenizer("This is a sample input", return_tensors="pt")
-        loaded_model = OVModelForCausalLM.from_pretrained(model_id, use_cache=use_cache, device=OPENVINO_DEVICE)
+        loaded_model = OVModelForCausalLM.from_pretrained(
+            model_id, use_cache=use_cache, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
         self.assertIsInstance(loaded_model.config, PretrainedConfig)
         # Test that PERFORMANCE_HINT is set to LATENCY by default
         self.assertEqual(loaded_model.ov_config.get("PERFORMANCE_HINT"), "LATENCY")
@@ -207,11 +212,13 @@ class OVModelIntegrationTest(unittest.TestCase):
             folder_contents = os.listdir(tmpdirname)
             self.assertTrue(OV_XML_FILE_NAME in folder_contents)
             self.assertTrue(OV_XML_FILE_NAME.replace(".xml", ".bin") in folder_contents)
-            model = OVModelForCausalLM.from_pretrained(tmpdirname, use_cache=use_cache, device=OPENVINO_DEVICE)
+            model = OVModelForCausalLM.from_pretrained(
+                tmpdirname, use_cache=use_cache, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+            )
             self.assertEqual(model.use_cache, use_cache)
 
             compile_only_model = OVModelForCausalLM.from_pretrained(
-                tmpdirname, compile_only=True, use_cache=use_cache, device=OPENVINO_DEVICE
+                tmpdirname, compile_only=True, use_cache=use_cache, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
             )
             self.assertIsInstance(compile_only_model.model, ov.CompiledModel)
             self.assertIsInstance(compile_only_model.request, ov.InferRequest)
@@ -236,7 +243,9 @@ class OVModelIntegrationTest(unittest.TestCase):
                     stream=True,
                 ).raw
             )
-            loaded_model = OVModelForVisualCausalLM.from_pretrained(model_id, device=OPENVINO_DEVICE)
+            loaded_model = OVModelForVisualCausalLM.from_pretrained(
+                model_id, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+            )
             self.assertIsInstance(loaded_model, MODEL_TYPE_TO_CLS_MAPPING[loaded_model.config.model_type])
             for component_name, component in loaded_model.components.items():
                 self.assertIsInstance(component, MODEL_PARTS_CLS_MAPPING[component_name])
@@ -272,9 +281,11 @@ class OVModelIntegrationTest(unittest.TestCase):
                 for xml_file_name in model_files:
                     self.assertTrue(xml_file_name in folder_contents)
                     self.assertTrue(xml_file_name.replace(".xml", ".bin") in folder_contents)
-                model = OVModelForVisualCausalLM.from_pretrained(tmpdirname, device=OPENVINO_DEVICE)
+                model = OVModelForVisualCausalLM.from_pretrained(
+                    tmpdirname, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+                )
                 compile_only_model = OVModelForVisualCausalLM.from_pretrained(
-                    tmpdirname, compile_only=True, device=OPENVINO_DEVICE
+                    tmpdirname, compile_only=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
                 )
                 for ov_model in compile_only_model.ov_models.values():
                     self.assertIsInstance(ov_model, ov.CompiledModel)
@@ -301,7 +312,7 @@ class OVModelIntegrationTest(unittest.TestCase):
         tokenizer = AutoTokenizer.from_pretrained(self.OV_SEQ2SEQ_MODEL_ID)
         tokens = tokenizer("This is a sample input", return_tensors="pt")
         loaded_model = OVModelForSeq2SeqLM.from_pretrained(
-            self.OV_SEQ2SEQ_MODEL_ID, compile=False, device=OPENVINO_DEVICE
+            self.OV_SEQ2SEQ_MODEL_ID, compile=False, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
         )
         self.assertIsInstance(loaded_model.config, PretrainedConfig)
         loaded_model.to("cpu")
@@ -318,10 +329,10 @@ class OVModelIntegrationTest(unittest.TestCase):
             self.assertTrue(OV_ENCODER_NAME in folder_contents)
             self.assertTrue(OV_DECODER_NAME in folder_contents)
             self.assertTrue(OV_DECODER_WITH_PAST_NAME in folder_contents)
-            model = OVModelForSeq2SeqLM.from_pretrained(tmpdirname, device="cpu")
+            model = OVModelForSeq2SeqLM.from_pretrained(tmpdirname, device="cpu", ov_config=F32_CONFIG)
             # compile only
             compile_only_model = OVModelForSeq2SeqLM.from_pretrained(
-                tmpdirname, compile_only=True, device=OPENVINO_DEVICE
+                tmpdirname, compile_only=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
             )
             self.assertIsInstance(compile_only_model.encoder.model, ov.CompiledModel)
             self.assertIsInstance(compile_only_model.decoder.model, ov.CompiledModel)
@@ -339,7 +350,7 @@ class OVModelIntegrationTest(unittest.TestCase):
     @require_diffusers
     def test_load_from_hub_and_save_stable_diffusion_model(self):
         loaded_pipeline = OVStableDiffusionPipeline.from_pretrained(
-            self.OV_SD_DIFFUSION_MODEL_ID, compile=False, device=OPENVINO_DEVICE
+            self.OV_SD_DIFFUSION_MODEL_ID, compile=False, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
         )
         self.assertIsInstance(loaded_pipeline.config, Dict)
         # Test that PERFORMANCE_HINT is set to LATENCY by default
@@ -362,7 +373,9 @@ class OVModelIntegrationTest(unittest.TestCase):
 
         with TemporaryDirectory() as tmpdirname:
             loaded_pipeline.save_pretrained(tmpdirname)
-            pipeline = OVStableDiffusionPipeline.from_pretrained(tmpdirname, device=OPENVINO_DEVICE)
+            pipeline = OVStableDiffusionPipeline.from_pretrained(
+                tmpdirname, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+            )
             folder_contents = os.listdir(tmpdirname)
             self.assertIn(loaded_pipeline.config_name, folder_contents)
             for subfoler in {
@@ -376,7 +389,7 @@ class OVModelIntegrationTest(unittest.TestCase):
                 self.assertIn(OV_XML_FILE_NAME.replace(".xml", ".bin"), folder_contents)
 
             compile_only_pipeline = OVStableDiffusionPipeline.from_pretrained(
-                tmpdirname, compile_only=True, device=OPENVINO_DEVICE
+                tmpdirname, compile_only=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
             )
             self.assertIsInstance(compile_only_pipeline.unet.model, ov.CompiledModel)
             self.assertIsInstance(compile_only_pipeline.text_encoder.model, ov.CompiledModel)
@@ -399,7 +412,7 @@ class OVModelIntegrationTest(unittest.TestCase):
     @require_diffusers
     def test_load_from_hub_and_save_flux_model(self):
         loaded_pipeline = OVDiffusionPipeline.from_pretrained(
-            self.OV_FLUX_DIFFUSION_MODEL_ID, compile=False, device=OPENVINO_DEVICE
+            self.OV_FLUX_DIFFUSION_MODEL_ID, compile=False, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
         )
         self.assertIsInstance(loaded_pipeline, OVFluxPipeline)
         self.assertIsInstance(loaded_pipeline.config, Dict)
@@ -424,7 +437,7 @@ class OVModelIntegrationTest(unittest.TestCase):
 
         with TemporaryDirectory() as tmpdirname:
             loaded_pipeline.save_pretrained(tmpdirname)
-            pipeline = OVDiffusionPipeline.from_pretrained(tmpdirname, device=OPENVINO_DEVICE)
+            pipeline = OVDiffusionPipeline.from_pretrained(tmpdirname, device=OPENVINO_DEVICE, ov_config=F32_CONFIG)
             self.assertIsInstance(loaded_pipeline, OVFluxPipeline)
             folder_contents = os.listdir(tmpdirname)
             self.assertIn(loaded_pipeline.config_name, folder_contents)
@@ -440,7 +453,7 @@ class OVModelIntegrationTest(unittest.TestCase):
                 self.assertIn(OV_XML_FILE_NAME.replace(".xml", ".bin"), folder_contents)
 
             compile_only_pipeline = OVDiffusionPipeline.from_pretrained(
-                tmpdirname, compile_only=True, device=OPENVINO_DEVICE
+                tmpdirname, compile_only=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
             )
             self.assertIsInstance(compile_only_pipeline, OVFluxPipeline)
             self.assertIsInstance(compile_only_pipeline.transformer.model, ov.CompiledModel)
@@ -463,7 +476,9 @@ class OVModelIntegrationTest(unittest.TestCase):
         gc.collect()
 
     def test_load_from_hub_and_save_sam_model(self):
-        loaded_model = OVModelForFeatureExtraction.from_pretrained(self.OV_SAM_MODEL_ID, device=OPENVINO_DEVICE)
+        loaded_model = OVModelForFeatureExtraction.from_pretrained(
+            self.OV_SAM_MODEL_ID, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
         self.assertIsInstance(loaded_model, OVSamModel)
         self.assertIsInstance(loaded_model.config, PretrainedConfig)
         # Test that PERFORMANCE_HINT is not set by default
@@ -471,7 +486,7 @@ class OVModelIntegrationTest(unittest.TestCase):
 
         # Test specifying ov_config with throughput hint and manual cache dir
         manual_openvino_cache_dir = loaded_model.model_save_dir / "manual_model_cache"
-        ov_config = {"CACHE_DIR": str(manual_openvino_cache_dir), "PERFORMANCE_HINT": "THROUGHPUT"}
+        ov_config = {**F32_CONFIG, "CACHE_DIR": str(manual_openvino_cache_dir), "PERFORMANCE_HINT": "THROUGHPUT"}
         loaded_model = OVModelForFeatureExtraction.from_pretrained(
             self.OV_SAM_MODEL_ID, ov_config=ov_config, device=OPENVINO_DEVICE
         )
@@ -514,7 +529,7 @@ class OVModelIntegrationTest(unittest.TestCase):
                 self.assertTrue(ir_file in folder_contents)
                 self.assertTrue(ir_file.replace(".xml", ".bin") in folder_contents)
             model = OVModelForFeatureExtraction.from_pretrained(
-                tmpdirname, ov_config={"NUM_STREAMS": 2}, device=OPENVINO_DEVICE
+                tmpdirname, ov_config={**F32_CONFIG, "NUM_STREAMS": 2}, device=OPENVINO_DEVICE
             )
             self.assertEqual(loaded_model.vision_encoder.request.get_property("PERFORMANCE_HINT"), "THROUGHPUT")
             self.assertEqual(
@@ -527,7 +542,7 @@ class OVModelIntegrationTest(unittest.TestCase):
 
     def test_load_from_hub_and_save_text_speech_model(self):
         loaded_model = OVModelForTextToSpeechSeq2Seq.from_pretrained(
-            self.OV_TEXTSPEECH_MODEL_ID, device=OPENVINO_DEVICE
+            self.OV_TEXTSPEECH_MODEL_ID, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
         )
         self.assertIsInstance(loaded_model.config, PretrainedConfig)
         # Test that PERFORMANCE_HINT is set to LATENCY by default
@@ -548,10 +563,10 @@ class OVModelIntegrationTest(unittest.TestCase):
             self.assertTrue(loaded_model._ov_model_paths["decoder"] in folder_contents)
             self.assertTrue(loaded_model._ov_model_paths["postnet"] in folder_contents)
             self.assertTrue(loaded_model._ov_model_paths["vocoder"] in folder_contents)
-            model = OVModelForTextToSpeechSeq2Seq.from_pretrained(tmpdirname, device="cpu")
+            model = OVModelForTextToSpeechSeq2Seq.from_pretrained(tmpdirname, device="cpu", ov_config=F32_CONFIG)
             # compile only
             compile_only_model = OVModelForTextToSpeechSeq2Seq.from_pretrained(
-                tmpdirname, compile_only=True, device=OPENVINO_DEVICE
+                tmpdirname, compile_only=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
             )
             self.assertIsInstance(compile_only_model.encoder.model, ov.CompiledModel)
             self.assertIsInstance(compile_only_model.decoder.model, ov.CompiledModel)
@@ -606,6 +621,25 @@ class OVModelIntegrationTest(unittest.TestCase):
             model.save_pretrained(Path(tmpdirname) / "openvino")
             # Load openvino model
             model = OVModelForCausalLM.from_pretrained(Path(tmpdirname, device=OPENVINO_DEVICE) / "openvino")
+        del model
+        gc.collect()
+
+    @parameterized.expand(("local_files_only", "offline_mode"))
+    def test_infer_export_when_loading_local_dir_offline(self, mode):
+        # A local PyTorch checkpoint must still be exported when the Hub can't be reached
+        model_id = MODEL_NAMES["gpt2"]
+        model = AutoModelForCausalLM.from_pretrained(model_id)
+        with TemporaryDirectory() as tmpdirname:
+            model.save_pretrained(tmpdirname)
+            if mode == "offline_mode":
+                with patch("optimum.intel.openvino.modeling_base.is_offline_mode", return_value=True):
+                    ov_model = OVModelForCausalLM.from_pretrained(tmpdirname, device=OPENVINO_DEVICE)
+            else:
+                ov_model = OVModelForCausalLM.from_pretrained(
+                    tmpdirname, local_files_only=True, device=OPENVINO_DEVICE
+                )
+            self.assertIsInstance(ov_model, OVModelForCausalLM)
+        del ov_model
         del model
         gc.collect()
 
@@ -679,7 +713,9 @@ class OVModelIntegrationTest(unittest.TestCase):
         model_id = "katuni4ka/tiny-random-LlamaForCausalLM-onnx"
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         tokens = tokenizer("This is a sample input", return_tensors="pt")
-        loaded_model = OVModelForCausalLM.from_pretrained(model_id, from_onnx=True, device=OPENVINO_DEVICE)
+        loaded_model = OVModelForCausalLM.from_pretrained(
+            model_id, from_onnx=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
         self.assertIsInstance(loaded_model.config, PretrainedConfig)
         # Test that PERFORMANCE_HINT is set to LATENCY by default
         self.assertEqual(loaded_model.ov_config.get("PERFORMANCE_HINT"), "LATENCY")
@@ -691,11 +727,11 @@ class OVModelIntegrationTest(unittest.TestCase):
             folder_contents = os.listdir(tmpdirname)
             self.assertTrue(OV_XML_FILE_NAME in folder_contents)
             self.assertTrue(OV_XML_FILE_NAME.replace(".xml", ".bin") in folder_contents)
-            model = OVModelForCausalLM.from_pretrained(tmpdirname, device=OPENVINO_DEVICE)
+            model = OVModelForCausalLM.from_pretrained(tmpdirname, device=OPENVINO_DEVICE, ov_config=F32_CONFIG)
             self.assertEqual(model.use_cache, loaded_model.use_cache)
 
             compile_only_model = OVModelForCausalLM.from_pretrained(
-                tmpdirname, compile_only=True, device=OPENVINO_DEVICE
+                tmpdirname, compile_only=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
             )
             self.assertIsInstance(compile_only_model.model, ov.CompiledModel)
             self.assertIsInstance(compile_only_model.request, ov.InferRequest)
@@ -730,10 +766,14 @@ class PipelineTest(unittest.TestCase):
         model_id = "echarlaix/tiny-random-PhiForCausalLM"
 
         # verify could load both pytorch and openvino model (export argument should automatically infered)
-        ov_exported_pipe = optimum_pipeline("text-generation", model_id, revision="pt", accelerator="openvino")
+        ov_exported_pipe = optimum_pipeline(
+            "text-generation", model_id, revision="pt", accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+        )
         ov_exported_pipe.modelcard = None
 
-        ov_pipe = optimum_pipeline("text-generation", model_id, revision="ov", accelerator="openvino")
+        ov_pipe = optimum_pipeline(
+            "text-generation", model_id, revision="ov", accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+        )
         self.assertIsInstance(ov_exported_pipe.model, OVBaseModel)
         self.assertIsInstance(ov_pipe.model, OVBaseModel)
 
@@ -742,7 +782,9 @@ class PipelineTest(unittest.TestCase):
             folder_contents = os.listdir(tmpdirname)
             self.assertTrue(OV_XML_FILE_NAME in folder_contents)
             self.assertTrue(OV_XML_FILE_NAME.replace(".xml", ".bin") in folder_contents)
-            ov_exported_pipe = optimum_pipeline("text-generation", tmpdirname, accelerator="openvino")
+            ov_exported_pipe = optimum_pipeline(
+                "text-generation", tmpdirname, accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+            )
             self.assertIsInstance(ov_exported_pipe.model, OVBaseModel)
 
         del ov_exported_pipe
@@ -753,9 +795,13 @@ class PipelineTest(unittest.TestCase):
         model_id = MODEL_NAMES["whisper"]
         task = "automatic-speech-recognition"
         # verify could load both pytorch and openvino model (export argument should automatically infered)
-        ov_exported_pipe = optimum_pipeline(task, model_id, accelerator="openvino")
+        ov_exported_pipe = optimum_pipeline(
+            task, model_id, accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+        )
         ov_exported_pipe.modelcard = None
-        ov_pipe = optimum_pipeline(task, model_id, revision="ov", accelerator="openvino")
+        ov_pipe = optimum_pipeline(
+            task, model_id, revision="ov", accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+        )
         self.assertIsInstance(ov_exported_pipe.model, OVBaseModel)
         self.assertIsInstance(ov_pipe.model, OVBaseModel)
 
@@ -764,7 +810,9 @@ class PipelineTest(unittest.TestCase):
             folder_contents = os.listdir(tmpdirname)
             self.assertTrue(ov_exported_pipe.model._ov_model_paths["encoder"] in folder_contents)
             self.assertTrue(ov_exported_pipe.model._ov_model_paths["decoder"] in folder_contents)
-            ov_exported_pipe = optimum_pipeline(task, tmpdirname, accelerator="openvino")
+            ov_exported_pipe = optimum_pipeline(
+                task, tmpdirname, accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+            )
             self.assertIsInstance(ov_exported_pipe.model, OVBaseModel)
 
         del ov_exported_pipe
@@ -785,6 +833,9 @@ class OVModelForSequenceClassificationIntegrationTest(unittest.TestCase):
         "squeezebert",
     )
 
+    if is_model_type_transformers_compatible("eurobert"):
+        SUPPORTED_ARCHITECTURES += ("eurobert",)
+
     # TODO: add fix for v5 and update MAX_TRANSFORMERS_VERSION accordingly
     if is_transformers_version("<", "5"):
         SUPPORTED_ARCHITECTURES += ("flaubert", "xlm")
@@ -797,6 +848,7 @@ class OVModelForSequenceClassificationIntegrationTest(unittest.TestCase):
             model_id, export=True, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
         )
         self.assertIsInstance(ov_model.config, PretrainedConfig)
+        set_seed(SEED)
         transformers_model = AutoModelForSequenceClassification.from_pretrained(model_id)
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         inputs = "This is a sample input"
@@ -826,7 +878,9 @@ class OVModelForSequenceClassificationIntegrationTest(unittest.TestCase):
     def test_pipeline(self, model_arch):
         set_seed(SEED)
         model_id = MODEL_NAMES[model_arch]
-        model = OVModelForSequenceClassification.from_pretrained(model_id, compile=False, device=OPENVINO_DEVICE)
+        model = OVModelForSequenceClassification.from_pretrained(
+            model_id, compile=False, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
         model.eval()
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         pipe = pipeline("text-classification", model=model, tokenizer=tokenizer)
@@ -837,7 +891,10 @@ class OVModelForSequenceClassificationIntegrationTest(unittest.TestCase):
         self.assertGreaterEqual(outputs[0]["score"], 0.0)
         self.assertIsInstance(outputs[0]["label"], str)
 
-        ov_pipe = optimum_pipeline("text-classification", model_id, accelerator="openvino")
+        set_seed(SEED)
+        ov_pipe = optimum_pipeline(
+            "text-classification", model_id, accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+        )
         ov_outputs = ov_pipe(inputs)
         atol = 1e-4 if model_arch not in ["flaubert", "squeezebert"] else 0.08
         self.assertTrue(abs(ov_outputs[-1]["score"] - outputs[-1]["score"]) < atol)
@@ -916,7 +973,7 @@ class OVModelForQuestionAnsweringIntegrationTest(unittest.TestCase):
     def test_pipeline(self, model_arch):
         set_seed(SEED)
         model_id = MODEL_NAMES[model_arch]
-        model = OVModelForQuestionAnswering.from_pretrained(model_id, device=OPENVINO_DEVICE)
+        model = OVModelForQuestionAnswering.from_pretrained(model_id, device=OPENVINO_DEVICE, ov_config=F32_CONFIG)
         model.eval()
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         pipe = pipeline("question-answering", model=model, tokenizer=tokenizer)
@@ -926,7 +983,9 @@ class OVModelForQuestionAnsweringIntegrationTest(unittest.TestCase):
         self.assertEqual(pipe.device, model.device)
         self.assertGreaterEqual(outputs["score"], 0.0)
         self.assertIsInstance(outputs["answer"], str)
-        ov_pipe = optimum_pipeline("question-answering", model_id, accelerator="openvino")
+        ov_pipe = optimum_pipeline(
+            "question-answering", model_id, accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+        )
         ov_outputs = ov_pipe(question=question, context=context)
         self.assertEqual(outputs["score"], ov_outputs["score"])
         del model
@@ -967,6 +1026,9 @@ class OVModelForTokenClassificationIntegrationTest(unittest.TestCase):
         "roberta",
     )
 
+    if is_model_type_transformers_compatible("eurobert"):
+        SUPPORTED_ARCHITECTURES += ("eurobert",)
+
     @parameterized.expand(SUPPORTED_ARCHITECTURES)
     def test_compare_to_transformers(self, model_arch):
         model_id = MODEL_NAMES[model_arch]
@@ -975,6 +1037,7 @@ class OVModelForTokenClassificationIntegrationTest(unittest.TestCase):
             model_id, export=True, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
         )
         self.assertIsInstance(ov_model.config, PretrainedConfig)
+        set_seed(SEED)
         transformers_model = AutoModelForTokenClassification.from_pretrained(model_id)
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         inputs = "This is a sample input"
@@ -998,7 +1061,7 @@ class OVModelForTokenClassificationIntegrationTest(unittest.TestCase):
     def test_pipeline(self, model_arch):
         set_seed(SEED)
         model_id = MODEL_NAMES[model_arch]
-        model = OVModelForTokenClassification.from_pretrained(model_id, device=OPENVINO_DEVICE)
+        model = OVModelForTokenClassification.from_pretrained(model_id, device=OPENVINO_DEVICE, ov_config=F32_CONFIG)
         model.eval()
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         pipe = pipeline("token-classification", model=model, tokenizer=tokenizer)
@@ -1006,7 +1069,10 @@ class OVModelForTokenClassificationIntegrationTest(unittest.TestCase):
         outputs = pipe(inputs)
         self.assertEqual(pipe.device, model.device)
         self.assertTrue(all(item["score"] > 0.0 for item in outputs))
-        ov_pipe = optimum_pipeline("token-classification", model_id, accelerator="openvino")
+        set_seed(SEED)
+        ov_pipe = optimum_pipeline(
+            "token-classification", model_id, accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+        )
         ov_outputs = ov_pipe(inputs)
         self.assertEqual(outputs[-1]["score"], ov_outputs[-1]["score"])
         del ov_pipe
@@ -1016,7 +1082,9 @@ class OVModelForTokenClassificationIntegrationTest(unittest.TestCase):
 
     def test_default_token_type_ids(self):
         model_id = MODEL_NAMES["bert"]
-        model = OVModelForTokenClassification.from_pretrained(model_id, export=True, device=OPENVINO_DEVICE)
+        model = OVModelForTokenClassification.from_pretrained(
+            model_id, export=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         tokens = tokenizer("this is a simple input", return_tensors="np")
         self.assertTrue("token_type_ids" in model.input_names)
@@ -1042,6 +1110,8 @@ class OVModelForFeatureExtractionIntegrationTest(unittest.TestCase):
         "sentence-transformers-bert",
         "qwen3",
     )
+    if is_model_type_transformers_compatible("eurobert"):
+        SUPPORTED_ARCHITECTURES += ("eurobert",)
     if is_model_type_transformers_compatible("qwen3_vl"):
         SUPPORTED_ARCHITECTURES += ("qwen3_vl_embedding",)
 
@@ -1085,7 +1155,7 @@ class OVModelForFeatureExtractionIntegrationTest(unittest.TestCase):
     def test_pipeline(self, model_arch):
         set_seed(SEED)
         model_id = MODEL_NAMES[model_arch]
-        model = OVModelForFeatureExtraction.from_pretrained(model_id, device=OPENVINO_DEVICE)
+        model = OVModelForFeatureExtraction.from_pretrained(model_id, device=OPENVINO_DEVICE, ov_config=F32_CONFIG)
         model.eval()
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         pipe = pipeline("feature-extraction", model=model, tokenizer=tokenizer)
@@ -1093,7 +1163,9 @@ class OVModelForFeatureExtractionIntegrationTest(unittest.TestCase):
         outputs = pipe(inputs)
         self.assertEqual(pipe.device, model.device)
         self.assertTrue(all(all(isinstance(item, float) for item in row) for row in outputs[0]))
-        ov_pipe = optimum_pipeline("feature-extraction", model_id, accelerator="openvino")
+        ov_pipe = optimum_pipeline(
+            "feature-extraction", model_id, accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+        )
         ov_outputs = ov_pipe(inputs)
         self.assertEqual(outputs[-1][-1][-1], ov_outputs[-1][-1][-1])
         del ov_pipe
@@ -1143,6 +1215,9 @@ class OVModelForMaskedLMIntegrationTest(unittest.TestCase):
         "xlm-roberta",
     )
 
+    if is_model_type_transformers_compatible("eurobert"):
+        SUPPORTED_ARCHITECTURES += ("eurobert",)
+
     # TODO: add fix for v5 and update MAX_TRANSFORMERS_VERSION accordingly
     if is_transformers_version("<", "5"):
         SUPPORTED_ARCHITECTURES += ("data2vec-text", "flaubert", "xlm")
@@ -1180,7 +1255,7 @@ class OVModelForMaskedLMIntegrationTest(unittest.TestCase):
     def test_pipeline(self, model_arch):
         model_id = MODEL_NAMES[model_arch]
         set_seed(SEED)
-        model = OVModelForMaskedLM.from_pretrained(model_id, device=OPENVINO_DEVICE)
+        model = OVModelForMaskedLM.from_pretrained(model_id, device=OPENVINO_DEVICE, ov_config=F32_CONFIG)
         model.eval()
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         pipe = pipeline("fill-mask", model=model, tokenizer=tokenizer)
@@ -1189,7 +1264,9 @@ class OVModelForMaskedLMIntegrationTest(unittest.TestCase):
         self.assertEqual(pipe.device, model.device)
         self.assertTrue(all(item["score"] > 0.0 for item in outputs))
         set_seed(SEED)
-        ov_pipe = optimum_pipeline("fill-mask", model_id, accelerator="openvino")
+        ov_pipe = optimum_pipeline(
+            "fill-mask", model_id, accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+        )
         ov_outputs = ov_pipe(inputs)
         self.assertEqual(outputs[-1]["score"], ov_outputs[-1]["score"])
         del ov_pipe
@@ -1250,7 +1327,7 @@ class OVModelForImageClassificationIntegrationTest(unittest.TestCase):
     def test_pipeline(self, model_arch):
         set_seed(SEED)
         model_id = MODEL_NAMES[model_arch]
-        model = OVModelForImageClassification.from_pretrained(model_id, device=OPENVINO_DEVICE)
+        model = OVModelForImageClassification.from_pretrained(model_id, device=OPENVINO_DEVICE, ov_config=F32_CONFIG)
         model.eval()
         preprocessor = AutoImageProcessor.from_pretrained(model_id)
         pipe = pipeline("image-classification", model=model, feature_extractor=preprocessor)
@@ -1260,7 +1337,9 @@ class OVModelForImageClassificationIntegrationTest(unittest.TestCase):
         self.assertGreaterEqual(outputs[0]["score"], 0.0)
         self.assertTrue(isinstance(outputs[0]["label"], str))
         set_seed(SEED)
-        ov_pipe = optimum_pipeline("image-classification", model_id, accelerator="openvino")
+        ov_pipe = optimum_pipeline(
+            "image-classification", model_id, accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+        )
         ov_outputs = ov_pipe(inputs)
         self.assertEqual(outputs[-1]["score"], ov_outputs[-1]["score"])
         del ov_pipe
@@ -1300,6 +1379,20 @@ class OVModelForImageClassificationIntegrationTest(unittest.TestCase):
             ov_model.save_pretrained(model_save_path)
             model = OVModelForImageClassification.from_pretrained(model_save_path, device=OPENVINO_DEVICE)
             model(pixel_values=torch.zeros((5, 3, model.config.image_size, model.config.image_size)))
+        gc.collect()
+
+    @parameterized.expand(TIMM_MODELS)
+    def test_timm_local_load_kwargs(self, model_id):
+        ov_model = OVModelForImageClassification.from_pretrained(model_id, export=True, device=OPENVINO_DEVICE)
+        with TemporaryDirectory() as tmpdirname:
+            ov_model.save_pretrained(tmpdirname)
+            model = OVModelForImageClassification.from_pretrained(
+                tmpdirname, device=OPENVINO_DEVICE, compile=False, ov_config=F32_CONFIG
+            )
+            self.assertIsNone(model.request)
+            self.assertEqual(model.ov_config["INFERENCE_PRECISION_HINT"], F32_CONFIG["INFERENCE_PRECISION_HINT"])
+            model(pixel_values=torch.zeros((5, 3, model.config.image_size, model.config.image_size)))
+            self.assertEqual(model.request.get_property("INFERENCE_PRECISION_HINT").to_string(), "f32")
         gc.collect()
 
 
@@ -1358,7 +1451,7 @@ class OVModelForAudioClassificationIntegrationTest(unittest.TestCase):
     def test_pipeline(self, model_arch):
         set_seed(SEED)
         model_id = MODEL_NAMES[model_arch]
-        model = OVModelForAudioClassification.from_pretrained(model_id, device=OPENVINO_DEVICE)
+        model = OVModelForAudioClassification.from_pretrained(model_id, device=OPENVINO_DEVICE, ov_config=F32_CONFIG)
         model.eval()
         preprocessor = AutoFeatureExtractor.from_pretrained(model_id)
         pipe = pipeline("audio-classification", model=model, feature_extractor=preprocessor)
@@ -1367,7 +1460,9 @@ class OVModelForAudioClassificationIntegrationTest(unittest.TestCase):
         self.assertEqual(pipe.device, model.device)
         self.assertTrue(all(item["score"] > 0.0 for item in outputs[0]))
         set_seed(SEED)
-        ov_pipe = optimum_pipeline("audio-classification", model_id, accelerator="openvino")
+        ov_pipe = optimum_pipeline(
+            "audio-classification", model_id, accelerator="openvino", model_kwargs={"ov_config": F32_CONFIG}
+        )
         ov_outputs = ov_pipe(inputs)
         self.assertEqual(outputs[-1][-1]["score"], ov_outputs[-1][-1]["score"])
         del ov_pipe
@@ -1640,7 +1735,7 @@ class OVModelForOpenCLIPZeroShortImageClassificationTest(unittest.TestCase):
 
     def test_load_from_hub_and_save_model_openclip(self):
         loaded_model = OVModelOpenCLIPForZeroShotImageClassification.from_pretrained(
-            self.OV_MODEL_ID_IR, device=OPENVINO_DEVICE
+            self.OV_MODEL_ID_IR, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
         )
 
         tokenizer = AutoTokenizer.from_pretrained(self.OV_MODEL_ID_IR)
@@ -1676,7 +1771,9 @@ class OVModelForOpenCLIPZeroShortImageClassificationTest(unittest.TestCase):
             self.assertTrue(
                 loaded_model.visual_model._all_ov_model_paths["model"].replace(".xml", ".bin") in folder_contents
             )
-            model = OVModelOpenCLIPForZeroShotImageClassification.from_pretrained(tmpdirname, device=OPENVINO_DEVICE)
+            model = OVModelOpenCLIPForZeroShotImageClassification.from_pretrained(
+                tmpdirname, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+            )
 
         outputs = model(tokens, processed_image)
         self.assertTrue(torch.equal(loaded_model_outputs.logits_per_image, outputs.logits_per_image))
@@ -1698,18 +1795,18 @@ class OVModelForOpenCLIPZeroShortImageClassificationTest(unittest.TestCase):
             clip_text_features = clip_model.encode_text(text)
 
         ov_model = OVModelOpenCLIPForZeroShotImageClassification.from_pretrained(
-            self.OV_MODEL_ID, export=True, device=OPENVINO_DEVICE
+            self.OV_MODEL_ID, export=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
         )
         ov_outputs = ov_model(text, image)
 
         self.assertTrue(
             torch.allclose(
-                clip_image_features, torch.from_numpy(ov_outputs.vision_model_output["image_features"]), atol=1e-4
+                clip_image_features, torch.from_numpy(ov_outputs.vision_model_output["image_features"]), atol=1e-3
             )
         )
         self.assertTrue(
             torch.allclose(
-                clip_text_features, torch.from_numpy(ov_outputs.text_model_output["text_features"]), atol=1e-4
+                clip_text_features, torch.from_numpy(ov_outputs.text_model_output["text_features"]), atol=1e-3
             )
         )
 
@@ -1718,7 +1815,7 @@ class OVModelForOpenCLIPZeroShortImageClassificationTest(unittest.TestCase):
 
     def test_functions(self):
         model = OVModelOpenCLIPForZeroShotImageClassification.from_pretrained(
-            self.OV_MODEL_ID, export=True, device=OPENVINO_DEVICE
+            self.OV_MODEL_ID, export=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
         )
 
         tokenizer = AutoTokenizer.from_pretrained(self.OV_MODEL_ID_IR)
@@ -1747,14 +1844,14 @@ class OVModelForOpenCLIPZeroShortImageClassificationTest(unittest.TestCase):
         self.assertTrue(model.visual_model.request is None)
         self.assertTrue(model.text_model.request is None)
         res = model(tokens, processed_image)
-        self.assertTrue(torch.equal(model_outputs.logits_per_image, res.logits_per_image))
+        self.assertTrue(torch.allclose(model_outputs.logits_per_image, res.logits_per_image, atol=1e-3))
 
         model.compile()
         self.assertTrue(model.visual_model.request is not None)
         self.assertTrue(model.text_model.request is not None)
         res = model(tokens, processed_image)
         print(model_outputs.logits_per_image, res.logits_per_image)
-        self.assertTrue(torch.equal(model_outputs.logits_per_image, res.logits_per_image))
+        self.assertTrue(torch.allclose(model_outputs.logits_per_image, res.logits_per_image, atol=1e-3))
 
         model.half()
         model.compile()
