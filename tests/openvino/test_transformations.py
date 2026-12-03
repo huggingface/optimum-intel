@@ -560,8 +560,8 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
     },
     "qwen4_exp": {
         # Qwen3.8-Flash-Next is an image-text-to-text model; the checked transformations are in its hybrid
-        # language model: Gated DeltaNet layers (recurrent cell Loop), Qwen Sparse Attention layers (decomposed
-        # QSAPrepare -> SparseAttentionIndexer -> SparseAttention), MoE and RMS norms
+        # language model: Gated DeltaNet layers (recurrent cell Loop), Qwen Sparse Attention (QSA) layers (QSAPrepare ->
+        # SparseAttentionIndexer -> SparseAttention), MoE and RMS norms
         "model_class": "OVModelForVisualCausalLM",
         "convert": [
             "SDPAFusion",
@@ -575,6 +575,11 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
         "compile": [
             "GatedDeltaNetFusion",
             "FuseGDNLoop",
+            # QSA: RMS norm and RoPE of the index query, then QSAPrepare + SparseAttentionIndexer into one operation, and
+            # the key / value cache into SparseAttention
+            "FuseQSAIndexerQuery",
+            "FuseQSAIndexer",
+            "SparseAttentionKVCacheFusion",
             "SDPASubgraphFusion",
             "RMSFusion",
             "RoPEFusionGPTNEOX",
