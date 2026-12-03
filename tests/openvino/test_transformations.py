@@ -577,6 +577,10 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
             "FuseQSAIndexerQuery",
             "FuseQSAIndexer",
             "SparseAttentionKVCacheFusion",
+            # hyper-connection fusions
+            "GatedResidualReadFusion",
+            "GatedResidualWriteSinkReshape",
+            "GatedResidualFusion",
             "SDPASubgraphFusion",
             "RMSFusion",
             "RoPEFusionGPTNEOX",
