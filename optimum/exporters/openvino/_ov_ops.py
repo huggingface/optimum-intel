@@ -276,15 +276,14 @@ def convert_recurrent_selective_ssm_cell(context):
 # ----------------------------------------------------------------------------------------------------------------------
 # Qwen Sparse Attention (QSA) and n-gram hashing operations.
 #
-# The torch.nn.Module classes below are analogues of the OpenVINO operations QSAPrepare-17, SparseAttentionIndexer-17 and
+# The torch.nn.Module classes below stand for the OpenVINO operations QSAPrepare-17, SparseAttentionIndexer-17 and
 # SparseAttention-17 (docs/articles_en/documentation/openvino-ir-format/operation-sets/operation-specs/sequence in the
 # OpenVINO repository). Each module:
 #   * keeps the operation attributes as Python attributes,
-#   * implements the reference semantics of the operation in `forward` (used while the model is traced),
+#   * returns a placeholder of the right shape and type from `forward` (only called while the model is traced),
 #   * provides `openvino_extensions()` that returns the `ModuleExtension` replacing the module by a single operation
 #     in the traced graph and the `ConversionExtension` that converts this operation with the attributes of the
-#     module instance: into the public operation of `openvino.opset17` if the installed OpenVINO has it, otherwise
-#     into its decomposition into regular operations.
+#     module instance into the public operation of `openvino.opset17` (OpenVINO nightly).
 #
 # The OpenVINO PyTorch frontend supports a single output per ModuleExtension, so the operations with several outputs
 # (QSAPrepare, SparseAttentionIndexer) return them packed into one tensor; `unpack()` restores the outputs of the spec
@@ -293,32 +292,22 @@ def convert_recurrent_selective_ssm_cell(context):
 # ----------------------------------------------------------------------------------------------------------------------
 
 
-_I64_MAX = np.iinfo(np.int64).max
-
-
 def _const_i64(value):
     return ops.constant(np.array(value, dtype=np.int64))
 
 
-def _dim(shape, axis: int):
-    # scalar i64 dimension `axis` of the 1D shape tensor `shape`
-    return ops.gather(shape, _const_i64(axis), _const_i64(0))
-
-
-def _vec(*values):
-    # 1D i64 tensor from scalar nodes / python ints
-    return ops.concat(
-        [ops.unsqueeze(v if isinstance(v, ov.Node) else _const_i64(v), _const_i64(0)) for v in values], 0
-    )
-
-
-def _public_op(name: str):
-    """`openvino.opset17.<name>` if the installed OpenVINO has this public operation, None otherwise."""
+def _qsa_op(name: str):
+    """The QSA operation `openvino.opset17.<name>`."""
     try:
         import openvino.opset17 as opset17
-    except ImportError:
-        return None
-    return getattr(opset17, name, None)
+
+        return getattr(opset17, name)
+    except (ImportError, AttributeError):
+        raise RuntimeError(
+            f"Qwen Sparse Attention needs the `{name}` operation of the OpenVINO opset17, which OpenVINO {ov.__version__} "
+            "does not have. Please install OpenVINO nightly: pip install --pre -U openvino openvino-tokenizers "
+            "--extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly"
+        )
 
 
 # outputs of the operations packed by `_pack_outputs`, by the id kept in the rt_info of the packing Concat
@@ -342,7 +331,10 @@ def _pack_outputs(outputs, like):
 
 
 class _OVOperationModule(torch.nn.Module):
-    """Base class of the modules that are replaced by a single OpenVINO operation at conversion."""
+    """
+    Base class of the modules that are replaced by a single OpenVINO operation at conversion. The `forward` of the QSA
+    operations is only called while tracing and returns zeros of the shape and type of the output.
+    """
 
     _OP_TYPE = None
     _instance_counter = itertools.count()
@@ -399,23 +391,9 @@ def _unpack_outputs(selectors, packed, references):
     return [selector(packed, *references) for selector in selectors]
 
 
-def _rotate_half_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    rotary_dim = cos.shape[-1]
-    x_rope, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
-    x1, x2 = x_rope[..., : rotary_dim // 2], x_rope[..., rotary_dim // 2 :]
-    x_rope = x_rope * cos + torch.cat([-x2, x1], dim=-1) * sin
-    return torch.cat([x_rope, x_pass], dim=-1)
-
-
-def _sequence_key_length(key_length, batch_size):
-    # key_length [N] or [1] -> i64 [N]: the number of valid (non-padding) key tokens of every sequence
-    key_length = ops.reshape(ops.convert(key_length, "i64"), _const_i64([-1]), False)
-    return ops.broadcast(key_length, ops.unsqueeze(batch_size, _const_i64(0)))
-
-
 class QSAPrepare(_OVOperationModule):
     """
-    Analogue of the QSAPrepare operation: one block index key per complete block of `key_block_size` raw index keys,
+    The QSAPrepare operation: one block index key per complete block of `key_block_size` raw index keys,
     obtained by mean-pooling (f32), RMS normalization with `k_norm_weight` and rotate-half RoPE at the first token
     of the block. It takes the raw index keys and the RoPE of the new tokens only: the keys of the blocks computed by
     the previous calls come from `past_block_index_keys`, and the raw keys and the RoPE row of the past tokens of the
@@ -472,212 +450,26 @@ class QSAPrepare(_OVOperationModule):
         past_incomplete_raw_keys,
         past_incomplete_rope,
     ):
-        batch_size, seq_len, head_dim = raw_index_keys.shape
-        r = self.key_block_size
-        key_length = key_length.reshape(-1).long().expand(batch_size)
-        past = (key_length - seq_len).clamp(min=0)  # valid tokens of the previous calls
-        current = key_length - past  # valid new tokens, the last rows
-        num_cached = torch.div(past, r, rounding_mode="floor")
-        pending_past = past - num_cached * r  # past tokens of the incomplete block
-        pending = pending_past + current  # tokens not yet in a block key
-        num_new = torch.div(pending, r, rounding_mode="floor")
-        rest = pending - num_new * r
-        num_blocks = int(torch.div(key_length, r, rounding_mode="floor").max())
-        num_tokens = r - 1 + seq_len
-        num_steps = -(-num_tokens // r)
-        offset = (r - 1 + seq_len - current)[:, None]
-
-        # the pending tokens: the incomplete block of the previous calls, then the valid new tokens
-        t = torch.arange(num_steps * r)[None]
-        src = torch.where(t < pending_past[:, None], t, offset + t - pending_past[:, None]).clamp(0, num_tokens - 1)
-        tokens = torch.cat([past_incomplete_raw_keys.to(raw_index_keys.dtype), raw_index_keys], dim=1)
-        gathered = torch.gather(tokens, 1, src[..., None].expand(-1, -1, head_dim))  # [N, J * r, Di]
-        keys = gathered.reshape(batch_size, num_steps, r, head_dim).float().mean(dim=2)
-        if k_norm_weight.numel() > 0:
-            keys = keys * torch.rsqrt(keys.pow(2).mean(-1, keepdim=True) + self.epsilon) * k_norm_weight.float()
-
-        use_rope = rope_cos.numel() > 0
-        if use_rope:
-            rotary_dim = rope_cos.shape[-1]
-            cos_table = torch.cat([past_incomplete_rope[:, None, :rotary_dim], rope_cos.expand(batch_size, -1, -1)], 1)
-            sin_table = torch.cat([past_incomplete_rope[:, None, rotary_dim:], rope_sin.expand(batch_size, -1, -1)], 1)
-
-            def rope_rows(token):  # pending token index [N, K] -> row of the [N, 1 + L, Dr] tables
-                rows = torch.where(
-                    token < pending_past[:, None], 0, 1 + offset - (r - 1) + token - pending_past[:, None]
-                )
-                rows = rows.clamp(0, seq_len)[..., None].expand(-1, -1, rotary_dim)
-                return torch.gather(cos_table.float(), 1, rows), torch.gather(sin_table.float(), 1, rows)
-
-            cos, sin = rope_rows(torch.arange(num_steps)[None] * r)
-            keys = _rotate_half_rope(keys, cos, sin)
-
-        # the cached blocks of every sequence, then the computed ones; one extra column absorbs invalid blocks
-        # (Bp <= B for the states of the previous call; the cut keeps inconsistent dummy inputs traceable)
-        filler = max(num_blocks + 1 - past_block_index_keys.shape[1], 1)
-        output = torch.cat([past_block_index_keys, past_block_index_keys.new_zeros(batch_size, filler, head_dim)], 1)
-        output = output[:, : num_blocks + 1]
-        output = output * (torch.arange(num_blocks + 1) < num_cached[:, None])[..., None]
-        steps = torch.arange(num_steps)[None]
-        targets = torch.where(steps < num_new[:, None], num_cached[:, None] + steps, num_blocks)
-        output = output.scatter(1, targets[..., None].expand(-1, -1, head_dim), keys.to(output.dtype))[:, :num_blocks]
-
-        # the incomplete block after this call
-        slots = torch.arange(r - 1)[None]
-        valid = slots < rest[:, None]
-        idx = (num_new[:, None] * r + slots).clamp(0, num_steps * r - 1)
-        incomplete_raw_keys = torch.gather(gathered, 1, idx[..., None].expand(-1, -1, head_dim))
-        incomplete_raw_keys = incomplete_raw_keys * valid[..., None]
-        if use_rope:
-            cos, sin = rope_rows(num_new[:, None] * r)
-            incomplete_rope = torch.cat([cos, sin], -1)[:, 0] * (rest > 0)[:, None]
-        else:
-            incomplete_rope = raw_index_keys.new_zeros(batch_size, 0)
-        dtype = raw_index_keys.dtype
-        return torch.cat(
-            [incomplete_raw_keys.flatten().to(dtype), incomplete_rope.flatten().to(dtype), output.flatten().to(dtype)]
-        )
+        batch_size, _, head_dim = raw_index_keys.shape
+        rope_size = 2 * rope_cos.shape[-1] if rope_cos.numel() > 0 else 0
+        num_blocks = int(key_length.max()) // self.key_block_size
+        num_rows = self.key_block_size - 1 + num_blocks
+        return raw_index_keys.new_zeros(batch_size * (num_rows * head_dim + rope_size))
 
     def _conversion_attributes(self):
         return {"key_block_size": self.key_block_size, "epsilon": self.epsilon}
 
     @staticmethod
     def _convert(context, key_block_size, epsilon):
-        raw_index_keys = context.get_input(0)
-        qsa_prepare = _public_op("qsa_prepare")
-        if qsa_prepare is not None:
-            node = qsa_prepare(
-                *[context.get_input(i) for i in range(8)], key_block_size=key_block_size, epsilon=epsilon
-            )
-            return [_pack_outputs([node.output(1), node.output(2), node.output(0)], raw_index_keys)]
-        return [_pack_outputs(QSAPrepare._decompose(context, key_block_size, epsilon), raw_index_keys)]
-
-    @staticmethod
-    def _decompose(context, key_block_size, epsilon):
-        raw_index_keys = context.get_input(0)
-        past_block_index_keys = context.get_input(1)
-        rope_cos = context.get_input(3)
-        rope_sin = context.get_input(4)
-        k_norm_weight = context.get_input(5)
-        past_incomplete_raw_keys = context.get_input(6)
-        past_incomplete_rope = context.get_input(7)
-
-        r = key_block_size
-        ratio = _const_i64(r)
-        zero, one, last_axis, slice_axis = _const_i64(0), _const_i64(1), _const_i64(-1), _const_i64([-1])
-        raw_shape = ops.shape_of(raw_index_keys, "i64")
-        batch_size, seq_len, head_dim = _dim(raw_shape, 0), _dim(raw_shape, 1), _dim(raw_shape, 2)
-        key_length = _sequence_key_length(context.get_input(2), batch_size)
-        num_past_blocks = _dim(ops.shape_of(past_block_index_keys, "i64"), 1)
-
-        # all values are below 2^24 and non-negative, so the integer divisions are exact on every device
-        past = ops.maximum(ops.subtract(key_length, seq_len), zero)  # [N] valid tokens of the previous calls
-        current = ops.subtract(key_length, past)  # [N] valid new tokens, the last rows
-        num_cached = ops.divide(past, ratio)
-        pending_past = ops.subtract(past, ops.multiply(num_cached, ratio))  # past tokens of the incomplete block
-        pending = ops.add(pending_past, current)
-        num_new = ops.divide(pending, ratio)
-        rest = ops.subtract(pending, ops.multiply(num_new, ratio))
-        num_blocks = ops.reduce_max(ops.divide(key_length, ratio), zero, False)  # B
-        num_tokens = ops.add(seq_len, _const_i64(r - 1))  # M
-        num_steps = ops.divide(ops.add(num_tokens, _const_i64(r - 1)), ratio)  # J >= 1
-        offset = ops.unsqueeze(ops.subtract(num_tokens, current), one)  # [N, 1]: row of the first valid new token
-        pending_past_col = ops.unsqueeze(pending_past, one)
-
-        def source_rows(token, base, last):
-            # pending token index -> row of a table holding the past entries at `0 ..` and the new ones from `base`
-            rows = ops.select(
-                ops.less(token, pending_past_col), token, ops.add(ops.subtract(token, pending_past_col), base)
-            )
-            return ops.minimum(ops.maximum(rows, zero), last)
-
-        # 1. gather the pending tokens: the incomplete block of the previous calls, then the valid new tokens
-        tokens = ops.concat([ops.convert_like(past_incomplete_raw_keys, raw_index_keys), raw_index_keys], 1)
-        t = ops.unsqueeze(ops.range(zero, ops.multiply(num_steps, ratio), one, "i64"), zero)  # [1, J * r]
-        src = source_rows(t, offset, ops.subtract(num_tokens, one))
-        gathered = ops.gather(tokens, src, one, 1)  # [N, J * r, Di]
-
-        # 2. mean-pool and RMS-normalize every block that can be completed
-        keys = ops.reshape(gathered, _vec(batch_size, num_steps, r, head_dim), False)
-        keys = ops.reduce_mean(ops.convert(keys, "f32"), _const_i64(2), False)  # [N, J, Di]
-        if k_norm_weight.get_partial_shape().is_dynamic or k_norm_weight.get_partial_shape().to_shape()[0] > 0:
-            mean_square = ops.reduce_mean(ops.multiply(keys, keys), last_axis, True)
-            inv_rms = ops.divide(
-                ops.constant(np.float32(1.0)), ops.sqrt(ops.add(mean_square, ops.constant(np.float32(epsilon))))
-            )
-            keys = ops.multiply(ops.multiply(keys, inv_rms), ops.convert(k_norm_weight, "f32"))
-
-        # 3. rotate-half RoPE at the first token of every block: a past one from past_incomplete_rope
-        use_rope = rope_cos.get_partial_shape().is_dynamic or 0 not in rope_cos.get_partial_shape().to_shape()
-        if use_rope:
-            rotary_dim = _dim(ops.shape_of(rope_cos, "i64"), 2)
-            rotary_dim_1d = ops.unsqueeze(rotary_dim, zero)
-            past_rope = ops.unsqueeze(ops.convert(past_incomplete_rope, "f32"), one)  # [N, 1, 2 * Dr]
-            past_cos = ops.slice(past_rope, _const_i64([0]), rotary_dim_1d, _const_i64([1]), slice_axis)
-            past_sin = ops.slice(past_rope, rotary_dim_1d, _const_i64([_I64_MAX]), _const_i64([1]), slice_axis)
-
-            def table(past_rows, current_rows):  # [N, 1 + L, Dr]
-                current_rows = ops.broadcast(ops.convert(current_rows, "f32"), _vec(batch_size, seq_len, rotary_dim))
-                return ops.concat([past_rows, current_rows], 1)
-
-            cos_table, sin_table = table(past_cos, rope_cos), table(past_sin, rope_sin)
-            rope_offset = ops.subtract(offset, _const_i64(r - 2))  # 1 + row of the first valid new token
-
-            def rope_at(token):
-                rows = source_rows(token, rope_offset, seq_len)
-                return ops.gather(cos_table, rows, one, 1), ops.gather(sin_table, rows, one, 1)
-
-            first = ops.unsqueeze(ops.multiply(ops.range(zero, num_steps, one, "i64"), ratio), zero)  # [1, J]
-            cos, sin = rope_at(first)
-            half_1d = ops.unsqueeze(ops.divide(rotary_dim, _const_i64(2)), zero)
-            x_rope = ops.slice(keys, _const_i64([0]), rotary_dim_1d, _const_i64([1]), slice_axis)
-            x_pass = ops.slice(keys, rotary_dim_1d, _const_i64([_I64_MAX]), _const_i64([1]), slice_axis)
-            x1 = ops.slice(x_rope, _const_i64([0]), half_1d, _const_i64([1]), slice_axis)
-            x2 = ops.slice(x_rope, half_1d, _const_i64([_I64_MAX]), _const_i64([1]), slice_axis)
-            rotated = ops.concat([ops.negative(x2), x1], -1)
-            keys = ops.concat([ops.add(ops.multiply(x_rope, cos), ops.multiply(rotated, sin)), x_pass], -1)
-
-        # 4. the cached blocks of every sequence, then the computed ones; the extra column B absorbs the invalid ones
-        # (Bp <= B for the states of the previous call; the cut keeps any input consistent)
-        zero_value = ops.convert_like(ops.constant(np.float32(0.0)), past_block_index_keys)
-        filler = ops.maximum(ops.subtract(ops.add(num_blocks, one), num_past_blocks), one)
-        output = ops.concat([past_block_index_keys, ops.broadcast(zero_value, _vec(batch_size, filler, head_dim))], 1)
-        output = ops.slice(
-            output, _const_i64([0]), ops.unsqueeze(ops.add(num_blocks, one), zero), _const_i64([1]), _const_i64([1])
+        node = _qsa_op("qsa_prepare")(
+            *[context.get_input(i) for i in range(8)], key_block_size=key_block_size, epsilon=epsilon
         )
-        columns = ops.unsqueeze(ops.range(zero, ops.add(num_blocks, one), one, "i64"), zero)
-        cached = ops.less(columns, ops.unsqueeze(num_cached, one))  # [N, B + 1]
-        output = ops.select(ops.unsqueeze(cached, last_axis), output, zero_value)
-        steps = ops.unsqueeze(ops.range(zero, num_steps, one, "i64"), zero)  # [1, J]
-        targets = ops.select(
-            ops.less(steps, ops.unsqueeze(num_new, one)), ops.add(ops.unsqueeze(num_cached, one), steps), num_blocks
-        )
-        targets = ops.broadcast(ops.unsqueeze(targets, last_axis), _vec(batch_size, num_steps, head_dim))
-        output = ops.scatter_elements_update(output, targets, ops.convert_like(keys, output), 1)
-        output = ops.slice(output, _const_i64([0]), ops.unsqueeze(num_blocks, zero), _const_i64([1]), _const_i64([1]))
-
-        # 5. the incomplete block after this call
-        slots = ops.unsqueeze(ops.range(zero, _const_i64(r - 1), one, "i64"), zero)  # [1, r - 1]
-        valid = ops.less(slots, ops.unsqueeze(rest, one))  # [N, r - 1]
-        idx = ops.add(ops.unsqueeze(ops.multiply(num_new, ratio), one), slots)
-        idx = ops.minimum(idx, ops.subtract(ops.multiply(num_steps, ratio), one))
-        incomplete_raw_keys = ops.gather(gathered, idx, one, 1)  # [N, r - 1, Di]
-        incomplete_raw_keys = ops.select(
-            ops.unsqueeze(valid, last_axis), incomplete_raw_keys, ops.convert_like(zero_value, raw_index_keys)
-        )
-        if use_rope:
-            cos, sin = rope_at(ops.unsqueeze(ops.multiply(num_new, ratio), one))  # [N, 1, Dr]
-            incomplete_rope = ops.squeeze(ops.concat([cos, sin], -1), one)  # [N, 2 * Dr]
-            has_rest = ops.unsqueeze(ops.greater(rest, zero), one)
-            incomplete_rope = ops.select(has_rest, incomplete_rope, ops.constant(np.float32(0.0)))
-        else:
-            incomplete_rope = ops.broadcast(ops.constant(np.float32(0.0)), _vec(batch_size, 0))
-        return [incomplete_raw_keys, incomplete_rope, output]
+        return [_pack_outputs([node.output(1), node.output(2), node.output(0)], context.get_input(0))]
 
 
 class SparseAttentionIndexer(_OVOperationModule):
     """
-    Analogue of the SparseAttentionIndexer operation: for every query token at the position `p = key_length[n] - L + l` of its
+    The SparseAttentionIndexer operation: for every query token at the position `p = key_length[n] - L + l` of its
     sequence scores the `(p + 1) // key_block_size` complete key blocks of the sequence with
     `sum_h w[h] * ReLU(q[h] . k)` over the index query heads of every selection head and selects the
     `token_budget // key_block_size` best ones (stable top-k: equal scores -> smaller block index first). A padding
@@ -716,31 +508,9 @@ class SparseAttentionIndexer(_OVOperationModule):
         return block_indices, block_count
 
     def forward(self, index_query, block_index_keys, key_length, index_weights=None):
-        batch_size, num_index_heads, query_length, _ = index_query.shape
-        num_blocks = block_index_keys.shape[1]
-        key_length = torch.as_tensor(key_length).reshape(-1).long().expand(batch_size)
-        num_selection_heads, block_topk = self.num_selection_heads, self.block_topk
-
-        scores = torch.relu(torch.matmul(index_query.float(), block_index_keys.float().unsqueeze(1).transpose(-1, -2)))
-        if index_weights is not None:
-            scores = scores * index_weights.float().permute(0, 2, 1).unsqueeze(-1)
-        group_size = num_index_heads // num_selection_heads
-        scores = scores.reshape(batch_size, num_selection_heads, group_size, query_length, num_blocks).sum(dim=2)
-
-        positions = key_length[:, None] - query_length + torch.arange(query_length)  # [N, L]
-        num_visible_blocks = torch.clamp(torch.div(positions + 1, self.key_block_size, rounding_mode="floor"), min=0)
-        visible = torch.arange(num_blocks) < num_visible_blocks[..., None]  # [N, L, B]
-        scores = scores.masked_fill(~visible[:, None], float("-inf"))
-
-        # stable top-k: descending score, equal scores -> smaller block index first
-        order = torch.sort(scores, dim=-1, descending=True, stable=True).indices[..., :block_topk]
-        block_indices = torch.full((batch_size, num_selection_heads, query_length, block_topk), -1, dtype=torch.long)
-        block_indices[..., : order.shape[-1]] = order
-        block_count = torch.clamp(num_visible_blocks, max=block_topk)  # [N, L]
-        invalid = torch.arange(block_topk) >= block_count[..., None]  # [N, L, KB]
-        block_indices = block_indices.masked_fill(invalid[:, None], -1)
-        block_count = block_count[:, None, :].expand(-1, num_selection_heads, -1)
-        return torch.cat([block_indices.flatten(), block_count.flatten()]).to(torch.int32)
+        batch_size, _, query_length, _ = index_query.shape
+        size = batch_size * self.num_selection_heads * query_length * (self.block_topk + 1)
+        return torch.zeros(size, dtype=torch.int32)
 
     def _conversion_attributes(self):
         return {
@@ -751,86 +521,19 @@ class SparseAttentionIndexer(_OVOperationModule):
 
     @staticmethod
     def _convert(context, key_block_size, token_budget, num_selection_heads):
-        sparse_attention_indexer = _public_op("sparse_attention_indexer")
-        if sparse_attention_indexer is not None:
-            inputs = [context.get_input(i) for i in range(context.get_input_size())]
-            node = sparse_attention_indexer(
-                *inputs,
-                key_block_size=key_block_size,
-                token_budget=token_budget,
-                num_selection_heads=num_selection_heads,
-            )
-            return [_pack_outputs([node.output(0), node.output(1)], node.output(0))]
-        block_indices, block_count = SparseAttentionIndexer._decompose(
-            context, key_block_size, token_budget, num_selection_heads
+        inputs = [context.get_input(i) for i in range(context.get_input_size())]
+        node = _qsa_op("sparse_attention_indexer")(
+            *inputs,
+            key_block_size=key_block_size,
+            token_budget=token_budget,
+            num_selection_heads=num_selection_heads,
         )
-        return [_pack_outputs([block_indices, block_count], block_indices)]
-
-    @staticmethod
-    def _decompose(context, key_block_size, token_budget, num_selection_heads):
-        index_query = context.get_input(0)
-        block_index_keys = context.get_input(1)
-        index_weights = context.get_input(3) if context.get_input_size() > 3 else None
-        block_topk = token_budget // key_block_size
-        zero, one = _const_i64(0), _const_i64(1)
-
-        query_shape = ops.shape_of(index_query, "i64")
-        batch_size = _dim(query_shape, 0)
-        num_index_heads = _dim(query_shape, 1)
-        query_length = _dim(query_shape, 2)
-        num_blocks = _dim(ops.shape_of(block_index_keys, "i64"), 1)
-        key_length = _sequence_key_length(context.get_input(2), batch_size)  # [N]
-
-        # One extra never-visible all-zero block key keeps every intermediate tensor non-empty when there is no
-        # complete block yet (S < key_block_size).
-        keys = ops.convert(block_index_keys, "f32")
-        head_dim = _dim(ops.shape_of(block_index_keys, "i64"), 2)
-        keys = ops.concat([keys, ops.broadcast(ops.constant(np.float32(0.0)), _vec(batch_size, 1, head_dim))], 1)
-
-        # scores [N, Hi, L, B + 1] = ReLU(q . k) (* w), summed within every selection head -> [N, Hs, L, B + 1]
-        scores = ops.relu(ops.matmul(ops.convert(index_query, "f32"), ops.unsqueeze(keys, one), False, True))
-        if index_weights is not None:
-            weights = ops.unsqueeze(
-                ops.transpose(ops.convert(index_weights, "f32"), _const_i64([0, 2, 1])), _const_i64(-1)
-            )
-            scores = ops.multiply(scores, weights)
-        group_size = ops.divide(num_index_heads, _const_i64(num_selection_heads))
-        scores_shape = _vec(batch_size, num_selection_heads, group_size, query_length, ops.add(num_blocks, one))
-        scores = ops.reduce_sum(ops.reshape(scores, scores_shape, False), _const_i64(2), False)
-        neg_inf = ops.constant(np.float32(-np.inf))
-
-        # blocks visible to the query at the position p = key_length[n] - L + l of its sequence:
-        # b < (p + 1) // key_block_size; a padding query (p < 0) sees no block
-        ratio = _const_i64(key_block_size)
-        offsets = ops.range(zero, query_length, one, "i64")
-        positions = ops.add(ops.unsqueeze(ops.subtract(key_length, query_length), one), offsets)  # [N, L]
-        # (p + 1 <= 0 only for padding queries: 0 with floor and truncating division alike)
-        num_visible_blocks = ops.maximum(ops.divide(ops.add(positions, one), ratio), zero)
-        block_ids = ops.range(zero, ops.add(num_blocks, one), one, "i64")  # [B + 1]
-        visible = ops.less(block_ids, ops.unsqueeze(num_visible_blocks, _const_i64(-1)))  # [N, L, B + 1]
-        scores = ops.select(ops.unsqueeze(visible, one), scores, neg_inf)
-
-        # stable top-k: equal scores -> smaller block index first
-        k = ops.minimum(_const_i64(block_topk), ops.add(num_blocks, one))
-        block_indices = ops.topk(scores, k, -1, "max", "value", "i32", stable=True).output(1)
-        pads_end = _vec(0, 0, 0, ops.subtract(_const_i64(block_topk), k))
-        minus_one = ops.constant(np.array(-1, dtype=np.int32))
-        block_indices = ops.pad(block_indices, _const_i64([0, 0, 0, 0]), pads_end, "constant", minus_one)
-
-        # block_count = min(token_budget / key_block_size, (p + 1) // key_block_size); the rest of a row is -1
-        block_count = ops.minimum(num_visible_blocks, _const_i64(block_topk))  # [N, L]
-        slots = ops.range(zero, _const_i64(block_topk), one, "i64")
-        valid = ops.less(slots, ops.unsqueeze(block_count, _const_i64(-1)))  # [N, L, KB]
-        block_indices = ops.select(ops.unsqueeze(valid, one), block_indices, minus_one)
-        block_count = ops.broadcast(
-            ops.convert(ops.unsqueeze(block_count, one), "i32"), _vec(batch_size, num_selection_heads, query_length)
-        )
-        return block_indices, block_count
+        return [_pack_outputs([node.output(0), node.output(1)], node.output(0))]
 
 
 class SparseAttention(_OVOperationModule):
     """
-    Analogue of the SparseAttention operation: attention of every query token over the tokens of the key
+    The SparseAttention operation: attention of every query token over the tokens of the key
     blocks selected for it (`block_indices` / `block_count` of its row `l // query_block_size`) and, in the causal
     mode, over the incomplete block that contains it.
 
@@ -852,47 +555,7 @@ class SparseAttention(_OVOperationModule):
         self.causal = causal
 
     def forward(self, query, key, value, block_indices, block_count, key_length=None, scale=None):
-        batch_size, num_heads, query_length, head_dim = query.shape
-        num_kv_heads, num_positions = key.shape[1], key.shape[2]
-        num_selection_heads, block_topk = block_indices.shape[1], block_indices.shape[-1]
-        ratio = self.key_block_size
-        key_length = num_positions if key_length is None else key_length
-        key_length = torch.as_tensor(key_length).reshape(-1).long().expand(batch_size)
-        padding = num_positions - key_length  # [N]
-        rows = torch.arange(query_length) // self.query_block_size
-        block_indices, block_count = block_indices[:, :, rows].long(), block_count[:, :, rows].long()
-
-        # block mask [N, Hs, L, ceil(S / r) + 2]: invalid slots -> column nB, padding keys -> column nB + 1 (never set)
-        num_key_blocks = (num_positions + ratio - 1) // ratio
-        valid = torch.arange(block_topk) < block_count.unsqueeze(-1)
-        block_indices = torch.where(valid, block_indices, num_key_blocks)
-        block_mask = torch.zeros((batch_size, num_selection_heads, query_length, num_key_blocks + 2), dtype=torch.bool)
-        block_mask = block_mask.scatter(-1, block_indices, torch.ones_like(block_indices, dtype=torch.bool))
-        # the block of every key position within its sequence
-        sequence_positions = torch.arange(num_positions) - padding[:, None]  # [N, S]
-        key_blocks = torch.where(sequence_positions >= 0, sequence_positions // ratio, num_key_blocks + 1)
-        mask = torch.gather(
-            block_mask, 3, key_blocks[:, None, None, :].expand(-1, num_selection_heads, query_length, -1)
-        )
-        if self.causal:
-            positions = key_length[:, None] - query_length + torch.arange(query_length)  # [N, L]
-            tail_begin = torch.div(positions + 1, ratio, rounding_mode="floor") * ratio
-            tail = (
-                (sequence_positions[:, None, :] >= tail_begin[..., None])
-                & (sequence_positions[:, None, :] <= positions[..., None])
-                & (sequence_positions[:, None, :] >= 0)
-            )  # [N, L, S]
-            mask = mask | tail[:, None]
-        mask = mask.repeat_interleave(num_heads // num_selection_heads, dim=1)
-
-        key = key.repeat_interleave(num_heads // num_kv_heads, dim=1).float()
-        value = value.repeat_interleave(num_heads // num_kv_heads, dim=1).float()
-        scale = 1.0 / head_dim**0.5 if scale is None else float(scale)
-        attn = torch.matmul(query.float(), key.transpose(-1, -2)) * scale
-        attn = torch.softmax(attn.masked_fill(~mask, float("-inf")), dim=-1).nan_to_num(0.0)
-        output = torch.matmul(attn, value)
-        output = torch.where(mask.any(dim=-1, keepdim=True), output, torch.zeros_like(output))
-        return output.to(query.dtype)
+        return query.new_zeros(*query.shape[:-1], value.shape[-1])
 
     def _conversion_attributes(self):
         return {
@@ -903,97 +566,11 @@ class SparseAttention(_OVOperationModule):
 
     @staticmethod
     def _convert(context, key_block_size, query_block_size, causal):
-        sparse_attention = _public_op("sparse_attention")
-        if sparse_attention is not None:
-            inputs = [context.get_input(i) for i in range(context.get_input_size())]
-            node = sparse_attention(
-                *inputs, key_block_size=key_block_size, query_block_size=query_block_size, causal=causal
-            )
-            return [node.output(0)]
-        query = context.get_input(0)
-        key = context.get_input(1)
-        value = context.get_input(2)
-        block_indices = context.get_input(3)
-        block_count = context.get_input(4)
-        key_length = context.get_input(5) if context.get_input_size() > 5 else None
-        scale = context.get_input(6) if context.get_input_size() > 6 else None
-
-        query_shape = ops.shape_of(query, "i64")
-        batch_size, num_heads, query_length = _dim(query_shape, 0), _dim(query_shape, 1), _dim(query_shape, 2)
-        key_shape = ops.shape_of(key, "i64")
-        num_kv_heads, num_positions, key_head_dim = _dim(key_shape, 1), _dim(key_shape, 2), _dim(key_shape, 3)
-        value_head_dim = _dim(ops.shape_of(value, "i64"), 3)
-        index_shape = ops.shape_of(block_indices, "i64")
-        num_selection_heads, block_topk = _dim(index_shape, 1), _dim(index_shape, 3)
-        zero, one = _const_i64(0), _const_i64(1)
-        key_length = _sequence_key_length(num_positions if key_length is None else key_length, batch_size)
-        padding = ops.subtract(num_positions, key_length)  # [N]
-
-        block_indices = ops.convert(block_indices, "i64")
-        block_count = ops.convert(block_count, "i64")
-        if query_block_size != 1:
-            rows = ops.divide(ops.range(zero, query_length, one, "i64"), _const_i64(query_block_size))
-            block_indices = ops.gather(block_indices, rows, _const_i64(2))
-            block_count = ops.gather(block_count, rows, _const_i64(2))
-
-        # block mask [N, Hs, L, ceil(S / r) + 2]: the first block_count entries of every row; the invalid entries ->
-        # column nB, padding keys -> column nB + 1, which is never set
-        ratio = _const_i64(key_block_size)
-        num_key_blocks = ops.divide(ops.add(num_positions, _const_i64(key_block_size - 1)), ratio)
-        slots = ops.range(zero, block_topk, one, "i64")
-        valid = ops.less(slots, ops.unsqueeze(block_count, _const_i64(-1)))
-        block_indices = ops.select(valid, block_indices, num_key_blocks)
-        mask_shape = _vec(batch_size, num_selection_heads, query_length, ops.add(num_key_blocks, _const_i64(2)))
-        block_mask = ops.broadcast(ops.constant(np.float32(0.0)), mask_shape)
-        block_mask = ops.scatter_elements_update(
-            block_mask, block_indices, ops.broadcast(ops.constant(np.float32(1.0)), ops.shape_of(block_indices)), -1
+        inputs = [context.get_input(i) for i in range(context.get_input_size())]
+        node = _qsa_op("sparse_attention")(
+            *inputs, key_block_size=key_block_size, query_block_size=query_block_size, causal=causal
         )
-        # token mask [N, Hs, L, S]: the block of every key position within its sequence
-        key_positions = ops.range(zero, num_positions, one, "i64")
-        sequence_positions = ops.subtract(ops.unsqueeze(key_positions, zero), ops.unsqueeze(padding, one))  # [N, S]
-        is_valid_key = ops.greater_equal(sequence_positions, zero)
-        key_blocks = ops.select(
-            is_valid_key, ops.divide(ops.maximum(sequence_positions, zero), ratio), ops.add(num_key_blocks, one)
-        )
-        key_blocks = ops.broadcast(
-            ops.unsqueeze(key_blocks, _const_i64([1, 2])),
-            _vec(batch_size, num_selection_heads, query_length, num_positions),
-        )
-        mask = ops.greater(ops.gather_elements(block_mask, key_blocks, 3), ops.constant(np.float32(0.0)))
-        if causal:
-            offsets = ops.range(zero, query_length, one, "i64")
-            positions = ops.add(ops.unsqueeze(ops.subtract(key_length, query_length), one), offsets)  # [N, L]
-            # p < 0 only for padding queries, whose tail is empty for any rounding of the division
-            tail_begin = ops.multiply(ops.divide(ops.add(positions, one), ratio), ratio)
-            sequence_positions = ops.unsqueeze(sequence_positions, one)  # [N, 1, S]
-            tail = ops.logical_and(
-                ops.logical_and(
-                    ops.greater_equal(sequence_positions, ops.unsqueeze(tail_begin, _const_i64(-1))),
-                    ops.less_equal(sequence_positions, ops.unsqueeze(positions, _const_i64(-1))),
-                ),
-                ops.greater_equal(sequence_positions, zero),
-            )  # [N, L, S]
-            mask = ops.logical_or(mask, ops.unsqueeze(tail, one))
-
-        # selection head g -> query heads of group g; kv head -> query heads of its group
-        def repeat_heads(x, num_groups, rest):
-            x = ops.unsqueeze(x, _const_i64(2))
-            x = ops.broadcast(x, _vec(batch_size, num_groups, ops.divide(num_heads, num_groups), *rest))
-            return ops.reshape(x, _vec(batch_size, num_heads, *rest), False)
-
-        mask = repeat_heads(mask, num_selection_heads, [query_length, num_positions])
-        key = repeat_heads(key, num_kv_heads, [num_positions, key_head_dim])
-        value = repeat_heads(value, num_kv_heads, [num_positions, value_head_dim])
-
-        if scale is None:
-            head_dim = ops.convert(_dim(query_shape, 3), "f32")
-            scale = ops.divide(ops.constant(np.float32(1.0)), ops.sqrt(head_dim))
-        scale = ops.convert_like(scale, query)
-        output = ops.scaled_dot_product_attention(query, key, value, mask, scale, causal=False)
-        # a query head without attended positions (e.g. a padding query) produces zeros
-        has_keys = ops.reduce_logical_or(mask, _const_i64(-1), True)
-        output = ops.select(has_keys, output, ops.convert_like(ops.constant(np.float32(0.0)), output))
-        return [output.output(0)]
+        return [node.output(0)]
 
 
 def get_openvino_extensions(modules: Sequence[_OVOperationModule]):

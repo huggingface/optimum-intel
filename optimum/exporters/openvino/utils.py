@@ -664,6 +664,7 @@ MULTI_MODAL_TEXT_GENERATION_MODELS = [
     "muse_glimmer",
     "qwen4_exp",
     "qwen4_moe",
+    "qwen4",
     "lfm3_vl",
     "lfm3_omni",
 ]
@@ -683,6 +684,7 @@ SSM_MODELS = [
     "qwen3_5_moe_text",
     "qwen4_exp_text",
     "qwen4_moe_text",
+    "qwen4_text",
     "qwen4_exp_mtp",
 ]
 

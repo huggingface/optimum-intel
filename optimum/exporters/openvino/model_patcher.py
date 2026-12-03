@@ -14,6 +14,7 @@
 
 import copy
 import functools
+import importlib
 import inspect
 import json
 import logging
@@ -14814,7 +14815,7 @@ class MiniCPMV4_7VisionEmbeddingsPatcher(ModelPatcher):
         vision_tower.vit_merger.forward = vision_tower.vit_merger._orig_forward
 
 
-# Qwen3.8-Flash-Next (`qwen4_exp`) language model.
+# Language model of Qwen3.8-Flash-Next (`qwen4_exp`), Qwen4-MoE (`qwen4_moe`) and Qwen4 (`qwen4`).
 #
 # The language model is exported with explicit states instead of the transformers Cache:
 #   * Gated DeltaNet layers: conv and recurrent states, the recurrence is the `RecurrentAttentionCell` (as for Qwen3.5),
@@ -15020,7 +15021,7 @@ def _qwen4_exp_ple_forward(
 def _patch_qwen4_exp_experts(experts: nn.Module):
     """
     Patches Qwen4ExpTextExperts.forward, as for MiniCPM-V-4.7 (Qwen3_5MoeExperts, same interface and weight layout):
-    https://github.com/huggingface/transformers/blob/v5.17.0/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py
+    https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py
     Why: the per-expert loop does not trace; the `torch.bmm` form is turned into GatherMatmul (CPU) / fused MoE (GPU) by
     OpenVINO. 16-bit weights also need `prepare_minicpmv4_7_moe_weights` to stay 16-bit (not upcast to f32 in memory and
     in the graph) during the conversion. The sparse MoE block (router, shared expert) traces as is.
@@ -15059,7 +15060,7 @@ class Qwen4ExpLanguageModelPatcher(OVDecoderModelPatcher):
         # Qwen Sparse Attention layers have an indexer; the attention of dense variants (Qwen4-27B) is plain full
         # attention without it
         qsa_layers = [i for i in attn_layers if getattr(self._text_model.layers[i].self_attn, "indexer", None)]
-        ple_layers = [i for i, layer in enumerate(self._text_model.layers) if layer.ple is not None]
+        ple_layers = [i for i, layer in enumerate(self._text_model.layers) if getattr(layer, "ple", None) is not None]
         linear_attn_mapping = {layer_idx: idx for idx, layer_idx in enumerate(linear_layers)}
 
         # QSA operation modules, one set per QSA layer
@@ -15128,7 +15129,7 @@ class Qwen4ExpLanguageModelPatcher(OVDecoderModelPatcher):
             present_keys, present_values, present_index_keys, present_block_index_keys = [], [], [], []
             present_index_rope, present_ple_conv = [], []
             for layer_idx, decoder_layer in enumerate(text_model.layers):
-                if decoder_layer.ple is not None:
+                if layer_idx in ple_layers:
                     ple_idx = len(present_ple_conv)
                     ple_output, ple_conv_state = _qwen4_exp_ple_forward(
                         decoder_layer.ple,
@@ -15310,10 +15311,10 @@ class Qwen4ExpNGramEmbeddings(torch.nn.Module):
 
 class Qwen4ExpMTPModule(nn.Module):
     """
-    The Multi-Token Prediction (MTP) head of Qwen3.8-Flash-Next (qwen4_exp), exported as a separate model.
+    The Multi-Token Prediction (MTP) head of Qwen3.8-Flash-Next (qwen4_exp) and Qwen4, exported as a separate model.
 
     transformers drops the `mtp.*` weights (`_keys_to_ignore_on_load_unexpected`), so the head is rebuilt from the
-    qwen4_exp modules and its weights are read from the checkpoint. The structure follows vLLM
+    modules of the main model and its weights are read from the checkpoint. The structure follows vLLM
     (`vllm/models/qwen4_exp`, `residual_linear_shared` fusion):
         e = fc_embedding(pre_fc_norm_embedding(inputs_embeds))                                       [N, L, H]
         x = fc_hidden(pre_fc_norm_hidden(hidden_states).view(hc, H)) + e                             [N, L, hc, H]
@@ -15327,32 +15328,36 @@ class Qwen4ExpMTPModule(nn.Module):
 
     def __init__(self, text_config):
         super().__init__()
-        from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-            Qwen4ExpTextDecoderLayer,
-            Qwen4ExpTextGatedResidual,
-            Qwen4ExpTextRMSNorm,
-            Qwen4ExpTextRotaryEmbedding,
-        )
-
         from .input_generators import qwen4_exp_uses_qsa
+
+        # the modules of the main model: the decoder layer of qwen4 has a dense MLP
+        package, prefix = {"qwen4_text": ("qwen4", "Qwen4"), "qwen4_moe_text": ("qwen4_moe", "Qwen4Moe")}.get(
+            text_config.model_type, ("qwen4_exp", "Qwen4Exp")
+        )
+        modeling = importlib.import_module(f"transformers.models.{package}.modeling_{package}")
+        decoder_layer_cls = getattr(modeling, f"{prefix}TextDecoderLayer")
+        gated_residual_cls = getattr(modeling, f"{prefix}TextGatedResidual")
+        rms_norm_cls = getattr(modeling, f"{prefix}TextRMSNorm")
+        rotary_embedding_cls = getattr(modeling, f"{prefix}TextRotaryEmbedding")
 
         hidden_size, hc_count = text_config.hidden_size, text_config.hc_count
         self.hidden_size, self.hc_count = hidden_size, hc_count
         # one attention layer of the main architecture (QSA, or plain full attention for dense variants), without PLE
         layer_config = copy.deepcopy(text_config)
         layer_config.num_hidden_layers = text_config.mtp_num_hidden_layers
-        attention_type = "qwen_sparse_attention" if qwen4_exp_uses_qsa(text_config) else "full_attention"
+        attention_type = "indexed_attention" if qwen4_exp_uses_qsa(text_config) else "full_attention"
         layer_config.layer_types = [attention_type] * text_config.mtp_num_hidden_layers
-        layer_config.ple_layer_ids = []
-        self.pre_fc_norm_embedding = Qwen4ExpTextRMSNorm(hidden_size, eps=text_config.rms_norm_eps)
-        self.pre_fc_norm_hidden = Qwen4ExpTextRMSNorm(hc_count * hidden_size, eps=text_config.rms_norm_eps)
+        if hasattr(layer_config, "ple_layer_ids"):
+            layer_config.ple_layer_ids = []
+        self.pre_fc_norm_embedding = rms_norm_cls(hidden_size, eps=text_config.rms_norm_eps)
+        self.pre_fc_norm_hidden = rms_norm_cls(hc_count * hidden_size, eps=text_config.rms_norm_eps)
         self.fc_embedding = nn.Linear(hidden_size, hidden_size, bias=False)
         self.fc_hidden = nn.Linear(hidden_size, hidden_size, bias=False)
         self.layers = nn.ModuleList(
-            [Qwen4ExpTextDecoderLayer(layer_config, layer_idx) for layer_idx in range(layer_config.num_hidden_layers)]
+            [decoder_layer_cls(layer_config, layer_idx) for layer_idx in range(layer_config.num_hidden_layers)]
         )
-        self.hyper_connection_mixer = Qwen4ExpTextGatedResidual(text_config, use_combine=False)
-        self.rotary_emb = Qwen4ExpTextRotaryEmbedding(text_config)
+        self.hyper_connection_mixer = gated_residual_cls(text_config, use_combine=False)
+        self.rotary_emb = rotary_embedding_cls(text_config)
 
     @classmethod
     def from_pretrained_model(cls, model):

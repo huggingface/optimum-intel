@@ -207,7 +207,11 @@ def _save_model(
         }
     ):
         add_hidden_states_rt_info(source_model, model, config)
-    if getattr(getattr(config, "_config", None), "model_type", None) in {"qwen4_exp_text", "qwen4_moe_text"}:
+    if getattr(getattr(config, "_config", None), "model_type", None) in {
+        "qwen4_exp_text",
+        "qwen4_moe_text",
+        "qwen4_text",
+    }:
         add_mtp_hidden_states_rt_info(model, config)
 
     save_model(model, path, compress_to_fp16)

@@ -140,6 +140,7 @@ from optimum.exporters.openvino.input_generators import (
     QwenImage21VaeDummyInputGenerator,
     SenseVoiceDummyInputGenerator,
     Zamba2DummyPastKeyValuesGenerator,
+    qwen4_exp_ple_layer_ids,
     qwen4_exp_uses_qsa,
 )
 from optimum.exporters.openvino.model_patcher import (
@@ -8661,7 +8662,7 @@ class Qwen4ExpTextOpenVINOConfig(Qwen3_5TextOpenVINOConfig):
 
     DUMMY_INPUT_GENERATOR_CLASSES = (DummyQwen4ExpLMInputGenerator, Qwen4ExpDummyPastKeyValuesGenerator)
     DUMMY_PKV_GENERATOR_CLASS = Qwen4ExpDummyPastKeyValuesGenerator
-    MIN_TRANSFORMERS_VERSION = "5.17.0"
+    MIN_TRANSFORMERS_VERSION = "5.26.0"
     MAX_TRANSFORMERS_VERSION = None
     _MODEL_PATCHER = Qwen4ExpLanguageModelPatcher
 
@@ -8682,7 +8683,7 @@ class Qwen4ExpTextOpenVINOConfig(Qwen3_5TextOpenVINOConfig):
         num_linear_attn_layers = layer_types.count("linear_attention")
         num_attn_layers = len(layer_types) - num_linear_attn_layers
         num_qsa_layers = num_attn_layers if qwen4_exp_uses_qsa(self._normalized_config.config) else 0
-        num_ple_layers = len(self._normalized_config.ple_layer_ids or [])
+        num_ple_layers = len(qwen4_exp_ple_layer_ids(self._normalized_config.config))
 
         for i in range(num_linear_attn_layers):
             inputs_or_outputs[f"{cache_name_prefix}.conv.{i}"] = {0: "batch_size"}
@@ -8709,7 +8710,7 @@ class Qwen4ExpTextOpenVINOConfig(Qwen3_5TextOpenVINOConfig):
             "attention_mask": {0: "batch_size", 1: "past_sequence_length + sequence_length"},
             "position_ids": {1: "batch_size", 2: "sequence_length"},
         }
-        if self._normalized_config.ple_layer_ids:
+        if qwen4_exp_ple_layer_ids(self._normalized_config.config):
             common_inputs["ngram_embeddings"] = {0: "batch_size", 1: "sequence_length"}
         if self.use_past_in_inputs:
             self.add_past_key_values(common_inputs, direction="inputs")
@@ -8820,7 +8821,7 @@ class Qwen4ExpOpenVINOConfig(Qwen3_5OpenVINOConfig):
     SUPPORTED_BEHAVIORS = [
         behavior.value for behavior in Qwen4ExpConfigBehavior if behavior != Qwen4ExpConfigBehavior.MTP
     ]
-    MIN_TRANSFORMERS_VERSION = "5.17.0"
+    MIN_TRANSFORMERS_VERSION = "5.26.0"
     MAX_TRANSFORMERS_VERSION = None
 
     def __init__(
@@ -8843,7 +8844,7 @@ class Qwen4ExpOpenVINOConfig(Qwen3_5OpenVINOConfig):
         # the MTP head is exported if the checkpoint has one, the n-gram embeddings model if it has PLE layers
         text_config = getattr(config, "text_config", config)
         self.SUPPORTED_BEHAVIORS = list(type(self).SUPPORTED_BEHAVIORS)
-        if not getattr(text_config, "ple_layer_ids", None):
+        if not qwen4_exp_ple_layer_ids(text_config):
             self.SUPPORTED_BEHAVIORS.remove(Qwen4ExpConfigBehavior.NGRAM_EMBEDDINGS.value)
         if getattr(text_config, "mtp_num_hidden_layers", 0) > 0:
             self.SUPPORTED_BEHAVIORS.append(Qwen4ExpConfigBehavior.MTP.value)
@@ -8920,11 +8921,14 @@ class Qwen4ExpOpenVINOConfig(Qwen3_5OpenVINOConfig):
         return super().outputs
 
 
+@register_in_tasks_manager("qwen4", *["image-text-to-text"], library_name="transformers")
+class Qwen4OpenVINOConfig(Qwen4ExpOpenVINOConfig):
+    """Qwen4: the architecture of `qwen4_exp` with a dense MLP instead of MoE and without PLE layers."""
+
+
 @register_in_tasks_manager("qwen4_moe", *["image-text-to-text"], library_name="transformers")
 class Qwen4MoeOpenVINOConfig(Qwen4ExpOpenVINOConfig):
     """The `Qwen4Moe` classes of transformers are the `Qwen4Exp` ones under another name."""
-
-    MIN_TRANSFORMERS_VERSION = "5.26.0"
 
 
 @register_in_tasks_manager(

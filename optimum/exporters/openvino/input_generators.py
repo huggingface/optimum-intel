@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import math
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 
@@ -3286,8 +3286,8 @@ class DummyQwen4ExpLMInputGenerator(DummyTextInputGenerator):
     def __init__(self, task: str, normalized_config: NormalizedTextConfig, **kwargs):
         super().__init__(task, normalized_config, **kwargs)
         config = normalized_config.config
-        self.num_ple_layers = len(config.ple_layer_ids or [])
-        self.ple_embed_dim = config.ple_embed_dim
+        self.num_ple_layers = len(qwen4_exp_ple_layer_ids(config))
+        self.ple_embed_dim = getattr(config, "ple_embed_dim", None)
 
     def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
         if input_name == "ngram_embeddings":
@@ -3329,6 +3329,11 @@ def qwen4_exp_uses_qsa(config) -> bool:
     return getattr(config, "indexer_budget", None) is not None
 
 
+def qwen4_exp_ple_layer_ids(config) -> List[int]:
+    # layers with hashed n-gram embeddings (PLE); the config of qwen4 has no such attribute
+    return getattr(config, "ple_layer_ids", None) or []
+
+
 class Qwen4ExpDummyPastKeyValuesGenerator(DummyPastKeyValuesGenerator):
     """
     Dummy `cache_params` of the qwen4_exp language model, in the order of
@@ -3362,7 +3367,7 @@ class Qwen4ExpDummyPastKeyValuesGenerator(DummyPastKeyValuesGenerator):
         num_linear = layer_types.count("linear_attention")
         num_attn = len(layer_types) - num_linear
         num_qsa = num_attn if qwen4_exp_uses_qsa(config) else 0
-        num_ple = len(config.ple_layer_ids or [])
+        num_ple = len(qwen4_exp_ple_layer_ids(config))
         conv_dim = 2 * config.linear_num_key_heads * config.linear_key_head_dim
         conv_dim += config.linear_num_value_heads * config.linear_value_head_dim
         head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
@@ -3395,8 +3400,8 @@ class Qwen4ExpDummyPastKeyValuesGenerator(DummyPastKeyValuesGenerator):
                 cache_params.append(random_float((self.batch_size, num_blocks, config.indexer_head_dim)))
             for _ in range(num_qsa):
                 cache_params.append(random_float((self.batch_size, 2 * _qwen4_exp_rotary_dim(config, head_dim))))
-        ple_conv_state_len = (config.ple_conv_kernel_size - 1) * config.ngram_size
         for _ in range(num_ple):
+            ple_conv_state_len = (config.ple_conv_kernel_size - 1) * config.ngram_size
             cache_params.append(
                 random_float((self.batch_size, config.hc_count * config.hidden_size, ple_conv_state_len))
             )

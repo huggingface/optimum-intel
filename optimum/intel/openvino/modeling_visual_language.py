@@ -120,7 +120,7 @@ if is_transformers_version(">=", "5.18"):
     from transformers.vision_utils import get_vision_nearest_position_ids, get_vision_window_index
 
 
-if is_transformers_version(">=", "5.17.0"):
+if is_transformers_version(">=", "5.26.0"):
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpModel
     from transformers.vision_utils import get_vision_interpolation_indices_and_weights, get_vision_position_ids
 
@@ -263,7 +263,7 @@ class OVModelWithEmbedForCausalLM(OVModelForCausalLM):
                 position_ids = position_ids[..., -inputs_embeds.shape[1] :]
 
             if (
-                self.config.model_type in ["qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe"]
+                self.config.model_type in ["qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe", "qwen4"]
                 and position_ids.ndim != 3
             ):
                 position_ids = np.repeat(np.expand_dims(position_ids, 0), 4, axis=0)
@@ -1416,7 +1416,7 @@ class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, GenerationMixin
         ):
             additional_kwargs["per_layer_inputs"] = extra_outputs[0]
 
-        if self.config.model_type in ("qwen4_exp", "qwen4_moe") and extra_outputs:
+        if self.config.model_type in ("qwen4_exp", "qwen4_moe", "qwen4") and extra_outputs:
             additional_kwargs["ngram_embeddings"] = extra_outputs[0]
 
         return self.language_model.forward(
@@ -8307,8 +8307,10 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
         quantization_config: Union[OVWeightQuantizationConfig, Dict] = None,
         **kwargs,
     ):
-        if is_transformers_version("<", "5.17.0"):
-            raise Exception("Qwen3.8-Flash-Next requires transformers >= 5.17.0; earlier versions are not supported.")
+        if is_transformers_version("<", "5.26.0"):
+            raise Exception(
+                "Qwen4 and Qwen3.8-Flash-Next require transformers >= 5.26.0; earlier versions are not supported."
+            )
 
         OVModelForVisualCausalLM.__init__(
             self,
@@ -8337,7 +8339,8 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
         text_config = config.text_config
         eos_token_id = text_config.eos_token_id
         self.ngram_eos_token_id = eos_token_id[0] if isinstance(eos_token_id, list) else eos_token_id
-        self.ngram_context_length = text_config.ngram_size - 1
+        # the config of qwen4 has no n-gram parameters
+        self.ngram_context_length = getattr(text_config, "ngram_size", 1) - 1
 
     def rot_pos_emb(self, grid_thw):
         # angles of the H and W positions, [num_patches, head_dim // 2]
@@ -8444,7 +8447,7 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
         next_sequence_length=None,
         **kwargs,
     ):
-        # transformers >= 5.17: the 4D position ids are prepared by `_prepare_position_ids_for_generation` and
+        # The 4D position ids are prepared by `_prepare_position_ids_for_generation` and
         # extended at every step; `mm_token_type_ids` is only needed for them at the pre-fill stage.
         past_key_values = _pop_generation_cache(past_key_values, kwargs)
         if inputs_embeds is not None:
@@ -8470,10 +8473,9 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
 
     def _update_model_kwargs_for_generation(self, outputs, model_kwargs, *args, **kwargs):
         model_kwargs = super()._update_model_kwargs_for_generation(outputs, model_kwargs, *args, **kwargs)
-        if is_transformers_version(">=", "5.24"):
-            # `generate` passes on (and reorders in beam search) only `cache`, the output has `past_key_values`,
-            # see `_pop_generation_cache`
-            model_kwargs["cache"] = outputs.past_key_values
+        # `generate` passes on (and reorders in beam search) only `cache`, the output has `past_key_values`, see
+        # `_pop_generation_cache`
+        model_kwargs["cache"] = outputs.past_key_values
         return model_kwargs
 
     def _reorder_cache(self, past_key_values, beam_idx):
@@ -8482,10 +8484,9 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
         return super()._reorder_cache(past_key_values, beam_idx)
 
     def _expand_inputs_for_generation(self, expand_size=1, is_encoder_decoder=False, input_ids=None, **model_kwargs):
-        # Own implementation for all transformers versions: `Qwen4ExpForConditionalGeneration` overrides this method in
-        # transformers 5.17, later versions drop the override and expand the encoded images / videos instead
-        # (`mm_encoder_outputs`). The OpenVINO model encodes in `forward`, so the vision inputs, that have no batch
-        # dimension, are expanded here: the images / videos of a prompt are repeated as a group.
+        # transformers expands the encoded images / videos (`mm_encoder_outputs`). The OpenVINO model encodes in
+        # `forward`, so the vision inputs, that have no batch dimension, are expanded here: the images / videos of a
+        # prompt are repeated as a group.
         if expand_size == 1:
             return input_ids, model_kwargs
 
@@ -8530,7 +8531,7 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
         return super().generate(*args, **kwargs)
 
 
-if is_transformers_version(">=", "5.17.0"):
+if is_transformers_version(">=", "5.26.0"):
     _OVQwen4ExpForCausalLM.get_placeholder_mask = Qwen4ExpModel.get_placeholder_mask
     _OVQwen4ExpForCausalLM.get_vision_position_ids = Qwen4ExpModel.get_vision_position_ids
 
@@ -9512,6 +9513,7 @@ MODEL_TYPE_TO_CLS_MAPPING = {
     "qwen3_5_moe_text": _OVQwen3_5ForCausalLM,
     "qwen4_exp": _OVQwen4ExpForCausalLM,
     "qwen4_moe": _OVQwen4ExpForCausalLM,
+    "qwen4": _OVQwen4ExpForCausalLM,
     "qwen3_omni_moe": _OVQwen3OmniMoeForCausalLM,
     "minicpmo": _OVMiniCPMOForCausalLM,
     "videochat_flash_qwen": _OVVideoChatFlashQwenForCausalLM,
