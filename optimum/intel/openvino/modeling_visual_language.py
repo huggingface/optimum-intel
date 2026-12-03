@@ -8461,45 +8461,33 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
         return super()._reorder_cache(past_key_values, beam_idx)
 
     def _expand_inputs_for_generation(self, expand_size=1, is_encoder_decoder=False, input_ids=None, **model_kwargs):
-        # transformers expands the encoded images and videos, here they are encoded in `forward`
-        if expand_size == 1:
-            return input_ids, model_kwargs
-
-        merge_size = self.config.vision_config.spatial_merge_size
-        for pixels_name, grid_name, token_id in (
-            ("pixel_values", "image_grid_thw", self.config.image_token_id),
-            ("pixel_values_videos", "video_grid_thw", self.config.video_token_id),
-        ):
-            pixels, grid = model_kwargs.pop(pixels_name, None), model_kwargs.pop(grid_name, None)
-            if pixels is None or grid is None:
-                continue
-            # number of images / videos per prompt
-            num_patches = grid.prod(dim=-1)
-            num_tokens = (num_patches // merge_size**2).cumsum(0)
-            ends = torch.searchsorted(num_tokens, (input_ids == token_id).sum(dim=-1).cumsum(0))
-            # no placeholders: an empty group
-            ends = torch.where((input_ids == token_id).any(dim=-1), ends + 1, -1).cummax(0).values.clamp(min=0)
-            counts = torch.diff(ends, prepend=ends.new_zeros(1)).tolist()
-            grids = torch.split(grid, counts)
-            patches = torch.split(pixels, [int(g.prod(dim=-1).sum()) for g in grids])
-            model_kwargs[pixels_name] = torch.cat([p.repeat(expand_size, 1) for p in patches])
-            model_kwargs[grid_name] = torch.cat([g.repeat(expand_size, 1) for g in grids])
-        vision_inputs = {
-            name: model_kwargs.pop(name)
-            for name in ("pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw")
-            if name in model_kwargs
-        }
-
-        # 4D position ids have the batch dimension 1
-        position_ids = model_kwargs.pop("position_ids", None)
+        # Analogue of GenerationMixin._expand_multimodal_outputs:
+        # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/generation/utils.py#L1147
+        # Why: transformers expands the encoded images and videos, here they are encoded in `forward`.
+        vision_inputs = {}
+        if expand_size > 1:
+            merge_size = self.config.vision_config.spatial_merge_size
+            for pixels_name, grid_name, token_id in (
+                ("pixel_values", "image_grid_thw", self.config.image_token_id),
+                ("pixel_values_videos", "video_grid_thw", self.config.video_token_id),
+            ):
+                pixels, grid = model_kwargs.pop(pixels_name, None), model_kwargs.pop(grid_name, None)
+                if pixels is None or grid is None:
+                    continue
+                # number of images / videos per prompt
+                num_tokens = (grid.prod(dim=-1) // merge_size**2).cumsum(0)
+                ends = torch.searchsorted(num_tokens, (input_ids == token_id).sum(dim=-1).cumsum(0))
+                # no placeholders: an empty group
+                ends = torch.where((input_ids == token_id).any(dim=-1), ends + 1, -1).cummax(0).values.clamp(min=0)
+                counts = torch.diff(ends, prepend=ends.new_zeros(1)).tolist()
+                grids = torch.split(grid, counts)
+                patches = torch.split(pixels, [int(g.prod(dim=-1).sum()) for g in grids])
+                vision_inputs[pixels_name] = torch.cat([p.repeat(expand_size, 1) for p in patches])
+                vision_inputs[grid_name] = torch.cat([g.repeat(expand_size, 1) for g in grids])
         input_ids, model_kwargs = super()._expand_inputs_for_generation(
             expand_size=expand_size, is_encoder_decoder=is_encoder_decoder, input_ids=input_ids, **model_kwargs
         )
-        if position_ids is not None:
-            batch_dim = 1 if position_ids.ndim == 3 else 0
-            model_kwargs["position_ids"] = position_ids.repeat_interleave(expand_size, dim=batch_dim)
-        model_kwargs.update(vision_inputs)
-        return input_ids, model_kwargs
+        return input_ids, {**model_kwargs, **vision_inputs}
 
     def generate(self, *args, **kwargs):
         self.ngram_history = None
