@@ -1823,28 +1823,8 @@ class OVModelForQwen3ASRForcedAligner(_OVModelForQwen3ASR):
     OpenVINO runtime for Qwen3ASRForTokenClassification, the Qwen3 forced aligner (e.g.
     `Qwen/Qwen3-ForcedAligner-0.6B-hf`, transformers>=5.13), which predicts word timestamps for a known transcript.
     The model parts are the ones of Qwen3-ASR (audio encoder, text embeddings, language model), but the language model
-    ends in the classification head: one forward pass gives the timestamp class logits of every token. Nothing is
-    generated.
-
-    Example:
-
-    ```python
-    from transformers import AutoProcessor
-    from optimum.intel import OVModelForQwen3ASRForcedAligner
-
-    model_id = "Qwen/Qwen3-ForcedAligner-0.6B-hf"
-    processor = AutoProcessor.from_pretrained(model_id)
-    model = OVModelForQwen3ASRForcedAligner.from_pretrained(model_id, export=True)
-
-    inputs, word_lists = processor.prepare_forced_aligner_inputs(audio=audio, transcript=text, language="English")
-    logits = model(**inputs).logits
-    timestamps = processor.decode_forced_alignment(
-        logits=logits,
-        input_ids=inputs["input_ids"],
-        word_lists=word_lists,
-        timestamp_token_id=model.config.timestamp_token_id,
-    )
-    ```
+    ends in the classification head: one forward pass gives the timestamp class logits of every token, decoded with
+    `processor.decode_forced_alignment`. Nothing is generated.
     """
 
     export_feature = "token-classification"
