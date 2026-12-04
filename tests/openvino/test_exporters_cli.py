@@ -49,6 +49,7 @@ from optimum.intel import (  # noqa
     OVFlux2KleinPipeline,
     OVFluxFillPipeline,
     OVFluxPipeline,
+    OVGemma4AssistantForCausalLM,
     OVLatentConsistencyModelPipeline,
     OVLTXPipeline,
     OVModelForAudioClassification,
@@ -160,6 +161,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         ("text-generation-with-past", "qwen3_eagle3"),
         ("text-generation-with-past", "qwen3_dflash"),
         ("text-generation-with-past", "muse_glimmer_assistant"),
+        ("text-generation", "gemma4_assistant"),
         ("text-generation-with-past", "qwen3_deepspec_dflash"),
         ("text-generation-with-past", "qwen3_dflash2"),
         ("text-generation-with-past", "minicpmv4_7_dspark"),
@@ -267,6 +269,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         "smollm3": 2,
         "ouro": 2,
         "qwen3_vl_eagle3": 0,
+        "gemma4_assistant": 0,
         "qwen3_vl_embedding": 2,
         "muse_glimmer": 2,
         "minicpmv4_7": 2,
@@ -1044,6 +1047,9 @@ class OVCLIExportTestCase(unittest.TestCase):
         # so it must be loaded with OVModelForCausalLM rather than OVModelForVisualCausalLM.
         if model_type == "qwen3_vl_eagle3":
             model_cls_name = "OVModelForCausalLM"
+        # the Gemma4 assistant is a stateless draft model, not a causal LM with a KV cache
+        elif model_type == "gemma4_assistant":
+            model_cls_name = "OVGemma4AssistantForCausalLM"
         elif task.replace("-with-past", "") in _HEAD_TO_AUTOMODELS:
             model_cls_name = _HEAD_TO_AUTOMODELS[task.replace("-with-past", "")]
         else:

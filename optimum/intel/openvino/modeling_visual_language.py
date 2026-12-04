@@ -68,6 +68,7 @@ from optimum.intel.openvino.modeling_decoder import (
     _pop_generation_cache,
 )
 from optimum.intel.openvino.modeling_dflash import OVDFlashTargetMixin, OVStatefulCacheProxy
+from optimum.intel.openvino.modeling_gemma4_mtp import OVGemma4MTPTargetMixin, collect_mtp_outputs
 from optimum.intel.openvino.utils import (
     OV_LANGUAGE_MODEL_NAME,
     OV_TEXT_EMBEDDINGS_MODEL_NAME,
@@ -349,6 +350,13 @@ class OVModelWithEmbedForCausalLM(OVModelForCausalLM):
             }
             past_key_values = OVStatefulCacheProxy(self)
 
+        # Gemma4 MTP speculative decoding needs the target's last hidden state and shared key/value states,
+        # and a cache the verifier can roll back.
+        mtp_outputs = None
+        if getattr(self, "_mtp_hidden_state_name", None) is not None:
+            mtp_outputs = collect_mtp_outputs(self)
+            past_key_values = OVStatefulCacheProxy(self)
+
         collecting = getattr(self, "_collecting_hidden_states", False)
         hidden_states_out = None
         if collecting and "hidden_states" in self.output_names:
@@ -365,6 +373,10 @@ class OVModelWithEmbedForCausalLM(OVModelForCausalLM):
         )
         result.last_hidden_state = hidden_states_out
         result.intermediate_hidden_state = intermediate_hidden
+        if mtp_outputs is not None:
+            # transformers' `SinglePositionMultiTokenCandidateGenerator` reads `hidden_states[-1]`
+            result.hidden_states, result.shared_kv_states = mtp_outputs
+            result.shared_kv_length = self._past_length
         return result
 
 
@@ -930,7 +942,7 @@ MODEL_PARTS_CLS_MAPPING = {
 }
 
 
-class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, GenerationMixin):
+class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, OVGemma4MTPTargetMixin, GenerationMixin):
     export_feature = "image-text-to-text"
     additional_parts = []
     auto_model_class = AutoModelForImageTextToText

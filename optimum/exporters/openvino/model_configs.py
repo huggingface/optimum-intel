@@ -111,6 +111,7 @@ from optimum.exporters.openvino.input_generators import (
     Eagle3DummyGenerator,
     Eagle3VLMDummyGenerator,
     FunASRDummyAudioInputGenerator,
+    Gemma4AssistantDummyInputGenerator,
     Gemma4DummyPastKeyValuesGenerator,
     GPTBigCodeDummyPastKeyValuesGenerator,
     Lfm2DummyPastKeyValuesGenerator,
@@ -165,6 +166,7 @@ from optimum.exporters.openvino.model_patcher import (
     Gemma3LMModelPatcher,
     Gemma3nImageEmbeddingsModelPatcher,
     Gemma3nLMModelPatcher,
+    Gemma4AssistantModelPatcher,
     Gemma4ImageEmbeddingsModelPatcher,
     Gemma4LMModelPatcher,
     Gemma4UnifiedImageEmbeddingsModelPatcher,
@@ -1610,11 +1612,26 @@ class Gemma3TextOpenVINOConfig(Gemma2OpenVINOConfig):
     ],
     library_name="transformers",
 )
+@register_in_tasks_manager(
+    "gemma4",
+    *[
+        "text-generation",
+        "text-generation-with-past",
+    ],
+    library_name="transformers",
+)
 class Gemma4TextOpenVINOConfig(Gemma3TextOpenVINOConfig):
     NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
     DUMMY_INPUT_GENERATOR_CLASSES = (DummyTextInputGenerator, Gemma4DummyPastKeyValuesGenerator)
     DUMMY_PKV_GENERATOR_CLASS = Gemma4DummyPastKeyValuesGenerator
     MIN_TRANSFORMERS_VERSION = "5.5"
+
+    def __init__(self, config, *args, **kwargs):
+        # For the multimodal `gemma4` model_type the text fields (num_hidden_layers, etc.) live in
+        # `config.text_config`, while the normalized config and the dummy generators read them off `config` directly.
+        if getattr(config, "model_type", None) == "gemma4" and hasattr(config, "get_text_config"):
+            config = config.get_text_config()
+        super().__init__(config, *args, **kwargs)
 
     def add_past_key_values(self, inputs_or_outputs: dict[str, dict[int, str]], direction: str):
         if direction not in ["inputs", "outputs"]:
@@ -1669,6 +1686,42 @@ class Gemma4UnifiedTextOpenVINOConfig(Gemma4TextOpenVINOConfig):
 )
 class Gemma3nTextOpenVINOConfig(Gemma4TextOpenVINOConfig):
     MIN_TRANSFORMERS_VERSION = "5.0"
+
+
+@register_in_tasks_manager("gemma4_assistant", *["text-generation"], library_name="transformers")
+class Gemma4AssistantOpenVINOConfig(OpenVINOConfig):
+    # MTP drafter of Gemma4. All its layers share the KV cache of the target model, so it has no past key values:
+    # the key/value states of the last full-attention and sliding-attention layers of the target are model inputs.
+    NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
+    DUMMY_INPUT_GENERATOR_CLASSES = (Gemma4AssistantDummyInputGenerator,)
+    MIN_TRANSFORMERS_VERSION = "5.5"
+    _MODEL_PATCHER = Gemma4AssistantModelPatcher
+    use_past = False
+
+    def __init__(self, config, *args, **kwargs):
+        # the model is exported through the decoder routing which passes `use_past` arguments
+        kwargs.pop("use_past", None)
+        kwargs.pop("use_past_in_inputs", None)
+        super().__init__(config, *args, **kwargs)
+
+    @property
+    def inputs(self) -> dict[str, dict[int, str]]:
+        return {
+            "inputs_embeds": {0: "batch_size", 1: "sequence_length"},
+            "position_ids": {0: "batch_size", 1: "sequence_length"},
+            "attention_mask": {0: "batch_size", 1: "kv_sequence_length"},
+            "full_attention_key": {0: "batch_size", 2: "kv_sequence_length"},
+            "full_attention_value": {0: "batch_size", 2: "kv_sequence_length"},
+            "sliding_attention_key": {0: "batch_size", 2: "sliding_kv_sequence_length"},
+            "sliding_attention_value": {0: "batch_size", 2: "sliding_kv_sequence_length"},
+        }
+
+    @property
+    def outputs(self) -> dict[str, dict[int, str]]:
+        return {
+            "logits": {0: "batch_size", 1: "sequence_length"},
+            "last_hidden_state": {0: "batch_size", 1: "sequence_length"},
+        }
 
 
 @register_in_tasks_manager("deci", *["text-generation", "text-generation-with-past"], library_name="transformers")

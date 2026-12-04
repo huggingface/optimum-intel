@@ -26,7 +26,7 @@ from transformers.generation import GenerationMixin
 from transformers.models.speecht5.modeling_speecht5 import SpeechT5HifiGan
 from transformers.utils import is_torch_available
 
-from openvino import Model, save_model
+from openvino import Model, opset13, save_model
 from openvino.exceptions import OVTypeError
 from openvino.tools.ovc import convert_model
 from optimum.exporters.openvino.dflash_utils import (
@@ -108,6 +108,35 @@ if TYPE_CHECKING:
 
     from optimum.exporters.openvino.base import OpenVINOConfig
     from optimum.intel.openvino.configuration import OVConfig
+
+
+def _add_mtp_tensor_names(model, config: "OpenVINOConfig" = None, source_model = None):
+    """
+    Add MTP tensor names to the model's runtime info.
+
+    Args:
+        model (Model): The OpenVINO model to update.
+        config ("OpenVINOConfig"): The OpenVINO configuration containing model and input details.
+        source_model: The original source model containing the configuration.
+
+    Returns:
+        Model: The updated OpenVINO model with MTP tensor names added to its runtime info.
+    """
+    if source_model.config.model_type == "gemma4" and config.stateful and "input_ids" in config.inputs:
+        from optimum.intel.openvino.modeling_dflash import add_hidden_state_outputs
+        from optimum.intel.openvino.modeling_gemma4_mtp import get_shared_kv_source_layers_indices
+
+        text_config = source_model.config.get_text_config()
+        hidden_state = add_hidden_state_outputs(model, [text_config.num_hidden_layers - 1])[0]
+        model.output(hidden_state).set_names({"mtp_last_hidden_state"})
+        cache_updates = {sink.get_variable_id(): sink.input_value(0) for sink in model.get_sinks()}
+        for attention, layer in get_shared_kv_source_layers_indices(text_config).items():
+            for kind in ("key", "value"):
+                port = cache_updates[f"past_key_values.{layer}.{kind}present.{layer}.{kind}"]
+                port.set_names({f"mtp_{attention}_{kind}"})
+                model.add_results([opset13.result(port)])
+
+    return model
 
 
 def _set_runtime_options(
@@ -207,6 +236,9 @@ def _save_model(
         }
     ):
         add_hidden_states_rt_info(source_model, model, config)
+
+    _add_mtp_tensor_names(model, config, source_model)
+
     if getattr(getattr(config, "_config", None), "model_type", None) in {
         "qwen4_exp_text",
         "qwen4_moe_text",
@@ -1271,6 +1303,7 @@ def _get_submodels_and_export_configs(
         not custom_architecture
         and library_name == "transformers"
         and model.config.model_type in MULTI_MODAL_TEXT_GENERATION_MODELS
+        and not (model.config.model_type == "gemma4" and task in {"text-generation", "text-generation-with-past"})
     ):
         return _get_multi_modal_submodels_and_export_configs(
             model, task, library_name, int_dtype, float_dtype, preprocessors, model_kwargs, stateful

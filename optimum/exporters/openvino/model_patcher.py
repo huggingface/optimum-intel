@@ -11646,6 +11646,88 @@ def gemma4_unified_lm_forward(
     return tuple([value if not isinstance(value, list) else tuple(value) for value in outputs_dict.values()])
 
 
+# the export traces positional tensor inputs, while the original forward takes the shared key/value states of the target model as a dict of tuples.
+# returns a dict of the `logits` and `last_hidden_state` outputs instead of a `Gemma4AssistantOutput`.
+# Original code: https://github.com/huggingface/transformers/blob/v5.8.0/src/transformers/models/gemma4_assistant/modeling_gemma4_assistant.py#L135
+def gemma4_assistant_forward(
+    self,
+    inputs_embeds,
+    position_ids,
+    attention_mask,
+    full_attention_key,
+    full_attention_value,
+    sliding_attention_key,
+    sliding_attention_value,
+):
+    # shared key/value states of the target model are passed to the assistant as a dict by layer type
+    shared_kv_states = {
+        "full_attention": (full_attention_key, full_attention_value),
+        "sliding_attention": (sliding_attention_key, sliding_attention_value),
+    }
+    outputs = self._orig_forward(
+        input_ids=None,
+        inputs_embeds=inputs_embeds,
+        position_ids=position_ids,
+        attention_mask=attention_mask,
+        shared_kv_states=shared_kv_states,
+        use_cache=False,
+    )
+    # last_hidden_state is projected back to the target hidden size, the runtime feeds it to the next draft step
+    return {"logits": outputs.logits, "last_hidden_state": outputs.last_hidden_state}
+
+
+# The fill value of the logits outside of the selected clusters stays a tensor.
+# `.item()` in the original code freezes the fill value in the traced graph as a constant computed
+# from the dummy inputs, which is wrong for any other input.
+# Original code: https://github.com/huggingface/transformers/blob/v5.8.0/src/transformers/models/gemma4_assistant/modeling_gemma4_assistant.py#L58
+def gemma4_assistant_masked_embedder_forward(self, hidden_states, lm_head_weight):
+    batch, seq_len = hidden_states.shape[:2]
+    centroid_logits = self.centroids(hidden_states)
+
+    _, top_k_indices = torch.topk(centroid_logits, k=self.centroid_intermediate_top_k, dim=-1)
+    canonical_positions_per_cluster = self.token_ordering.long().view(self.num_centroids, self.vocab_size_per_centroid)
+    selected_canonical = canonical_positions_per_cluster[top_k_indices]
+
+    selected_flat = selected_canonical.reshape(-1)
+    selected_embeddings = lm_head_weight[selected_flat].view(
+        batch, seq_len, self.centroid_intermediate_top_k * self.vocab_size_per_centroid, self.hidden_size
+    )
+    selected_logits = (hidden_states.unsqueeze(-2) @ selected_embeddings.transpose(-1, -2)).squeeze(-2)
+    mask_value = selected_logits.min() - 1.0
+
+    output = mask_value.to(hidden_states.dtype).expand(batch, seq_len, self.vocab_size).clone()
+    scatter_idx = selected_canonical.view(batch, seq_len, -1)
+    return output.scatter_(dim=-1, index=scatter_idx, src=selected_logits)
+
+
+class Gemma4AssistantModelPatcher(ModelPatcher):
+    def __init__(
+        self,
+        config: "OpenVINOConfig",
+        model: "PreTrainedModel",
+        model_kwargs: Optional[Dict[str, Any]] = None,
+    ):
+        # the forward signature has to be replaced before the base patcher captures it
+        model._orig_forward = model.forward
+        model.forward = types.MethodType(gemma4_assistant_forward, model)
+        super().__init__(config, model, model_kwargs)
+
+    def __enter__(self):
+        super().__enter__()
+        # the masked embedder is only present when the assistant uses ordered embeddings
+        masked_embedding = getattr(self._model, "masked_embedding", None)
+        if masked_embedding is not None:
+            masked_embedding.forward = types.MethodType(gemma4_assistant_masked_embedder_forward, masked_embedding)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        masked_embedding = getattr(self._model, "masked_embedding", None)
+        if masked_embedding is not None:
+            del masked_embedding.forward
+        self._model.forward = self._model._orig_forward
+        del self._model._orig_forward
+
+
 class Gemma4UnifiedLMModelPatcher(Gemma3LMModelPatcher):
     def __init__(self, config, model, model_kwargs):
         super().__init__(config, model, model_kwargs)

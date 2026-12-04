@@ -37,6 +37,7 @@ from transformers import (
     AutoTokenizer,
     AutoProcessor,
     AutoConfig,
+    AutoModelForCausalLM,
     GenerationConfig,
 )
 from transformers.testing_utils import slow
@@ -45,6 +46,7 @@ from transformers.utils.quantization_config import QuantizationMethod
 from optimum.intel import (
     OVConfig,
     OVFluxPipeline,
+    OVGemma4AssistantForCausalLM,
     OVLTX2Pipeline,
     OVLatentConsistencyModelPipeline,
     OVModelForAudioClassification,
@@ -101,11 +103,13 @@ from optimum.intel.utils.import_utils import (
 )
 from utils_tests import (
     MODEL_NAMES,
+    F32_CONFIG,
     get_num_quantized_nodes,
     _ARCHITECTURES_TO_EXPECTED_INT8,
     check_compression_state_per_model,
     get_supported_model_for_library,
     is_model_type_transformers_compatible,
+    random_gemma4_assistant_inputs,
     TEST_NAME_TO_MODEL_TYPE,
     OPENVINO_DEVICE,
     HUB_MODEL_NAMES,
@@ -1205,6 +1209,7 @@ class OVWeightCompressionTest(unittest.TestCase):
         (OVModelForVisualCausalLM, "qwen3_5_moe_mtp_legacy_weights", False),
         (OVModelForVisualCausalLM, "gemma4", False),
         (OVModelForVisualCausalLM, "gemma4_moe", False),
+        (OVGemma4AssistantForCausalLM, "gemma4_assistant", False),
         (OVModelForVisualCausalLM, "deepseek_ocr2", False),
         (OVModelForVisualCausalLM, "mistral3", False),
         (OVModelForVisualCausalLM, "ministral3", False),
@@ -1808,6 +1813,34 @@ class OVWeightCompressionTest(unittest.TestCase):
                 self.assertTrue(ov_model.has_rt_info(["runtime_options", "KV_CACHE_PRECISION"]))
                 kv_cache_precision = ov_model.get_rt_info(["runtime_options", "KV_CACHE_PRECISION"]).value
                 self.assertTrue(kv_cache_precision == "f16")
+
+    @parameterized.expand([("int8", 8, -1), ("int4", 4, 16)])
+    @unittest.skipIf(is_transformers_version("<", "5.8"), "Gemma4 assistants need transformers >= 5.8")
+    def test_gemma4_assistant_weight_compression_matches_reference(self, _, bits, group_size):
+        model_id = MODEL_NAMES["gemma4_assistant"]
+        config = AutoConfig.from_pretrained(model_id)
+        reference = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32).eval()
+        with TemporaryDirectory() as tmp_dir:
+            main_export(model_id, output=tmp_dir, task="text-generation", ov_config=OVConfig(dtype="fp32"))
+            model = OVGemma4AssistantForCausalLM.from_pretrained(
+                tmp_dir,
+                quantization_config=OVWeightQuantizationConfig(bits=bits, group_size=group_size, sym=False),
+                ov_config=F32_CONFIG,
+            )
+            _, num_weight_nodes = get_num_quantized_nodes(model)
+            self.assertGreater(num_weight_nodes[f"int{bits}"], 0)
+
+            inputs = random_gemma4_assistant_inputs(config, batch_size=1, kv_length=6)
+            with torch.no_grad():
+                expected = reference(**inputs)
+            result = model(**inputs)
+            self.assertEqual(result.logits.shape, expected.logits.shape)
+            self.assertTrue(torch.isfinite(result.logits).all())
+            # compression is lossy, but the projected hidden state stays close to the reference
+            cosine = torch.nn.functional.cosine_similarity(
+                result.last_hidden_state.flatten(), expected.last_hidden_state.flatten(), dim=0
+            )
+            self.assertGreater(cosine.item(), 0.9 if bits == 8 else 0.5)
 
     def test_ovmodel_load_large_model_with_default_compressed_weights(self):
         compressed_model_mock_obj = unittest.mock.Mock()
