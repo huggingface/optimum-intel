@@ -13,14 +13,24 @@
 #  limitations under the License.
 
 import gc
+import subprocess
 import unittest
+from pathlib import Path
 
 import numpy as np
+import openvino
 import pytest
 import torch
 from parameterized import parameterized
 from transformers import AutoProcessor, set_seed
-from utils_tests import F32_CONFIG, MODEL_NAMES, OPENVINO_DEVICE, SEED
+from utils_tests import (
+    _ARCHITECTURES_TO_EXPECTED_INT8,
+    F32_CONFIG,
+    MODEL_NAMES,
+    OPENVINO_DEVICE,
+    SEED,
+    get_num_quantized_nodes,
+)
 
 from optimum.intel import OVModelForQwen3ASRForcedAligner, OVModelForSpeechSeq2Seq
 from optimum.intel.openvino.utils import TemporaryDirectory
@@ -678,3 +688,37 @@ class OVQwen3ASRHFTest(unittest.TestCase):
 
         del pt_model, ov_model
         gc.collect()
+
+    @parameterized.expand(
+        [
+            ("qwen3_asr_hf", "automatic-speech-recognition-with-past"),
+            ("qwen3_asr_forced_aligner", "token-classification"),
+        ]
+    )
+    def test_exporters_cli_int8(self, model_arch, task):
+        with TemporaryDirectory() as tmpdir:
+            subprocess.run(
+                f"optimum-cli export openvino --model {MODEL_NAMES[model_arch]} --task {task} --weight-format int8 {tmpdir}",
+                shell=True,
+                check=True,
+            )
+            for part, expected in _ARCHITECTURES_TO_EXPECTED_INT8[model_arch].items():
+                file_name = "openvino_language_model.xml" if part == "language_model" else f"openvino_{part}_model.xml"
+                model = openvino.Core().read_model(Path(tmpdir) / file_name)
+                self.assertEqual(get_num_quantized_nodes(model)[1]["int8"], expected, part)
+
+            processor = AutoProcessor.from_pretrained(tmpdir)
+            audio_data, _ = self._generate_audio_data()
+            if model_arch == "qwen3_asr_forced_aligner":
+                ov_model = OVModelForQwen3ASRForcedAligner.from_pretrained(tmpdir, device=OPENVINO_DEVICE)
+                inputs, _ = processor.prepare_forced_aligner_inputs(
+                    audio=audio_data, transcript="hello world", language="English"
+                )
+                self.assertEqual(ov_model(**inputs).logits.shape[:2], inputs["input_ids"].shape)
+            else:
+                ov_model = OVModelForSpeechSeq2Seq.from_pretrained(tmpdir, device=OPENVINO_DEVICE)
+                inputs = self._get_asr_inputs(processor, audio_data)
+                outputs = ov_model.generate(**inputs, max_new_tokens=3, do_sample=False)
+                self.assertEqual(outputs.shape[1], inputs["input_ids"].shape[1] + 3)
+            del ov_model
+            gc.collect()

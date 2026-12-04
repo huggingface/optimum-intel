@@ -969,6 +969,10 @@ def _main_quantize(
             ):
                 # a VLM with a sequence classification head is exported as VLM parts
                 model_cls_name = "OVModelForVisualSequenceClassification"
+            elif library_name == "transformers" and task == "token-classification" and model_type == "qwen3_asr":
+                # the Qwen3 forced aligner is exported as the Qwen3-ASR parts (audio encoder, text embeddings,
+                # language model)
+                model_cls_name = "OVModelForQwen3ASRForcedAligner"
             model_cls = getattr(__import__("optimum.intel", fromlist=[model_cls_name]), model_cls_name)
         except (AttributeError, ImportError, KeyError) as e:
             raise RuntimeError(f"Wasn't able to locate OpenVINO class for task {original_task} ({task}).") from e

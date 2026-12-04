@@ -710,6 +710,11 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
         "text_embeddings": 2,
         "language_model": 30,
     },
+    "qwen3_asr_forced_aligner": {
+        "audio_encoder": 36,
+        "text_embeddings": 2,
+        "language_model": 30,
+    },
     "fun_asr": {
         "encoder": 46,
         "decoder": 30,
