@@ -32,7 +32,8 @@ from utils_tests import (
     get_num_quantized_nodes,
 )
 
-from optimum.intel import OVModelForQwen3ASRForcedAligner, OVModelForSpeechSeq2Seq
+from optimum.exporters.openvino import main_export
+from optimum.intel import OVModelForQwen3ASRForcedAligner, OVModelForSpeechSeq2Seq, OVModelForTokenClassification
 from optimum.intel.openvino.utils import TemporaryDirectory
 from optimum.intel.utils.import_utils import is_transformers_version
 
@@ -722,3 +723,30 @@ class OVQwen3ASRHFTest(unittest.TestCase):
                 self.assertEqual(outputs.shape[1], inputs["input_ids"].shape[1] + 3)
             del ov_model
             gc.collect()
+
+    def test_load_with_the_wrong_class(self):
+        # the speech recognition model and the forced aligner share `model_type`, only `architectures` tells them apart
+        with TemporaryDirectory() as asr_dir, TemporaryDirectory() as aligner_dir:
+            OVModelForSpeechSeq2Seq.from_pretrained(MODEL_NAMES["qwen3_asr_hf"], export=True).save_pretrained(asr_dir)
+            OVModelForQwen3ASRForcedAligner.from_pretrained(
+                MODEL_NAMES["qwen3_asr_forced_aligner"], export=True
+            ).save_pretrained(aligner_dir)
+
+            with self.assertRaisesRegex(ValueError, "OVModelForQwen3ASRForcedAligner"):
+                OVModelForSpeechSeq2Seq.from_pretrained(aligner_dir)
+            with self.assertRaisesRegex(ValueError, "OVModelForSpeechSeq2Seq"):
+                OVModelForQwen3ASRForcedAligner.from_pretrained(asr_dir)
+            with self.assertRaisesRegex(ValueError, "OVModelForSpeechSeq2Seq"):
+                OVModelForTokenClassification.from_pretrained(asr_dir)
+            self.assertIsInstance(
+                OVModelForTokenClassification.from_pretrained(aligner_dir), OVModelForQwen3ASRForcedAligner
+            )
+
+    def test_qwen_asr_checkpoint_needs_transformers_4_57_6(self):
+        # the `qwen_asr` layout is only exported with transformers==4.57.6: the error names that version instead of
+        # failing later on the missing `thinker` submodule
+        with TemporaryDirectory() as tmpdir:
+            with self.assertRaisesRegex(ValueError, "transformers==4.57.6"):
+                main_export(
+                    model_name_or_path=MODEL_NAMES["qwen3_asr"], output=tmpdir, task="automatic-speech-recognition"
+                )

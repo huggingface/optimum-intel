@@ -1523,6 +1523,11 @@ class OVModelForSpeechSeq2Seq(OVModelForSeq2SeqLM):
             config.is_encoder_decoder = True
             return _OVModelForFunAsr._from_pretrained(model_id, config, **kwargs)
         if getattr(config, "model_type", None) == "qwen3_asr":
+            if "Qwen3ASRForTokenClassification" in (getattr(config, "architectures", None) or []):
+                raise ValueError(
+                    f"{model_id} is a Qwen3 forced aligner (Qwen3ASRForTokenClassification), load it with "
+                    "`OVModelForQwen3ASRForcedAligner` instead of `OVModelForSpeechSeq2Seq`."
+                )
             if not _OVModelForQwen3ASR._is_split_export(model_id, **kwargs):
                 logger.warning(
                     "The Qwen3-ASR encoder/decoder export format is deprecated. Re-export the model with the "
@@ -1837,6 +1842,12 @@ class OVModelForQwen3ASRForcedAligner(_OVModelForQwen3ASR):
 
     @classmethod
     def _from_pretrained(cls, model_id: Union[str, Path], config: PretrainedConfig, **kwargs):
+        architectures = getattr(config, "architectures", None) or []
+        if architectures and "Qwen3ASRForTokenClassification" not in architectures:
+            raise ValueError(
+                f"{model_id} is not a Qwen3 forced aligner (architectures: {architectures}); a Qwen3-ASR speech "
+                "recognition model is loaded with `OVModelForSpeechSeq2Seq`."
+            )
         if not cls._is_split_export(model_id, **kwargs):
             raise ValueError(
                 f"{model_id} is not an OpenVINO export of the Qwen3 forced aligner: re-export it with "

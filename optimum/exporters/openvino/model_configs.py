@@ -281,6 +281,7 @@ from optimum.exporters.openvino.utils import (
     GRANITEMOEHYBRID_ATTENTION_LAYER_TYPE,
     GRANITEMOEHYBRID_MAMBA_LAYER_TYPE,
     LTX2_ROPE_INPUTS,
+    check_transformers_version_compatibility,
     has_ltx2_extended_guidance_inputs,
 )
 from optimum.exporters.tasks import TasksManager
@@ -5242,6 +5243,8 @@ class Qwen3ASROpenVINOConfig(BaseVLMOpenVINOConfig):
         else:
             self.MIN_TRANSFORMERS_VERSION = "4.57.6"
             self.MAX_TRANSFORMERS_VERSION = "4.57.6"
+        # the class bounds cover both layouts, so check the bounds of this layout before its submodels are picked
+        check_transformers_version_compatibility(self)
         thinker_config = getattr(config, "thinker_config", config)
         audio_config = getattr(thinker_config, "audio_config", None)
         if behavior == Qwen3ASRConfigBehavior.AUDIO_ENCODER and audio_config is not None:
