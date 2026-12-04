@@ -667,6 +667,7 @@ MULTI_MODAL_TEXT_GENERATION_MODELS = [
     "qwen4",
     "lfm3_vl",
     "lfm3_omni",
+    "voxtral_realtime",
 ]
 
 
