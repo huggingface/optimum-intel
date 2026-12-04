@@ -379,7 +379,6 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
         "convert": [
             "ConvertConvertLike",
             "DecomposeListTupleResults",
-            "PrimListUnpackReplacer",
             "ListConstructReplacer",
             "ReverseShapeAndTypeInfer",
             "SharedOpOptimization",
