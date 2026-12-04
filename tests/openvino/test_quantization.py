@@ -1354,6 +1354,7 @@ class OVWeightCompressionTest(unittest.TestCase):
                         "speaker_encoder": {},
                         "codec_encoder": {},
                         "codec_decoder": {},
+                        "codec_decoder_stateful": {},
                     },
                 ),
                 (
@@ -1370,6 +1371,7 @@ class OVWeightCompressionTest(unittest.TestCase):
                         "speaker_encoder": {},
                         "codec_encoder": {},
                         "codec_decoder": {},
+                        "codec_decoder_stateful": {},
                     },
                 ),
             ]
