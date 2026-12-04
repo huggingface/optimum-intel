@@ -91,6 +91,7 @@ from .modeling_sam import OVSamModel
 from .modeling_seq2seq import (
     OVModelForImageTextToText,
     OVModelForPix2Struct,
+    OVModelForQwen3ASRForcedAligner,
     OVModelForSeq2SeqLM,
     OVModelForSpeechSeq2Seq,
     OVModelForVision2Seq,

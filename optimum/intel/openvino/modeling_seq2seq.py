@@ -31,6 +31,7 @@ from transformers import (
     AutoModelForImageTextToText,
     AutoModelForSeq2SeqLM,
     AutoModelForSpeechSeq2Seq,
+    AutoModelForTokenClassification,
     GenerationConfig,
     Pix2StructForConditionalGeneration,
     PretrainedConfig,
@@ -38,7 +39,7 @@ from transformers import (
 )
 from transformers.file_utils import add_start_docstrings, add_start_docstrings_to_model_forward
 from transformers.generation import GenerationMixin
-from transformers.modeling_outputs import BaseModelOutput, Seq2SeqLMOutput
+from transformers.modeling_outputs import BaseModelOutput, Seq2SeqLMOutput, TokenClassifierOutput
 from transformers.utils import http_user_agent
 from transformers.utils.hub import cached_file
 
@@ -1522,6 +1523,11 @@ class OVModelForSpeechSeq2Seq(OVModelForSeq2SeqLM):
             config.is_encoder_decoder = True
             return _OVModelForFunAsr._from_pretrained(model_id, config, **kwargs)
         if getattr(config, "model_type", None) == "qwen3_asr":
+            if "Qwen3ASRForTokenClassification" in (getattr(config, "architectures", None) or []):
+                raise ValueError(
+                    f"{model_id} is a Qwen3 forced aligner (Qwen3ASRForTokenClassification), load it with "
+                    "`OVModelForQwen3ASRForcedAligner` instead of `OVModelForSpeechSeq2Seq`."
+                )
             if not _OVModelForQwen3ASR._is_split_export(model_id, **kwargs):
                 logger.warning(
                     "The Qwen3-ASR encoder/decoder export format is deprecated. Re-export the model with the "
@@ -1675,8 +1681,12 @@ class _OVModelForQwen3ASR(OVModelForSpeechSeq2Seq):
         decoder_attention_mask=None,
         input_ids=None,
         feature_attention_mask=None,
+        input_features_mask=None,
         **kwargs,
     ):
+        # the HuggingFace-native processor (transformers>=5.13) names the mel frame mask `input_features_mask`
+        if feature_attention_mask is None:
+            feature_attention_mask = input_features_mask
         input_ids = decoder_input_ids if decoder_input_ids is not None else input_ids
         if input_ids is None:
             raise ValueError("Qwen3-ASR generation requires `decoder_input_ids` or `input_ids`.")
@@ -1811,6 +1821,66 @@ class _OVModelForQwen3ASR(OVModelForSpeechSeq2Seq):
         **kwargs,
     ):
         return super(OVModelForSpeechSeq2Seq, cls)._from_pretrained(model_id, config, **kwargs)
+
+
+class OVModelForQwen3ASRForcedAligner(_OVModelForQwen3ASR):
+    """
+    OpenVINO runtime for Qwen3ASRForTokenClassification, the Qwen3 forced aligner (e.g.
+    `Qwen/Qwen3-ForcedAligner-0.6B-hf`, transformers>=5.13), which predicts word timestamps for a known transcript.
+    The model parts are the ones of Qwen3-ASR (audio encoder, text embeddings, language model), but the language model
+    ends in the classification head: one forward pass gives the timestamp class logits of every token, decoded with
+    `processor.decode_forced_alignment`. Nothing is generated.
+    """
+
+    export_feature = "token-classification"
+    auto_model_class = AutoModelForTokenClassification
+
+    @classmethod
+    def _export(cls, model_id: str, config: PretrainedConfig, task: Optional[str] = None, **kwargs):
+        # a single forward pass: the exporter has no "token-classification-with-past" task
+        return super()._export(model_id, config, task=task or cls.export_feature, **kwargs)
+
+    @classmethod
+    def _from_pretrained(cls, model_id: Union[str, Path], config: PretrainedConfig, **kwargs):
+        architectures = getattr(config, "architectures", None) or []
+        if architectures and "Qwen3ASRForTokenClassification" not in architectures:
+            raise ValueError(
+                f"{model_id} is not a Qwen3 forced aligner (architectures: {architectures}); a Qwen3-ASR speech "
+                "recognition model is loaded with `OVModelForSpeechSeq2Seq`."
+            )
+        if not cls._is_split_export(model_id, **kwargs):
+            raise ValueError(
+                f"{model_id} is not an OpenVINO export of the Qwen3 forced aligner: re-export it with "
+                f"`{cls.__name__}.from_pretrained(model_id, export=True)`."
+            )
+        return super()._from_pretrained(model_id, config, **kwargs)
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: Optional[torch.LongTensor] = None,
+        input_features: Optional[torch.FloatTensor] = None,
+        input_features_mask: Optional[torch.LongTensor] = None,
+        **kwargs,
+    ) -> TokenClassifierOutput:
+        if attention_mask is None:
+            attention_mask = torch.ones_like(input_ids)
+        inputs_embeds = torch.as_tensor(self.language_model.embed_tokens(input_ids))
+        if input_features is not None:
+            if input_features_mask is None:
+                raise ValueError("`input_features_mask` is required with `input_features`.")
+            audio_features, audio_feature_lens = self._process_audio_inputs(input_features, input_features_mask)
+            inputs_embeds = self._merge_audio_embeddings(input_ids, inputs_embeds, audio_features, audio_feature_lens)
+
+        position_ids, _ = self._get_prefill_positions(attention_mask)
+        # without past_key_values the language model starts from a fresh state
+        logits = self.language_model(
+            None, inputs_embeds=inputs_embeds, attention_mask=attention_mask, position_ids=position_ids
+        ).logits
+        return TokenClassifierOutput(logits=logits)
+
+    def generate(self, *args, **kwargs):
+        raise NotImplementedError(f"{self.__class__.__name__} predicts timestamps, it does not generate.")
 
 
 class _OVModelForWhisper(OVModelForSpeechSeq2Seq, WhisperForConditionalGeneration):

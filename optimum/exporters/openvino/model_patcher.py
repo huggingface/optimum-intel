@@ -5144,6 +5144,38 @@ class Qwen3OmniMoeAudioEncoderPatcher(ModelPatcher):
                 del layer.self_attn.config._orig_attn_implementation
 
 
+class Qwen3ASRAudioEncoderPatcher(Qwen3OmniMoeAudioEncoderPatcher):
+    """
+    Exports the Qwen3-ASR audio encoder with the windowed forward of `Qwen3OmniMoeAudioEncoderPatcher`, which ends in
+    the `proj1` / `act` / `proj2` projection of the `qwen_asr` audio tower. In the HuggingFace-native layout
+    (transformers>=5.13) that projection is the separate `Qwen3ASRMultiModalProjector`, which
+    `Qwen3ASROpenVINOConfig.get_model_for_behavior` hands over as `_ov_multi_modal_projector`: its layers are attached
+    under those names for the export, so both layouts give the same graph.
+    """
+
+    def __init__(
+        self,
+        config: "OpenVINOConfig",
+        model: "PreTrainedModel",
+        model_kwargs: Optional[Dict[str, Any]] = None,
+    ):
+        self._attached_projection = False
+        projector = getattr(model, "_ov_multi_modal_projector", None)
+        if projector is not None:
+            model.proj1 = projector.linear_1
+            model.act = projector.act
+            model.proj2 = projector.linear_2
+            self._attached_projection = True
+        super().__init__(config, model, model_kwargs)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        if self._attached_projection:
+            for name in ("proj1", "act", "proj2"):
+                delattr(self._model, name)
+            self._attached_projection = False
+
+
 class _Qwen3OmniMoeLMPatcherMixin:
     # Subclasses assign `_moe_block_cls` and `_patched_moe_forward` in their own __init__
     # before calling super().__init__ — referenced class-body values wouldn't resolve because
@@ -12693,15 +12725,37 @@ class Qwen3_5MoeMTPModelPatcher(Qwen3_5MTPModelPatcher):
 
 
 # Qwen3ASRForConditionalGeneration only exposes generate(), so the base patcher has no forward to wrap.
-# Route the language export through thinker.model/lm_head and make its KV cache traceable.
+# Route the language export through the text model and the output head and make its KV cache traceable.
 # Original model: https://github.com/QwenLM/Qwen3-ASR/blob/c17a131fe028b2e428b6e80a33d30bb4fa57b8df/qwen_asr/core/transformers_backend/modeling_qwen3_asr.py#L1311-L1362
+# HuggingFace-native model (transformers>=5.13): https://github.com/huggingface/transformers/blob/v5.15.1/src/transformers/models/qwen3_asr/modeling_qwen3_asr.py#L469
 class Qwen3ASRLanguageModelPatcher(OVDecoderModelPatcher):
+    """
+    Exports the Qwen3-ASR language model from `inputs_embeds`, with (3, batch, sequence) `position_ids` for both
+    checkpoint layouts:
+    - `qwen_asr` layout: `thinker.model` uses M-RoPE, and `thinker.lm_head` is the output head;
+    - HuggingFace-native layout: `model.language_model` is a Qwen3 decoder with 1D RoPE. The three M-RoPE rows are
+      equal for audio and text tokens, so the first row is its `position_ids`, and the exported model keeps the same
+      inputs as the `qwen_asr` one.
+    """
+
+    # output head of the HuggingFace-native layout
+    _output_head_name = "lm_head"
+
     def __init__(
         self,
         config: "OpenVINOConfig",
         model: "PreTrainedModel",
         model_kwargs: Optional[Dict[str, Any]] = None,
     ):
+        if hasattr(model, "thinker"):
+            text_model, output_head, is_hf_layout = model.thinker.model, model.thinker.lm_head, False
+        else:
+            text_model, output_head, is_hf_layout = (
+                model.model.language_model,
+                getattr(model, self._output_head_name),
+                True,
+            )
+
         def language_forward(
             self,
             attention_mask,
@@ -12719,15 +12773,20 @@ class Qwen3ASRLanguageModelPatcher(OVDecoderModelPatcher):
             elif past_key_values is None:
                 past_key_values = DynamicCache()
 
-            outputs = self.thinker.model(
+            text_model_kwargs = {}
+            if is_hf_layout:
+                position_ids = position_ids[0]
+            else:
+                text_model_kwargs["cache_position"] = cache_position
+            outputs = text_model(
                 inputs_embeds=inputs_embeds,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
                 past_key_values=past_key_values,
                 use_cache=use_cache,
-                cache_position=cache_position,
+                **text_model_kwargs,
             )
-            logits = self.thinker.lm_head(outputs[0])
+            logits = output_head(outputs[0])
             return logits, postprocess_past_key_values(outputs.past_key_values)
 
         model.__orig_forward = model.forward
@@ -12738,6 +12797,16 @@ class Qwen3ASRLanguageModelPatcher(OVDecoderModelPatcher):
         super().__exit__(exc_type, exc_value, traceback)
         self._model.forward = self._model.__orig_forward
         del self._model.__orig_forward
+
+
+class Qwen3ASRForTokenClassificationLanguageModelPatcher(Qwen3ASRLanguageModelPatcher):
+    """
+    Exports the language model of Qwen3ASRForTokenClassification (the Qwen3 forced aligner): the same Qwen3 decoder,
+    ending in the `score` classification head instead of `lm_head`. The `logits` output holds the class logits of
+    every token (the timestamp classes of the aligner).
+    """
+
+    _output_head_name = "score"
 
 
 class FunASRModelPatcher(OVSeq2SeqModelPatcher):

@@ -2642,6 +2642,24 @@ class DummyQwen3OmniMoeAudioInputGenerator(DummyInputGenerator):
         return super().generate(input_name, framework, int_dtype, float_dtype)
 
 
+class DummyQwen3ASRAudioInputGenerator(DummyQwen3OmniMoeAudioInputGenerator):
+    """
+    Audio encoder inputs of Qwen3-ASR with conv chunks of `n_window * 2` mel frames, the chunk length of the runtime
+    (`OVQwen3AudioEncoder._prepare_inputs`), so the dummy positions stay inside the sinusoidal position table of models
+    with a short one.
+    """
+
+    def __init__(self, task: str, normalized_config: NormalizedVisionConfig, batch_size: int = 3, **kwargs):
+        super().__init__(task, normalized_config, batch_size=batch_size, **kwargs)
+        self.time_in = normalized_config.config.n_window * 2
+        aftercnn_time = self.time_in
+        for _ in range(3):  # three convolutions with kernel 3, stride 2 and padding 1
+            aftercnn_time = (aftercnn_time - 1) // 2 + 1
+        self.aftercnn_time = aftercnn_time
+        window_aftercnn = self.aftercnn_time * self.chunks_per_window
+        self._cu_seqlens = [window * window_aftercnn for window in range(self.num_windows + 1)]
+
+
 class DummyQwen3OmniMoeLMInputGenerator(DummyQwen3VLLMInputGenerator):
     def generate(
         self,

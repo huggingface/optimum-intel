@@ -218,6 +218,8 @@ HUB_MODEL_NAMES = {
     "qwen3_5_moe_mtp_legacy_weights": "optimum-intel-internal-testing/tiny-random-qwen3.5-moe-mtp-legacy",
     "qwen3_5_moe_dflash": "optimum-intel-internal-testing/tiny-random-qwen3.5-moe-dflash",
     "qwen3_asr": "optimum-intel-internal-testing/tiny-random-qwen3-asr",
+    "qwen3_asr_hf": "optimum-intel-internal-testing/tiny-random-qwen3-asr-hf",
+    "qwen3_asr_forced_aligner": "optimum-intel-internal-testing/tiny-random-qwen3-forced-aligner-hf",
     "qwen3_dflash": "optimum-intel-internal-testing/tiny-random-qwen3-dflash",
     "qwen3_deepspec_dflash": "optimum-intel-internal-testing/tiny-random-qwen3-deepspec-dflash",
     "qwen3_dflash2": "optimum-intel-internal-testing/tiny-random-qwen3-dflash2",
@@ -735,6 +737,16 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
         "text_embeddings": 2,
         "language_model": 30,
     },
+    "qwen3_asr_hf": {
+        "audio_encoder": 36,
+        "text_embeddings": 2,
+        "language_model": 30,
+    },
+    "qwen3_asr_forced_aligner": {
+        "audio_encoder": 36,
+        "text_embeddings": 2,
+        "language_model": 30,
+    },
     "fun_asr": {
         "encoder": 46,
         "decoder": 30,
@@ -1127,6 +1139,8 @@ TEST_NAME_TO_MODEL_TYPE = {
     "qwen3_vl_eagle3": "llama",
     "qwen3_vl_eagle3_target": "qwen3_vl",
     "qwen3_vl_embedding": "qwen3_vl",
+    "qwen3_asr_hf": "qwen3_asr",
+    "qwen3_asr_forced_aligner": "qwen3_asr",
     "swin-window": "swin",
     "vit-with-attentions": "vit",
     "vit-with-hidden-states": "vit",
@@ -1153,6 +1167,23 @@ def get_transformers_versions(model_type, library_name="transformers", task=None
 def is_model_type_transformers_compatible(model_type, library_name="transformers", task=None):
     min_transformers, max_transformers = get_transformers_versions(model_type, library_name, task)
     return is_transformers_version(">=", min_transformers) and is_transformers_version("<=", max_transformers)
+
+
+# Test names whose fixture needs other transformers versions than the export config of its model type, which covers
+# several checkpoint layouts: the `qwen_asr` Qwen3-ASR checkpoints need transformers==4.57.6 (and the `qwen_asr`
+# package), the HuggingFace-native ones transformers>=5.13
+_TEST_NAME_TO_TRANSFORMERS_VERSIONS = {
+    "qwen3_asr": ("4.57.6", "4.57.6"),
+    "qwen3_asr_hf": ("5.13.0", None),
+    "qwen3_asr_forced_aligner": ("5.13.0", None),
+}
+
+
+def is_test_name_transformers_compatible(test_name):
+    min_transformers, max_transformers = _TEST_NAME_TO_TRANSFORMERS_VERSIONS.get(test_name, (None, None))
+    return (min_transformers is None or is_transformers_version(">=", min_transformers)) and (
+        max_transformers is None or is_transformers_version("<=", max_transformers)
+    )
 
 
 def get_supported_model_for_library(library_name):
