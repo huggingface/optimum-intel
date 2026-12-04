@@ -6778,10 +6778,14 @@ class Phi4MMLanguageModelPatcher(OVDecoderModelPatcher):
         model: "PreTrainedModel",
         model_kwargs: Optional[Dict[str, Any]] = None,
     ):
-        if hasattr(model.config, "vision_lora") and model.config.vision_lora is not None:
-            model.set_lora_adapter("vision")
-        if hasattr(model.config, "speech_lora") and model.config.speech_lora is not None:
-            model.set_lora_adapter("speech")
+        # The remote-code model wraps the language model with "vision" and "speech" LoRA adapters.
+        # They are disabled, so only the base weights are exported (as the original model does for text-only inputs).
+        # The adapters are expected to be applied at runtime, e.g. with the OpenVINO GenAI LoRA API.
+        if (
+            getattr(model.config, "vision_lora", None) is not None
+            or getattr(model.config, "speech_lora", None) is not None
+        ):
+            model.unset_lora_adapter()
 
         # Adopted from https://github.com/huggingface/transformers/blob/v4.51.3/src/transformers/models/phi4_multimodal/modeling_phi4_multimodal.py#L2156-L2178
         # moved audio and vision features processing outside model
