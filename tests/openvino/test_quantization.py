@@ -2714,6 +2714,21 @@ class OVQuantizationConfigTest(unittest.TestCase):
 
         self.compare_config_dict_to_config_object(quantization_config, ov_config.quantization_config)
 
+    @parameterized.expand(
+        [
+            ({"bits": 16}, "Only support quantization to", "Only support 8-bit for static quantization"),
+            ({"num_samples": -1}, "`num_samples` is expected", "`num_samples` is expected"),
+        ]
+    )
+    def test_config_from_invalid_dict(self, quantization_config: dict, wq_error: str, fq_error: str):
+        # Neither config class accepts these values, so both validation errors are reported
+        with self.assertRaises(ValueError) as cm:
+            OVConfig(quantization_config=quantization_config)
+        message = str(cm.exception)
+        self.assertIn("does not match the expected structure", message)
+        self.assertIn(wq_error, message)
+        self.assertIn(fq_error, message)
+
     @parameterized.expand(DEFAULT_CONFIGURATIONS)
     def test_named_default_configurations(self, config_id: str):
         custom_configuration = self.DEFAULT_CONFIGURATIONS[config_id]
