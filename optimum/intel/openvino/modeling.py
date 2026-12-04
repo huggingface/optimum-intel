@@ -295,6 +295,15 @@ class OVModelForTokenClassification(OVModel):
     def __init__(self, model=None, config=None, **kwargs):
         super().__init__(model, config, **kwargs)
 
+    @classmethod
+    def _from_pretrained(cls, model_id: Union[str, Path], config: PretrainedConfig, *args, **kwargs):
+        # the Qwen3 forced aligner is exported as the Qwen3-ASR model parts, not as a single openvino_model.xml
+        if getattr(config, "model_type", None) == "qwen3_asr":
+            from .modeling_seq2seq import OVModelForQwen3ASRForcedAligner
+
+            return OVModelForQwen3ASRForcedAligner._from_pretrained(model_id, config, *args, **kwargs)
+        return super()._from_pretrained(model_id, config, *args, **kwargs)
+
     @add_start_docstrings_to_model_forward(
         INPUTS_DOCSTRING.format("batch_size, sequence_length")
         + TOKEN_CLASSIFICATION_EXAMPLE.format(
