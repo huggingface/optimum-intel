@@ -328,7 +328,8 @@ class OVModelIntegrationTest(unittest.TestCase):
             folder_contents = os.listdir(tmpdirname)
             self.assertTrue(OV_ENCODER_NAME in folder_contents)
             self.assertTrue(OV_DECODER_NAME in folder_contents)
-            self.assertTrue(OV_DECODER_WITH_PAST_NAME in folder_contents)
+            self.assertIsNone(loaded_model.decoder_with_past)
+            self.assertFalse(OV_DECODER_WITH_PAST_NAME in folder_contents)
             model = OVModelForSeq2SeqLM.from_pretrained(tmpdirname, device="cpu", ov_config=F32_CONFIG)
             # compile only
             compile_only_model = OVModelForSeq2SeqLM.from_pretrained(
@@ -336,7 +337,7 @@ class OVModelIntegrationTest(unittest.TestCase):
             )
             self.assertIsInstance(compile_only_model.encoder.model, ov.CompiledModel)
             self.assertIsInstance(compile_only_model.decoder.model, ov.CompiledModel)
-            self.assertIsInstance(compile_only_model.decoder_with_past.model, ov.CompiledModel)
+            self.assertIsNone(compile_only_model.decoder_with_past)
             outputs = compile_only_model.generate(**tokens)
             self.assertTrue(torch.equal(loaded_model_outputs, outputs))
             del compile_only_model
