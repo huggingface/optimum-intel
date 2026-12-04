@@ -2059,6 +2059,8 @@ class OVPipelineQuantizationConfig(OVQuantizationConfigBase):
     def to_dict(self) -> Dict[str, Any]:
         result = super().to_dict()
         result["quantization_configs"] = {name: config.to_dict() for name, config in self.quantization_configs.items()}
+        if self.default_config is not None:
+            result["default_config"] = self.default_config.to_dict()
         return result
 
     def post_init(self):
