@@ -96,7 +96,7 @@ jobs:
 
       - name: Scoped Config Validation with NNCF develop
         run: |
-          uv pip install "nncf @ git+https://github.com/openvinotoolkit/nncf.git@develop"
+          uv pip install "nncf @ git+https://github.com/openvinotoolkit/nncf.git@develop" "transformers>=4.51,<5.16"
           pytest tests/openvino/test_quantization.py -k "scoped_config" --durations=0
 
       # The DSpark tests use the tiny MiniCPM-V 4.7 DSpark draft. test_genai runs single-request speculative decoding
