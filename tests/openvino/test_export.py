@@ -141,6 +141,7 @@ class ExportModelTest(unittest.TestCase):
         "lfm3": OVModelForCausalLM,
         "lfm3_vl": OVModelForVisualCausalLM,
         "lfm3_omni": OVModelForVisualCausalLM,
+        "bagel": OVModelForVisualCausalLM,
         "minicpm5_moe": OVModelForCausalLM,
         "qwen3_asr": OVModelForSpeechSeq2Seq,
         "fun_asr": OVModelForSpeechSeq2Seq,
@@ -703,6 +704,18 @@ class LTXVideoExportContractTest(unittest.TestCase):
                 self.assertEqual(tuple(decoder_inputs["timestep"].shape), (2,))
                 self.assertEqual(decoder_inputs["timestep"].dtype, torch.float32)
                 self.assertEqual(decoder_config.inputs["timestep"], {0: "batch_size"})
+
+
+class BagelExportPortTest(unittest.TestCase):
+    def test_bagel_port_without_generation_expert_is_rejected(self):
+        from optimum.exporters.openvino.model_configs import BagelOpenVINOConfig
+
+        layer = SimpleNamespace(self_attn=SimpleNamespace())
+        model = SimpleNamespace(
+            model=SimpleNamespace(language_model=SimpleNamespace(layers=[layer])), config=SimpleNamespace()
+        )
+        with self.assertRaisesRegex(ValueError, "q_proj_moe_gen.*norm_moe_gen.*max_latent_size"):
+            BagelOpenVINOConfig._check_transformers_port(model)
 
 
 class CustomExportModelTest(unittest.TestCase):

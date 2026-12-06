@@ -1,8 +1,10 @@
 import base64
 import copy
 import enum
+import fnmatch
 import hashlib
 import importlib
+import importlib.util
 import inspect
 import io
 import logging
@@ -23,7 +25,7 @@ import numpy as np
 import openvino
 import openvino as ov
 import torch
-from huggingface_hub import hf_hub_download, snapshot_download
+from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from huggingface_hub.constants import HUGGINGFACE_HUB_CACHE
 from huggingface_hub.utils import EntryNotFoundError
 from openvino._offline_transformations import apply_moc_transformations, compress_model_transformation
@@ -1188,6 +1190,15 @@ class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, GenerationMixin
             compile=compile_model and not quantization_config,
             **kwargs,
         )
+        if getattr(model, "_needs_hub_source", False) and not os.path.isdir(model_id):
+            # for files of a Hub export that load on first use
+            model._hub_source = {
+                "repo_id": model_id,
+                "token": token,
+                "revision": revision,
+                "cache_dir": cache_dir,
+                "local_files_only": local_files_only,
+            }
 
         if quantization_config:
             if hasattr(config, "name_or_path"):
@@ -9590,6 +9601,773 @@ class _OVLfm3OmniForCausalLM(_OVLfm3VlForCausalLM):
         )
 
 
+class OVBagelModelPart(OVModelPart):
+    """A stateless BAGEL model: numpy inputs and outputs through one reused infer request."""
+
+    _infer_request = None
+
+    def compile(self):
+        device = self._device
+        if self.request is not None or not (device == "NPU" or device.startswith("NPU.")):
+            return super().compile()
+        # NPUW_BAGEL compiles static-shape variants of the dynamic models (openvinotoolkit/openvino#39661); the keys
+        # only apply to this compile, so a later `.to("CPU")` does not pass them to another plugin
+        base_config = self.ov_config
+        self.ov_config = {"NPU_USE_NPUW": "YES", "NPUW_BAGEL": "YES", **base_config}
+        try:
+            super().compile()
+        except RuntimeError as error:
+            if "NPUW_BAGEL" not in str(error):
+                raise
+            raise RuntimeError(
+                "BAGEL on NPU needs an OpenVINO build whose NPU plugin supports NPUW_BAGEL "
+                "(openvinotoolkit/openvino#39661, not in a release yet)."
+            ) from error
+        finally:
+            self.ov_config = base_config
+
+    def forward(self, inputs: Dict[str, np.ndarray], outputs: Optional[List[str]] = None) -> Dict[str, np.ndarray]:
+        self.compile()
+        if self._infer_request is None:
+            self._infer_request = self.request.create_infer_request()
+        # the inputs (KV caches included) are not modified during the call, so they are shared, not copied
+        self._infer_request.infer(inputs, share_inputs=True)
+        # copies: the request reuses its output buffers, while KV caches outlive the call
+        return {name: self._infer_request.get_tensor(name).data.copy() for name in outputs or self.output_names}
+
+    def clear_requests(self):
+        super().clear_requests()
+        self._infer_request = None
+
+
+class OVBagelLanguageModel(OVModelWithEmbedForCausalLM):
+    """The stateful understanding language model. On NPU it compiles as an NPUW LLM and the token embeddings run on CPU."""
+
+    # the compiler keeps Power and ReduceMean of the RMSNorm in higher precision, as the f16 square of BAGEL's residual
+    # stream overflows; keys in `ov_config` take precedence
+    _NPU_CONFIG = {
+        "NPU_USE_NPUW": "YES",
+        "NPUW_LLM": "YES",
+        "NPUW_LLM_PREFILL_HINT": "STATIC",
+        "NPU_COMPILATION_MODE_PARAMS": "compute-layers-with-higher-precision=Power,ReduceMean",
+    }
+
+    @property
+    def _on_npu(self) -> bool:
+        return self._device == "NPU" or self._device.startswith("NPU.")
+
+    def compile(self):
+        if self.request is not None or not self._on_npu:
+            return super().compile()
+        # the keys only apply to this compile, so a later `.to("CPU")` does not pass them to another plugin
+        base_config = self.ov_config
+        self.ov_config = {**self._NPU_CONFIG, **base_config}
+        try:
+            super().compile()
+        finally:
+            self.ov_config = base_config
+
+    def _compile_text_emb(self):
+        if self.text_emb_request is None and self._on_npu and not self._compile_only:
+            # a gather of token ids with dynamic shapes, not worth an NPU compile
+            cpu_config = {key: value for key, value in self.ov_config.items() if not key.startswith("NPU")}
+            self.text_emb_request = self._compile_model(self.text_emb_model, "CPU", cpu_config, self.model_save_dir)
+        else:
+            super()._compile_text_emb()
+
+
+class _BagelContext:
+    """A cached multimodal prefix: KV cache plus the next RoPE position."""
+
+    def __init__(self, num_layers: int, kv_heads: int, head_dim: int):
+        empty = np.zeros((1, kv_heads, 0, head_dim), np.float32)
+        self.past = {f"past_key_values.{i}.{kv}": empty for i in range(num_layers) for kv in ("key", "value")}
+        self.rope = 0
+
+    @property
+    def length(self) -> int:
+        return self.past["past_key_values.0.key"].shape[2]
+
+
+class _OVBagelForCausalLM(OVModelForVisualCausalLM):
+    """
+    BAGEL: visual question answering, text-to-image generation and image editing. Text generation runs the stateful
+    understanding language model through `GenerationMixin`. Image denoising runs the stateless `transformer` (both
+    experts), with the KV cache on the host so that one prompt context is reused across the classifier-free-guidance
+    branches and denoising steps.
+    OpenVINO counterpart of `BagelForConditionalGeneration` (same `generate` / `generate_image` arguments):
+    https://github.com/huggingface/transformers/blob/38b3e74123a005abfd071d2709bbbb017a7919e1/src/transformers/models/bagel/modeling_bagel.py
+    """
+
+    additional_parts = ["transformer", "vae_encoder", "vae_decoder"]
+    # weight compression leaves the vision and VAE models in FP16, as the original OpenVINO BAGEL export
+    _COMPRESS_LANGUAGE_MODEL_ONLY = True
+    # the transformer holds both experts of the language model, so it is compressed as the language model
+    _COMPRESS_WITH_LANGUAGE_MODEL = ["transformer_model"]
+
+    def __init__(
+        self,
+        language_model: ov.Model,
+        text_embeddings: ov.Model,
+        vision_embeddings: ov.Model,
+        config: PretrainedConfig = None,
+        device: str = "CPU",
+        dynamic_shapes: bool = None,
+        ov_config: Optional[Dict[str, str]] = None,
+        model_save_dir: Optional[Union[str, Path, TemporaryDirectory]] = None,
+        quantization_config: Union[OVWeightQuantizationConfig, Dict] = None,
+        **kwargs,
+    ):
+        self.is_dynamic = True
+        self.config = config
+        self.model_save_dir = model_save_dir
+        self._device = device.upper()
+        self.ov_config = {} if ov_config is None else {**ov_config}
+        self.preprocessors = kwargs.get("preprocessors", [])
+        self.main_input_name = "input_ids"
+        self._compile_only = kwargs.get("compile_only", False)
+        self._supports_cache_class = False
+        self.use_cache = True
+        self.generation_config = kwargs.get("generation_config", GenerationConfig.from_model_config(config))
+        self._openvino_config = None
+        if quantization_config:
+            self._openvino_config = OVConfig(quantization_config=quantization_config)
+        self._set_ov_config_parameters()
+
+        self.language_model = OVBagelLanguageModel(
+            language_model,
+            text_embeddings,
+            config=config,
+            device=device,
+            ov_config=ov_config,
+            model_save_dir=model_save_dir,
+            quantization_config=quantization_config,
+            compile=self._compile_only or kwargs.get("compile", True),
+            compile_only=self._compile_only,
+        )
+        self.vision_embeddings = OVBagelModelPart(vision_embeddings, self, model_name="vision_embeddings")
+        for part in self.additional_parts:
+            setattr(self, part, OVBagelModelPart(kwargs[part], self, model_name=part))
+        self._rope_deltas = None
+
+        text = config.text_config
+        self._num_layers = text.num_hidden_layers
+        self._kv_heads = text.num_key_value_heads
+        self._head_dim = getattr(text, "head_dim", None) or text.hidden_size // text.num_attention_heads
+        vae = config.vae_config
+        self._patch_dim = config.latent_patch_size**2 * vae.latent_channels
+        self.latent_downsample = 2 ** (len(vae.channel_multiplier) - 1) * config.latent_patch_size
+        self._frames_models = {}
+
+        if kwargs.get("compile", True) and not self._compile_only:
+            self.compile()
+
+    _needs_hub_source = True
+    _hub_source: Optional[Dict[str, Any]] = None
+
+    def _hub_frames_model_path(self, key: str) -> Optional[Path]:
+        """Downloads the `{key}` model of a Hub export, which is only needed once frames are generated."""
+        if self._hub_source is None:
+            return None
+        xml_path = None
+        try:
+            for suffix in (".xml", ".bin"):
+                downloaded = hf_hub_download(filename=f"openvino_{key}_model{suffix}", **self._hub_source)
+                xml_path = xml_path or Path(downloaded)
+        except EntryNotFoundError:
+            return None
+        return xml_path
+
+    def compile(self):
+        # the transformer (both experts) and the VAE models only serve image generation, they compile on first use
+        self.language_model.compile()
+        self.vision_embeddings.compile()
+
+    def to(self, device: str):
+        self._frames_models = {}
+        return super().to(device)
+
+    @staticmethod
+    def preprocess_inputs(
+        text: str,
+        image: Optional["Image"] = None,
+        processor: Optional[AutoImageProcessor] = None,
+        tokenizer: Optional[PreTrainedTokenizer] = None,
+        config: Optional[PretrainedConfig] = None,
+        video: Optional["VideoInput"] = None,
+        audio: Optional[np.ndarray] = None,
+    ):
+        if processor is None:
+            raise ValueError("Processor is required.")
+        if video is not None or audio is not None:
+            raise ValueError("Bagel only supports text and image inputs.")
+        content = ([{"type": "image"}] if image is not None else []) + [{"type": "text", "text": text}]
+        prompt = processor.apply_chat_template([{"role": "user", "content": content}], add_generation_prompt=True)
+        return processor(text=prompt, images=image, return_tensors="pt")
+
+    def _new_context(self) -> _BagelContext:
+        return _BagelContext(self._num_layers, self._kv_heads, self._head_dim)
+
+    @staticmethod
+    def _check_single_prompt(input_ids):
+        # the prompt is flattened into one context, so a batch would be concatenated into a single prompt
+        if getattr(input_ids, "ndim", 1) == 2 and input_ids.shape[0] != 1:
+            raise ValueError(f"BAGEL generates from one prompt at a time, got a batch of {input_ids.shape[0]}.")
+
+    def _embed(self, input_ids) -> np.ndarray:
+        # a copy: the text embeddings request reuses its output buffer
+        return np.array(self.language_model.embed_tokens(np.asarray(input_ids, np.int64).reshape(1, -1))[0])
+
+    def _run(
+        self,
+        context: _BagelContext,
+        inputs_embeds: np.ndarray,
+        mask: np.ndarray,
+        position_ids: np.ndarray,
+        gen_index: Optional[np.ndarray] = None,
+        x_t: Optional[np.ndarray] = None,
+        timestep: float = 0.0,
+        vae_position_ids: Optional[np.ndarray] = None,
+        keep: bool = True,
+    ) -> Dict[str, np.ndarray]:
+        seq_len = inputs_embeds.shape[0]
+        gen_index = np.zeros(0, np.int64) if gen_index is None else np.asarray(gen_index, np.int64)
+        und_index = np.setdiff1d(np.arange(seq_len), gen_index).astype(np.int64)
+        outputs = self.transformer(
+            {
+                "inputs_embeds": inputs_embeds.astype(np.float32),
+                "und_index": und_index,
+                "gen_index": gen_index,
+                "x_t": np.zeros((0, self._patch_dim), np.float32) if x_t is None else x_t.astype(np.float32),
+                "timestep": np.array([timestep], np.float32),
+                "vae_position_ids": np.zeros(0, np.int64)
+                if vae_position_ids is None
+                else np.asarray(vae_position_ids, np.int64),
+                "attention_mask": mask[None, None].astype(np.float32),
+                "position_ids": np.asarray(position_ids, np.int64),
+                **context.past,
+            },
+            # denoising steps discard the KV cache, and the logits of a `reference_weights` export are never read
+            [name for name in self.transformer.output_names if name != "logits"] if keep else ["v_t"],
+        )
+        if keep:
+            context.past = {
+                name.replace("present.", "past_key_values."): value
+                for name, value in outputs.items()
+                if name.startswith("present.")
+            }
+        return outputs
+
+    @staticmethod
+    def _mask(past_length: int, block_ids: np.ndarray) -> np.ndarray:
+        """Causal over the new tokens, bidirectional inside image blocks (equal non-negative block ids)."""
+        seq_len = block_ids.shape[0]
+        allowed = np.tril(np.ones((seq_len, seq_len), bool))
+        allowed |= (block_ids[:, None] == block_ids[None, :]) & (block_ids[:, None] >= 0)
+        new = np.where(allowed, 0.0, -np.inf).astype(np.float32)
+        return np.concatenate([np.zeros((seq_len, past_length), np.float32), new], 1)
+
+    def _add_text(self, context: _BagelContext, input_ids) -> Dict[str, np.ndarray]:
+        embeds = self._embed(input_ids)
+        seq_len = embeds.shape[0]
+        outputs = self._run(
+            context,
+            embeds,
+            self._mask(context.length, np.full(seq_len, -1)),
+            np.arange(context.rope, context.rope + seq_len),
+        )
+        context.rope += seq_len
+        return outputs
+
+    def _image_block(self, inner: np.ndarray) -> np.ndarray:
+        soi, eoi = self._embed([self.config.start_of_image_token_id, self.config.end_of_image_token_id])
+        return np.concatenate([soi[None], inner, eoi[None]], 0)
+
+    def _add_image_block(self, context, embeds, keep=True, **latent_inputs) -> Dict[str, np.ndarray]:
+        # an image block attends bidirectionally and shares a single RoPE position
+        seq_len = embeds.shape[0]
+        outputs = self._run(
+            context,
+            embeds,
+            np.zeros((seq_len, context.length + seq_len), np.float32),
+            np.full(seq_len, context.rope),
+            keep=keep,
+            **latent_inputs,
+        )
+        if keep:
+            context.rope += 1
+        return outputs
+
+    def _add_vit_image(self, context, pixel_values, image_position_ids) -> Dict[str, np.ndarray]:
+        image_embeds = self.vision_embeddings(
+            {
+                "pixel_values": np.asarray(pixel_values, np.float32),
+                "position_ids": np.asarray(image_position_ids, np.int64),
+            }
+        )["image_embeds"]
+        return self._add_image_block(context, self._image_block(image_embeds))
+
+    def _latent_position_ids(self, height: int, width: int) -> np.ndarray:
+        h, w = height // self.latent_downsample, width // self.latent_downsample
+        return (np.arange(h)[:, None] * self.config.max_latent_size + np.arange(w)).reshape(-1)
+
+    def _patchify(self, latents: np.ndarray) -> np.ndarray:
+        p, c = self.config.latent_patch_size, self.config.vae_config.latent_channels
+        _, _, h, w = latents.shape
+        return np.einsum("chpwq->hwpqc", latents[0].reshape(c, h // p, p, w // p, p)).reshape(-1, p * p * c)
+
+    def _unpatchify(self, tokens: np.ndarray, height: int, width: int) -> np.ndarray:
+        p, c = self.config.latent_patch_size, self.config.vae_config.latent_channels
+        h, w = height // self.latent_downsample, width // self.latent_downsample
+        latents = np.einsum("nhwpqc->nchpwq", tokens.reshape(1, h, w, p, p, c))
+        return np.ascontiguousarray(latents.reshape(1, c, h * p, w * p))
+
+    @staticmethod
+    def _combine_guidance(v_t, v_text, v_img, text_scale, img_scale, renorm_min, renorm_type):
+        if renorm_type == "text_channel":
+            v_text_ = v_text + text_scale * (v_t - v_text)
+            scale = torch.norm(v_t, dim=-1, keepdim=True) / (torch.norm(v_text_, dim=-1, keepdim=True) + 1e-8)
+            v_text_ = v_text_ * scale.clamp(min=renorm_min, max=1.0)
+            return v_img + img_scale * (v_text_ - v_img) if v_img is not None else v_text_
+        guided = v_text + text_scale * (v_t - v_text)
+        if v_img is not None:
+            guided = v_img + img_scale * (guided - v_img)
+        if renorm_type == "global":
+            scale = torch.norm(v_t) / (torch.norm(guided) + 1e-8)
+        elif renorm_type == "channel":
+            scale = torch.norm(v_t, dim=-1, keepdim=True) / (torch.norm(guided, dim=-1, keepdim=True) + 1e-8)
+        else:
+            raise ValueError(f"Unknown cfg_renorm_type {renorm_type}")
+        return guided * scale.clamp(min=renorm_min, max=1.0)
+
+    def _latent_block(self, context, x_t, timestep, latent_position_ids, keep):
+        num_tokens = x_t.shape[0]
+        embeds = self._image_block(np.zeros((num_tokens, self.config.text_config.hidden_size), np.float32))
+        return self._add_image_block(
+            context,
+            embeds,
+            keep=keep,
+            gen_index=np.arange(1, num_tokens + 1),
+            x_t=x_t,
+            timestep=timestep,
+            vae_position_ids=latent_position_ids,
+        )
+
+    def _add_vae_image(self, context, vae_pixel_values):
+        latents = self.vae_encoder({"pixel_values": np.asarray(vae_pixel_values, np.float32)})["latent"]
+        height, width = vae_pixel_values.shape[-2:]
+        self._latent_block(context, self._patchify(latents), 0.0, self._latent_position_ids(height, width), True)
+
+    def _velocity(self, context, x_t, timestep, latent_position_ids) -> np.ndarray:
+        return self._latent_block(context, x_t, timestep, latent_position_ids, keep=False)["v_t"]
+
+    def _model_dir(self) -> Optional[Path]:
+        model_dir = self.model_save_dir
+        if isinstance(model_dir, TemporaryDirectory):
+            model_dir = model_dir.name
+        return Path(model_dir) if model_dir is not None else None
+
+    def _frames_model(self, name: str, num_frames: int) -> Optional[OVBagelModelPart]:
+        """The `{name}_{num_frames}img` model of an export with `num_frames`, loaded on first use; None if absent."""
+        key = f"{name}_{num_frames}img"
+        if key not in self._frames_models:
+            model_dir = self._model_dir()
+            path = model_dir / f"openvino_{key}_model.xml" if model_dir is not None else None
+            if path is None or not path.is_file():
+                path = self._hub_frames_model_path(key)
+            if (path is None or not path.is_file()) and "NPU" in self._device:
+                logger.warning(
+                    f"{key} is not in {model_dir}, so the {name} model runs once per frame on NPU. Export with "
+                    f"`--model-kwargs '{{\"num_frames\": {num_frames}}}'` to batch {num_frames} frames."
+                )
+            self._frames_models[key] = (
+                OVBagelModelPart(self.load_model(path), self, model_name=key)
+                if path is not None and path.is_file()
+                else None
+            )
+        return self._frames_models[key]
+
+    def _save_pretrained(self, save_directory: Union[str, Path]):
+        super()._save_pretrained(save_directory)
+        # the N-frame models are not model parts (they load on first use), so their files are copied
+        model_dir = self._model_dir()
+        if model_dir is None or model_dir.resolve() == Path(save_directory).resolve():
+            return
+        if self._hub_source is not None and not self._hub_source["local_files_only"]:
+            # the N-frame models of a Hub export that were not used yet
+            try:
+                files = HfApi(token=self._hub_source["token"]).list_repo_files(
+                    self._hub_source["repo_id"], revision=self._hub_source["revision"]
+                )
+                for file in fnmatch.filter(files, "openvino_*_*img_model.xml"):
+                    self._hub_frames_model_path(file[len("openvino_") : -len("_model.xml")])
+            except Exception as e:
+                logger.warning(f"The N-frame models could not be downloaded, so they are not saved: {e}")
+        for path in model_dir.glob("openvino_*_*img_model.*"):
+            shutil.copy2(path, save_directory)
+
+    def _image_inputs(self, input_ids: np.ndarray, attention_mask: Optional[np.ndarray]):
+        """
+        Position ids and image block ids of a prompt, as `BagelModel.get_position_ids` and `get_block_sequence_ids`:
+        text tokens advance the position by one, a <|vision_start|>...<|vision_end|> block shares one position. The
+        block ids are 0 for text and i + 1 inside the i-th block (`token_type_ids` of the language model).
+        """
+        starts = (input_ids == self.config.start_of_image_token_id).astype(np.int64)
+        ends = (input_ids == self.config.end_of_image_token_id).astype(np.int64)
+        inside = (starts.cumsum(-1) - ends.cumsum(-1) + ends) > 0
+        advance = ~inside | ends.astype(bool)
+        if attention_mask is not None:
+            advance &= attention_mask[:, -input_ids.shape[1] :].astype(bool)
+        advance = advance.astype(np.int64)
+        position_ids = advance.cumsum(-1) - advance
+        if attention_mask is not None:
+            position_ids[attention_mask[:, -input_ids.shape[1] :] == 0] = 1
+        return position_ids, np.where(inside, starts.cumsum(-1), 0)
+
+    def _merge_image_embeds(self, input_ids, inputs_embeds, pixel_values, image_position_ids, image_num_patches):
+        """Places the ViT embeddings of each image, run one image at a time, on the image tokens of the prompt."""
+        pixel_values, image_position_ids = np.asarray(pixel_values, np.float32), np.asarray(image_position_ids)
+        num_patches = (
+            np.asarray(image_num_patches).reshape(-1)
+            if image_num_patches is not None
+            else np.array([pixel_values.shape[0]])
+        )
+        offsets = np.concatenate([[0], np.cumsum(num_patches)])
+        image_embeds = np.concatenate(
+            [
+                self.vision_embeddings(
+                    {
+                        "pixel_values": pixel_values[offsets[i] : offsets[i + 1]],
+                        "position_ids": image_position_ids[offsets[i] : offsets[i + 1]].astype(np.int64),
+                    }
+                )["image_embeds"]
+                for i in range(len(num_patches))
+            ]
+        )
+        image_mask = input_ids == self.config.image_token_id
+        if image_mask.sum() != image_embeds.shape[0]:
+            raise ValueError(
+                f"Image features and image tokens do not match: tokens {int(image_mask.sum())}, "
+                f"features {image_embeds.shape[0]}"
+            )
+        inputs_embeds = np.array(inputs_embeds, copy=True)
+        inputs_embeds[image_mask] = image_embeds
+        return inputs_embeds
+
+    def forward(
+        self,
+        input_ids,
+        pixel_values=None,
+        image_position_ids=None,
+        image_num_patches=None,
+        attention_mask=None,
+        position_ids=None,
+        past_key_values=None,
+        **kwargs,
+    ):
+        """`BagelForConditionalGeneration.forward` on the stateful language model: the prompt, then one token a step."""
+        ids = np.asarray(input_ids)
+        mask = None if attention_mask is None else np.asarray(attention_mask)
+        inputs_embeds = self.language_model.embed_tokens(ids)
+        token_type_ids = None
+        if past_key_values is None:
+            if pixel_values is not None:
+                inputs_embeds = self._merge_image_embeds(
+                    ids, inputs_embeds, pixel_values, image_position_ids, image_num_patches
+                )
+            position_ids, token_type_ids = self._image_inputs(ids, mask)
+            self._rope_deltas = position_ids.max(-1, keepdims=True) + 1 - ids.shape[1]
+        else:
+            past_len = self.language_model._get_past_length(past_key_values)
+            position_ids = np.arange(past_len, past_len + ids.shape[1])[None] + self._rope_deltas
+        return self.language_model.forward(
+            input_ids=None,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            position_ids=torch.from_numpy(position_ids),
+            token_type_ids=token_type_ids,
+            past_key_values=past_key_values,
+        )
+
+    def prepare_inputs_for_generation(self, *args, **kwargs):
+        model_inputs = super().prepare_inputs_for_generation(*args, **kwargs)
+        model_inputs["image_position_ids"] = kwargs.get("image_position_ids")
+        model_inputs["image_num_patches"] = kwargs.get("image_num_patches")
+        return model_inputs
+
+    def generate(
+        self,
+        input_ids: Optional[torch.LongTensor] = None,
+        generation_config: Optional[GenerationConfig] = None,
+        generation_mode: str = "text",
+        **kwargs,
+    ):
+        r"""
+        `generation_mode="text"` (default) answers about the prompt and its images and returns the prompt followed by
+        the generated tokens. `generation_mode="image"` runs [`~_OVBagelForCausalLM.generate_image`] and
+        `generation_mode="frames"` runs [`~_OVBagelForCausalLM.generate_frames`].
+        """
+        if generation_mode == "image":
+            return self.generate_image(input_ids, **kwargs)
+        if generation_mode == "frames":
+            return self.generate_frames(input_ids, **kwargs)
+        if generation_mode != "text":
+            raise ValueError(f"Unknown generation_mode {generation_mode!r}, expected 'text', 'image' or 'frames'.")
+        return super().generate(input_ids, generation_config=generation_config, **kwargs)
+
+    @torch.no_grad()
+    def generate_image(
+        self,
+        input_ids,
+        pixel_values=None,
+        image_position_ids=None,
+        vae_pixel_values=None,
+        height: int = 1024,
+        width: int = 1024,
+        num_inference_steps: int = 50,
+        guidance_scale: float = 4.0,
+        image_guidance_scale: float = 2.0,
+        cfg_interval: Tuple[float, float] = (0.4, 1.0),
+        cfg_renorm_min: float = 0.0,
+        cfg_renorm_type: str = "global",
+        timestep_shift: float = 3.0,
+        latents: Optional[torch.Tensor] = None,
+        generator: Optional[torch.Generator] = None,
+        output_type: str = "pt",
+        **kwargs,
+    ) -> torch.Tensor:
+        r"""
+        Same arguments and outputs as `BagelForConditionalGeneration.generate_image`: text-to-image, or editing of
+        `vae_pixel_values`. The VAE encoder of an edited image uses the posterior mean.
+        """
+        # processor outputs that image generation does not read
+        for name in ("attention_mask", "image_num_patches"):
+            kwargs.pop(name, None)
+        if kwargs:
+            raise TypeError(f"generate_image got unexpected arguments {sorted(kwargs)}.")
+        self._check_single_prompt(input_ids)
+        editing = vae_pixel_values is not None
+        if editing:
+            height, width = vae_pixel_values.shape[-2:]
+        if height % self.latent_downsample or width % self.latent_downsample:
+            raise ValueError(f"height and width must be multiples of {self.latent_downsample}")
+
+        cond, cfg_text = self._new_context(), self._new_context()
+        if editing:
+            for context in (cond, cfg_text):
+                self._add_vae_image(context, vae_pixel_values)
+                if pixel_values is not None:
+                    self._add_vit_image(context, pixel_values, image_position_ids)
+        self._add_text(cond, input_ids)
+        # only an edited image has an image-guidance branch
+        cfg_img = None
+        if editing and image_guidance_scale > 1.0:
+            cfg_img = self._new_context()
+            self._add_text(cfg_img, input_ids)
+
+        latent_position_ids = self._latent_position_ids(height, width)
+        if latents is None:
+            latents = torch.randn(latent_position_ids.shape[0], self._patch_dim, generator=generator)
+        x_t = self._denoise(
+            latents.float(),
+            latent_position_ids,
+            cond,
+            cfg_text,
+            cfg_img,
+            num_inference_steps,
+            guidance_scale,
+            image_guidance_scale,
+            cfg_interval,
+            cfg_renorm_min,
+            cfg_renorm_type,
+            timestep_shift,
+        )
+
+        if output_type == "latent":
+            return x_t
+        image = self.vae_decoder({"latents": self._unpatchify(x_t.numpy(), height, width)})["image"]
+        return torch.from_numpy(image).float()
+
+    def _denoise(
+        self,
+        x_t: torch.Tensor,
+        latent_position_ids: np.ndarray,
+        cond: _BagelContext,
+        cfg_text: Optional[_BagelContext],
+        cfg_img: Optional[_BagelContext],
+        num_inference_steps: int,
+        guidance_scale: float,
+        image_guidance_scale: float,
+        cfg_interval: Tuple[float, float],
+        cfg_renorm_min: float,
+        cfg_renorm_type: str,
+        timestep_shift: float,
+    ) -> torch.Tensor:
+        timesteps = torch.linspace(1, 0, num_inference_steps)
+        timesteps = timestep_shift * timesteps / (1 + (timestep_shift - 1) * timesteps)
+        for t, dt in zip(timesteps[:-1], timesteps[:-1] - timesteps[1:]):
+            use_cfg = cfg_interval[0] < t <= cfg_interval[1]
+            text_scale = guidance_scale if (use_cfg and cfg_text is not None) else 1.0
+            img_scale = image_guidance_scale if (use_cfg and cfg_img is not None) else 1.0
+            v_t = torch.from_numpy(self._velocity(cond, x_t.numpy(), float(t), latent_position_ids))
+            if text_scale > 1.0:
+                v_text = torch.from_numpy(self._velocity(cfg_text, x_t.numpy(), float(t), latent_position_ids))
+                v_img = (
+                    torch.from_numpy(self._velocity(cfg_img, x_t.numpy(), float(t), latent_position_ids))
+                    if img_scale > 1.0
+                    else None
+                )
+                v_t = self._combine_guidance(
+                    v_t, v_text, v_img, text_scale, img_scale, cfg_renorm_min, cfg_renorm_type
+                )
+            x_t = x_t - v_t * dt
+        return x_t
+
+    @torch.no_grad()
+    def generate_frames(
+        self,
+        input_ids,
+        pixel_values,
+        image_position_ids,
+        vae_pixel_values,
+        image_num_patches=None,
+        num_frames: int = 3,
+        num_inference_steps: int = 50,
+        guidance_scale: float = 4.0,
+        image_guidance_scale: float = 2.0,
+        cfg_interval: Tuple[float, float] = (0.0, 1.0),
+        cfg_renorm_min: float = 0.0,
+        cfg_renorm_type: str = "global",
+        timestep_shift: float = 3.0,
+        seed: int = 0,
+        output_type: str = "pt",
+        frame_labels: Optional[List[Union[torch.Tensor, np.ndarray]]] = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        r"""
+        Predicts the frames that follow the input frames of a video, as a world model. Each frame is generated from a
+        window of the input frames' count and then replaces the oldest frame of the window: input frames are a VAE and
+        a ViT block, generated frames join as their clean latent tokens only, without a decode / re-encode. All
+        generated frames are decoded at the end, in one VAE decoder call when the decoder has a dynamic batch (one
+        call per frame on NPU, where a batched decoder returns NaN for all but the first image). As the batch decode of
+        the original OpenVINO BAGEL world model demo, an export with `num_frames` (`--model-kwargs`) encodes that many
+        input frames and decodes that many generated frames in one call of its N-frame models, also on NPU.
+
+        Takes the processor outputs for the frames, oldest first, also as `generation_mode="frames"` of `generate`. `guidance_scale` and
+        `image_guidance_scale` of 1.0 disable the text and image guidance. Frame k starts from
+        `numpy.random.RandomState(seed + k).randn` noise, as `Image2ImagePipeline` of OpenVINO GenAI with `num_frames`.
+        `frame_labels` are the `input_ids` of one text per input frame (e.g. `processor(text="Frame 1 (t-2):")`), each
+        added before the frame of its window slot, as the `frame_labels` of that pipeline.
+
+        Returns `[num_frames, 3, height, width]` images at the VAE resolution of the frames (`output_type="pt"`), or
+        `[num_frames, num_tokens, patch_dim]` latent tokens (`output_type="latent"`).
+        """
+        kwargs.pop("attention_mask", None)
+        if kwargs:
+            raise TypeError(f"generate_frames got unexpected arguments {sorted(kwargs)}.")
+        self._check_single_prompt(input_ids)
+        if num_frames < 1:
+            raise ValueError("num_frames must be positive")
+        vae_pixel_values = np.asarray(vae_pixel_values, np.float32)
+        pixel_values, image_position_ids = np.asarray(pixel_values), np.asarray(image_position_ids)
+        num_patches = (
+            np.asarray(image_num_patches).reshape(-1)
+            if image_num_patches is not None
+            else np.array([pixel_values.shape[0]])
+        )
+        if len(num_patches) != vae_pixel_values.shape[0]:
+            raise ValueError(f"Got {vae_pixel_values.shape[0]} VAE frames but {len(num_patches)} ViT frames.")
+        labels = list(frame_labels or [])
+        if labels and len(labels) != len(num_patches):
+            raise ValueError(f"Got {len(labels)} frame labels for {len(num_patches)} frames.")
+        height, width = vae_pixel_values.shape[-2:]
+        if height % self.latent_downsample or width % self.latent_downsample:
+            raise ValueError(f"height and width must be multiples of {self.latent_downsample}")
+        latent_position_ids = self._latent_position_ids(height, width)
+
+        # the input frames are encoded once; a generated frame has no ViT block
+        num_inputs = vae_pixel_values.shape[0]
+        offsets = np.concatenate([[0], np.cumsum(num_patches)])
+        vit_inputs = [
+            (pixel_values[offsets[i] : offsets[i + 1]], image_position_ids[offsets[i] : offsets[i + 1]])
+            for i in range(num_inputs)
+        ]
+        vision = self._frames_model("vision_embeddings", num_inputs) if len(set(num_patches)) == 1 else None
+        encoder = self._frames_model("vae_encoder", num_inputs) if vision is not None else None
+        if encoder is not None:
+            embeds = vision(
+                {
+                    **{f"pixel_values_{i}": np.asarray(p, np.float32) for i, (p, _) in enumerate(vit_inputs)},
+                    **{f"position_ids_{i}": np.asarray(ids, np.int64) for i, (_, ids) in enumerate(vit_inputs)},
+                }
+            )
+            embeds = [embeds[f"image_embeds_{i}"] for i in range(num_inputs)]
+            latents = encoder({f"image_{i}": vae_pixel_values[i : i + 1] for i in range(num_inputs)})
+            latents = [latents[f"latent_{i}"] for i in range(num_inputs)]
+        else:
+            embeds = [
+                self.vision_embeddings(
+                    {"pixel_values": np.asarray(p, np.float32), "position_ids": np.asarray(ids, np.int64)}
+                )["image_embeds"]
+                for p, ids in vit_inputs
+            ]
+            latents = [
+                self.vae_encoder({"pixel_values": vae_pixel_values[i : i + 1]})["latent"] for i in range(num_inputs)
+            ]
+        window = [(self._patchify(latent), embed) for latent, embed in zip(latents, embeds)]
+
+        use_text_cfg = guidance_scale > 1.0
+        cfg_img = None
+        if use_text_cfg and image_guidance_scale > 1.0:
+            cfg_img = self._new_context()
+            for label in labels:
+                self._add_text(cfg_img, label)
+            self._add_text(cfg_img, input_ids)
+
+        generated = []
+        for k in range(num_frames):
+            cond = self._new_context()
+            for i, (tokens, embeds) in enumerate(window):
+                if labels:
+                    self._add_text(cond, labels[i])
+                self._latent_block(cond, tokens, 0.0, latent_position_ids, True)
+                if embeds is not None:
+                    self._add_image_block(cond, self._image_block(embeds))
+            cfg_text = copy.copy(cond) if use_text_cfg else None
+            self._add_text(cond, input_ids)
+            noise = np.random.RandomState(seed + k).randn(latent_position_ids.shape[0], self._patch_dim)
+            x_t = self._denoise(
+                torch.from_numpy(noise.astype(np.float32)),
+                latent_position_ids,
+                cond,
+                cfg_text,
+                cfg_img,
+                num_inference_steps,
+                guidance_scale,
+                image_guidance_scale,
+                cfg_interval,
+                cfg_renorm_min,
+                cfg_renorm_type,
+                timestep_shift,
+            )
+            generated.append(x_t.numpy())
+            window = window[1:] + [(generated[-1], None)]
+
+        if output_type == "latent":
+            return torch.from_numpy(np.stack(generated))
+        latents = np.concatenate([self._unpatchify(tokens, height, width) for tokens in generated], 0)
+        decoder = self._frames_model("vae_decoder", num_frames) if num_frames > 1 else None
+        if decoder is not None:
+            images = decoder({f"latent_{i}": latents[i : i + 1] for i in range(num_frames)})
+            return torch.from_numpy(np.concatenate([images[f"image_{i}"] for i in range(num_frames)], 0)).float()
+        batched = "NPU" not in self._device and self.vae_decoder.model.input(0).get_partial_shape()[0].is_dynamic
+        if batched:
+            images = self.vae_decoder({"latents": latents})["image"]
+        else:
+            images = np.concatenate([self.vae_decoder({"latents": lat[None]})["image"] for lat in latents], 0)
+        return torch.from_numpy(images).float()
+
+
 MODEL_TYPE_TO_CLS_MAPPING = {
     "muse_glimmer": _OVMuseGlimmerForCausalLM,
     "llava": _OVLlavaForCausalLM,
@@ -9632,6 +10410,7 @@ MODEL_TYPE_TO_CLS_MAPPING = {
     "deepseek_ocr2": _OVDeepseekOCR2ForCausalLM,
     "lfm3_vl": _OVLfm3VlForCausalLM,
     "lfm3_omni": _OVLfm3OmniForCausalLM,
+    "bagel": _OVBagelForCausalLM,
 }
 
 SEQUENCE_CLASSIFICATION_MODEL_TYPE_TO_CLS_MAPPING = {

@@ -114,3 +114,51 @@ jobs:
           uv pip install git+https://github.com/huggingface/transformers.git@main
           uv pip install --pre -U openvino openvino-tokenizers --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
           RUN_SLOW=true pytest tests/openvino/test_{cb_compatible,export,exporters_cli,genai,quantization,seq2seq,transformations}.py -k "qwen4" --durations=0
+
+  # BAGEL runs the unreviewed fork of its transformers port, so it gets no secrets: no Hub token, and the checkout
+  # does not keep the GITHUB_TOKEN. TODO: install a transformers release once it includes BAGEL and move it to `build`.
+  bagel:
+    # run by maintainers only (Actions > Run workflow), as the fork it installs is not reviewed
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    permissions:
+      contents: read
+    env:
+      HF_TOKEN: ""
+    strategy:
+      fail-fast: false
+      matrix:
+        test-pattern:
+          [
+            "*export*",
+            "*seq2seq*",
+            "*transformation*",
+          ]
+
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip uv
+          uv pip install .[tests] librosa
+          uv pip install --pre -U openvino openvino-tokenizers openvino-genai --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
+          uv pip install "transformers @ git+https://github.com/huggingface/transformers.git@38b3e74123a005abfd071d2709bbbb017a7919e1"
+
+      - name: BAGEL Validation
+        run: |
+          pytest tests/openvino/${{ matrix.test-pattern }} -k "bagel" --durations=0
+
+      - name: BAGEL Quantization Validation
+        if: ${{ matrix.test-pattern == '*export*' }}
+        run: |
+          pytest tests/openvino/test_quantization.py -k "bagel" --durations=0

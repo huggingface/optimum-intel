@@ -1214,6 +1214,7 @@ class OVWeightCompressionTest(unittest.TestCase):
         (OVModelForCausalLM, "lfm3", True),
         (OVModelForVisualCausalLM, "lfm3_vl", True),
         (OVModelForVisualCausalLM, "lfm3_omni", True),
+        (OVModelForVisualCausalLM, "bagel", False),
         (OVModelForCausalLM, "minicpm5_moe", False),
     ]
 
@@ -1571,9 +1572,14 @@ class OVWeightCompressionTest(unittest.TestCase):
                 model.visual_model._openvino_config.quantization_config.default_config.to_dict(), ref_config
             )
         else:
-            actual_config = model._openvino_config.quantization_config.default_config.to_dict()
-            actual_config["tokenizer"] = actual_config["processor"] = None
-            self.assertEqual(actual_config, ref_config)
+            default_config = model._openvino_config.quantization_config.default_config
+            if model_type == "bagel":
+                # BAGEL compresses its language model only
+                self.assertIsNone(default_config)
+            else:
+                actual_config = default_config.to_dict()
+                actual_config["tokenizer"] = actual_config["processor"] = None
+                self.assertEqual(actual_config, ref_config)
 
         if model_type != "open-clip":  # ticket 161043
             check_optimization_not_applicable_to_optimized_model(model, quantization_config={"bits": 8})
@@ -2395,6 +2401,15 @@ class OVQuantizerQATest(unittest.TestCase):
 
 
 class OVQuantizationConfigTest(unittest.TestCase):
+    def test_data_aware_compression_is_rejected_for_models_without_calibration(self):
+        from types import SimpleNamespace
+
+        quantizer = OVQuantizer.__new__(OVQuantizer)
+        quantizer.model = SimpleNamespace(_COMPRESS_WITH_LANGUAGE_MODEL=["transformer_model"])
+        config = OVWeightQuantizationConfig(bits=4, dataset="wikitext2", num_samples=1, scale_estimation=True)
+        with self.assertRaisesRegex(ValueError, "data-aware"):
+            quantizer._quantize_ovbasemodel(OVConfig(quantization_config=config))
+
     QUANTIZATION_CONFIGS = (
         (None,),
         (OVWeightQuantizationConfig(),),

@@ -630,6 +630,7 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
 
 
 MULTI_MODAL_TEXT_GENERATION_MODELS = [
+    "bagel",
     "llava",
     "llava_next",
     "llava_next_video",
@@ -864,6 +865,16 @@ def save_preprocessors(
             (Path(output) / "chat_template.json").unlink()
     else:
         maybe_save_preprocessors(model_name_or_path, output, trust_remote_code=trust_remote_code)
+
+
+# BAGELs own chat template needs structured (list-of-dict) message content; GenAI templates a plain
+# string per message with the image placeholders already expanded in place by InputsEmbedderBagel, which
+# wraps each turn in <|im_start|>/<|im_end|> itself and bakes the per-segment (text-vs-image) transitions
+# into the string, so this template only needs the generic per-message wrap and the generation prefix.
+BAGEL_CHAT_TEMPLATE = (
+    "{% for message in messages %}<|im_start|>{{ message['content'] }}<|im_end|>{% endfor %}"
+    "{% if add_generation_prompt %}<|im_start|>{% endif %}"
+)
 
 
 COMPLEX_CHAT_TEMPLATES = {
