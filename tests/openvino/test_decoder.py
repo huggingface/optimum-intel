@@ -1082,10 +1082,6 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         """Test LongRoPE support for Phi3 with inputs > 4096 tokens."""
         if is_transformers_version("<", "4.49"):
             self.skipTest("Incompatible transformers version: Phi3 longrope requires transformers>=4.49")
-        if is_transformers_version(">=", "5"):
-            self.skipTest(
-                "Transformers v4 and v5 output different (reference) results for Phi3 longrope. Currently, OpenVINO matches v4 output in both cases."
-            )
 
         set_seed(SEED)
         model_id = MODEL_NAMES["phi3-longrope"]
@@ -1107,9 +1103,12 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         # Test 1: input tokens exceed original_max_pos
         # Creating model inputs with more than original max position embeddings and enough variation for varied output tokens
         tokens = torch.randint(high=transformers_model.config.vocab_size, size=(1, original_max_pos + 50))
+        # Without cache, every step recomputes the whole sequence with the rope factors matching its length. This is the
+        # reference for both transformers v4 and v5 (with cache, transformers v5 keeps the KV cache computed with the
+        # short factors when the context crosses original_max_pos during generation).
         with torch.no_grad():
-            transformers_outputs = transformers_model.generate(tokens, max_new_tokens=20)
-            ov_outputs = ov_model.generate(tokens, max_new_tokens=20)
+            transformers_outputs = transformers_model.generate(tokens, max_new_tokens=20, use_cache=False)
+        ov_outputs = ov_model.generate(tokens, max_new_tokens=20)
 
         self.assertTrue(
             torch.equal(transformers_outputs, ov_outputs),
@@ -1121,8 +1120,8 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         # Creating model inputs with slightly less than original max position embeddings
         tokens = torch.randint(high=transformers_model.config.vocab_size, size=(1, original_max_pos - 50))
         with torch.no_grad():
-            transformers_outputs = transformers_model.generate(tokens, max_new_tokens=100)
-            ov_outputs = ov_model.generate(tokens, max_new_tokens=100)
+            transformers_outputs = transformers_model.generate(tokens, max_new_tokens=100, use_cache=False)
+        ov_outputs = ov_model.generate(tokens, max_new_tokens=100)
 
         self.assertTrue(
             torch.equal(transformers_outputs, ov_outputs),
