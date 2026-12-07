@@ -273,7 +273,6 @@ from optimum.exporters.openvino.model_patcher import (
     ZImageTransformerModelPatcher,
     _get_model_attribute,
 )
-from optimum.exporters.openvino.stateful import patch_stateful_prefix_cache
 from optimum.exporters.openvino.utils import (
     GRANITEMOEHYBRID_ATTENTION_LAYER_TYPE,
     GRANITEMOEHYBRID_MAMBA_LAYER_TYPE,
@@ -3364,6 +3363,8 @@ class QwenImage21TransformerOpenVINOConfig(UNetOpenVINOConfig):
     )
     DUMMY_INPUT_GENERATOR_CLASSES = (DummyQwenImage21TransformerInputGenerator,)
     _MODEL_PATCHER = QwenImage21TransformerModelPatcher
+    # The `past_key_values` inputs and `present` outputs are a decoder KV cache: the stateful export turns them into state.
+    STATEFUL_KV_CACHE = True
 
     def generate_dummy_inputs(self, framework: str = "pt", **kwargs):
         # The per-layer `past_key_values.{i}.key/value` inputs are traced from one nested `past_key_values` argument.
@@ -3398,16 +3399,10 @@ class QwenImage21TransformerOpenVINOConfig(UNetOpenVINOConfig):
         outputs = {
             "out_hidden_states": {0: "batch_size", 1: "joint_sequence_length"},
         }
-        # Named for tracing only: `post_process_ov_model` appends them to the state and removes them from the outputs.
         for i in range(self._config.num_layers):
-            outputs[f"prefix_key_values.{i}.key"] = {0: "batch_size", 2: "prefix_sequence_length"}
-            outputs[f"prefix_key_values.{i}.value"] = {0: "batch_size", 2: "prefix_sequence_length"}
+            outputs[f"present.{i}.key"] = {0: "batch_size", 2: "present_sequence_length"}
+            outputs[f"present.{i}.value"] = {0: "batch_size", 2: "present_sequence_length"}
         return outputs
-
-    def post_process_ov_model(self, ov_model):
-        # The past inputs become OpenVINO state, which the prefill call fills with its prefix keys/values in the graph
-        # (`Assign(Concat(past, prefix))`), so they stay on the device and the later calls only read them.
-        patch_stateful_prefix_cache(ov_model)
 
 
 @register_in_tasks_manager("qwenimage21-text-encoder", *["feature-extraction"], library_name="diffusers")

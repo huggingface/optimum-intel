@@ -1646,13 +1646,13 @@ class OVModelQwenImage21Transformer(OVPipelinePart):
             self._cache_context_name = previous
 
     def _has_prefix_state(self):
-        output_names = {name for output in self.model.outputs for name in output.get_names()}
-        if any(name.startswith("prefix_key_values.") for name in output_names):
-            # The graph returned the prefix keys/values for the host to copy into a read-only state.
+        input_names = {name for model_input in self.model.inputs for name in model_input.get_names()}
+        if any(name.startswith("past_key_values.") for name in input_names):
+            # Exported with `--disable-stateful`: the cache is exposed as inputs/outputs that this wrapper does not feed.
             raise ValueError(
-                f"The Qwen-Image-2.1 transformer at {self.model_save_dir} was exported with a prefix KV cache that the "
-                "graph does not fill itself, which is no longer supported. Please re-export the model with "
-                "`optimum-cli export openvino`."
+                f"The Qwen-Image-2.1 transformer at {self.model_save_dir} was exported without a stateful prefix KV "
+                "cache, which is not supported. Please re-export the model with `optimum-cli export openvino` "
+                "without `--disable-stateful`."
             )
         if isinstance(self.model, openvino.Model):
             state_names = [variable.get_info().variable_id for variable in self.model.get_variables()]
