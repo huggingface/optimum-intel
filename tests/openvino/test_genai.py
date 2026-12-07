@@ -24,7 +24,10 @@ import openvino as ov
 import pytest
 import requests
 import torch
+from huggingface_hub import hf_hub_download
 from openvino_genai import (
+    Adapter,
+    AdapterConfig,
     ASRPipeline,
     LLMPipeline,
     SchedulerConfig,
@@ -511,6 +514,76 @@ class VLMPipelineTestCase(unittest.TestCase):
         # GenAI VLM only returns text; compare decoded outputs
         if transformers_output != genai_output:
             # Tokenize both to find divergence point and check against top-K
+            genai_ids = tokenizer.encode(genai_output, add_special_tokens=False)
+            _assert_tokens_match(
+                self, transformers_ids, transformers_top_k, genai_ids, "Transformers", "OpenVINO GenAI"
+            )
+
+    @unittest.skipIf("phi4mm" not in SUPPORTED_ARCHITECTURES, reason="phi4mm is not supported")
+    def test_phi4mm_vision_lora(self):
+        # The language model is exported without LoRA, the vision LoRA is applied by GenAI as an adapter
+        model_id = MODEL_NAMES["phi4mm_lora"]
+        prompt = "A photo of a cat sitting on a"
+        image = self.IMAGE
+
+        transformers_model = genai_model = None
+        try:
+            transformers_model = AutoModelForCausalLM.from_pretrained(model_id, trust_remote_code=True).eval()
+            config = transformers_model.config
+            tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+            processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+            inputs = MODEL_TYPE_TO_CLS_MAPPING["phi4mm"].preprocess_inputs(
+                text=prompt, image=image, tokenizer=tokenizer, processor=processor, config=config
+            )
+            input_len = inputs["input_ids"].shape[-1]
+            with torch.no_grad():
+                # The vision LoRA is enabled by the model itself for image inputs
+                output = transformers_model.generate(
+                    **inputs, output_scores=True, return_dict_in_generate=True, **self.GEN_KWARGS
+                )
+                transformers_ids = output.sequences.squeeze()[input_len:].tolist()
+                transformers_top_k = [s.squeeze(0).topk(TOP_K_TOLERANCE).indices.tolist() for s in output.scores]
+
+                # Make sure the LoRA weights affect the outputs
+                transformers_model.set_lora_adapter = lambda _name: transformers_model.unset_lora_adapter()
+                no_lora_ids = transformers_model.generate(**inputs, **self.GEN_KWARGS).squeeze()[input_len:].tolist()
+            self.assertNotEqual(transformers_ids[0], no_lora_ids[0])
+            transformers_output = tokenizer.decode(transformers_ids, skip_special_tokens=True).strip()
+            transformers_model = None
+
+            main_export(
+                model_name_or_path=model_id,
+                trust_remote_code=True,
+                task="image-text-to-text",
+                convert_tokenizer=True,
+                output=self.temp_dir,
+            )
+            lora_config = config.vision_lora
+            adapter_file = "vision-lora/adapter_model.safetensors"
+            if os.path.isdir(model_id):
+                adapter_path = os.path.join(model_id, adapter_file)
+            else:
+                adapter_path = hf_hub_download(model_id, adapter_file)
+            adapter = Adapter(adapter_path)
+            genai_model = VLMPipeline(
+                self.temp_dir,
+                device=OPENVINO_DEVICE,
+                adapters=AdapterConfig(adapter, lora_config["lora_alpha"] / lora_config["r"]),
+                **TEST_CONFIG,
+            )
+            genai_output = genai_model.generate(
+                prompt,
+                images=[ov.Tensor(np.array(image))],
+                ignore_eos=True,
+                apply_chat_template=True,
+                **self.GEN_KWARGS,
+            ).texts[0]
+        finally:
+            transformers_model = genai_model = None
+            gc.collect()
+
+        self.assertTrue(genai_output)
+        if transformers_output != genai_output:
             genai_ids = tokenizer.encode(genai_output, add_special_tokens=False)
             _assert_tokens_match(
                 self, transformers_ids, transformers_top_k, genai_ids, "Transformers", "OpenVINO GenAI"
