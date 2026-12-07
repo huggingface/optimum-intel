@@ -609,6 +609,22 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
         },
         "default_config": {"bits": 8, "sym": True, "weight_only": True},
     },
+    "Qwen/Qwen4-35B-A3B": {
+        "quantization_configs": {
+            "lm_model": {
+                "config_class": "qwen4",
+                "first_stage": {
+                    "bits": 8,
+                    "sym": False,
+                    "weight_only": True,
+                    "ignored_scope": {"patterns": [".*mlp\\.experts.*"]},
+                },
+                "second_stage": {"bits": 4, "sym": False, "group_size": 64, "ratio": 1.0},
+            },
+            "ngram_embeddings_model": {"bits": 2, "sym": True, "group_size": 32, "ratio": 1.0, "all_layers": True},
+        },
+        "default_config": {"bits": 8, "sym": False, "weight_only": True},
+    },
     "openbmb/MiniCPM5-2B": {
         "bits": 4,
         "sym": False,
