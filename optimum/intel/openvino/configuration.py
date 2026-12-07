@@ -621,7 +621,7 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
                 },
                 "second_stage": {"bits": 4, "sym": False, "group_size": 64, "ratio": 1.0},
             },
-            "ngram_embeddings_model": {"bits": 2, "sym": True, "group_size": 32, "ratio": 1.0, "all_layers": True},
+            "ngram_embeddings_model": {"bits": 4, "sym": True, "group_size": -1, "ratio": 1.0, "all_layers": True},
         },
         "default_config": {"bits": 8, "sym": False, "weight_only": True},
     },
