@@ -636,7 +636,7 @@ class OVPipelineForText2ImageTest(unittest.TestCase):
         self.assertTupleEqual(image.size, (32, 32))
 
     @require_diffusers
-    @unittest.skipIf(is_diffusers_version("<", "0.41.0.dev0"), reason="Qwen-Image-2.1 requires diffusers>=0.41.0")
+    @unittest.skipIf(is_diffusers_version("<", "0.41.0"), reason="Qwen-Image-2.1 requires diffusers>=0.41.0")
     def test_qwenimage21_prefix_kv_cache(self):
         pipeline = self.OVMODEL_CLASS.from_pretrained(
             MODEL_NAMES["qwenimage21"], ov_config=F32_CONFIG, device=OPENVINO_DEVICE
