@@ -404,6 +404,10 @@ class VLMPipelineTestCase(unittest.TestCase):
             from transformers import LlavaNextVideoForConditionalGeneration
 
             return LlavaNextVideoForConditionalGeneration
+        elif model_arch == "phi4mm":
+            from transformers import AutoModelForCausalLM
+
+            return AutoModelForCausalLM
         elif model_arch in REMOTE_CODE_MODELS:
             from transformers import AutoModel
 
