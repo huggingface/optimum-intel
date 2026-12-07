@@ -14,13 +14,14 @@
 
 import inspect
 import logging
+import os
 import re
 from collections import namedtuple
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from packaging.version import Version
-from transformers import AutoImageProcessor, PretrainedConfig
+from transformers import AutoImageProcessor, PretrainedConfig, ProcessorMixin
 from transformers.utils import is_torch_available
 
 from openvino import Dimension, PartialShape, Symbol
@@ -637,6 +638,7 @@ MULTI_MODAL_TEXT_GENERATION_MODELS = [
     "internvl_chat",
     "maira2",
     "minicpmv",
+    "minicpmv4_6",
     "minicpmv4_7",
     "minicpm_ocr",
     "phi3_v",
@@ -661,6 +663,9 @@ MULTI_MODAL_TEXT_GENERATION_MODELS = [
     "qwen3_omni_moe",
     "qwen3_asr",
     "muse_glimmer",
+    "qwen4_exp",
+    "qwen4_moe",
+    "qwen4",
     "lfm3_vl",
     "lfm3_omni",
 ]
@@ -678,6 +683,10 @@ SSM_MODELS = [
     "qwen3_next",
     "qwen3_5_text",
     "qwen3_5_moe_text",
+    "qwen4_exp_text",
+    "qwen4_moe_text",
+    "qwen4_text",
+    "qwen4_exp_mtp",
 ]
 
 # GraniteMoeHybrid's `config.layer_types` used "mamba"/"attention" for transformers < 5.13 and later
@@ -974,6 +983,14 @@ def load_preprocessors(
             preprocessors.append(load_minicpmv4_7_processor(src_name_or_path, subfolder=subfolder))
         except Exception as ex:
             logger.warning(f"MiniCPM-V 4.7 processor could not be loaded from {src_name_or_path}: {ex}")
+    if model_type == "qwen4_moe" and not any(isinstance(p, ProcessorMixin) for p in preprocessors):
+        # the root tokenizer and processor need remote code
+        try:
+            tokenizer, processor = load_qwen4_moe_processor(src_name_or_path, subfolder=subfolder)
+            # the root tokenizer has no chat template
+            preprocessors = [tokenizer, processor, processor.image_processor, processor.video_processor]
+        except Exception as ex:
+            logger.warning(f"Qwen4-MoE processor could not be loaded from {src_name_or_path}: {ex}")
     return preprocessors
 
 
@@ -993,6 +1010,23 @@ def get_qwen3_omni_thinker_encoders_owner(thinker):
     (`thinker` on older transformers, `thinker.model` on newer ones).
     """
     return thinker.model if hasattr(thinker.model, "visual") else thinker
+
+
+def load_qwen4_moe_processor(model_name_or_path: Union[str, Path], subfolder: str = ""):
+    from transformers import AutoTokenizer, Qwen3VLProcessor
+
+    # Why: the configs in the root refer to remote code, and the tokenizer there (tiktoken) has no chat template.
+    # `tokenizer-compat` of the checkpoint has the tokenizer and the chat template for transformers.
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_name_or_path, subfolder=os.path.join(subfolder, "tokenizer-compat"), trust_remote_code=False
+    )
+    processor = Qwen3VLProcessor.from_pretrained(model_name_or_path, subfolder=subfolder, tokenizer=tokenizer)
+    processor.chat_template = tokenizer.chat_template
+    for component in (tokenizer, processor, processor.image_processor, processor.video_processor):
+        # do not save references to remote code
+        if hasattr(component, "auto_map"):
+            del component.auto_map
+    return tokenizer, processor
 
 
 # TODO: remove load_minicpmv4_7_processor once official 4.7 checkpoints are published

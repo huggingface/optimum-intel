@@ -141,6 +141,7 @@ class ExportModelTest(unittest.TestCase):
         "lfm3": OVModelForCausalLM,
         "lfm3_vl": OVModelForVisualCausalLM,
         "lfm3_omni": OVModelForVisualCausalLM,
+        "minicpm5_moe": OVModelForCausalLM,
         "qwen3_asr": OVModelForSpeechSeq2Seq,
         "fun_asr": OVModelForSpeechSeq2Seq,
         "sense_voice": OVModelForSpeechSeq2Seq,
@@ -152,6 +153,9 @@ class ExportModelTest(unittest.TestCase):
         "qwen3_5_mtp": OVModelForVisualCausalLM,
         "qwen3_5_moe": OVModelForVisualCausalLM,
         "qwen3_5_moe_mtp": OVModelForVisualCausalLM,
+        "qwen4_exp": OVModelForVisualCausalLM,
+        "qwen4": OVModelForVisualCausalLM,
+        "qwen4_moe": OVModelForVisualCausalLM,
         "qwen3_5_moe_mtp_legacy_weights": OVModelForVisualCausalLM,
         "gemma4_unified": OVModelForVisualCausalLM,
         "gemma3n": OVModelForVisualCausalLM,
@@ -162,6 +166,7 @@ class ExportModelTest(unittest.TestCase):
         "qwen3_omni_moe": OVModelForMultimodalLM,
         "muse_glimmer": OVModelForVisualCausalLM,
         "deepseek_ocr2": OVModelForVisualCausalLM,
+        "minicpmv4_6": OVModelForVisualCausalLM,
         "minicpmv4_7": OVModelForVisualCausalLM,
         "minicpm_ocr": OVModelForVisualCausalLM,
     }
@@ -227,7 +232,7 @@ class ExportModelTest(unittest.TestCase):
         if model_type in REMOTE_CODE_MODELS:
             loading_kwargs["trust_remote_code"] = True
 
-        if model_type == "muse_glimmer":
+        if model_type in ("muse_glimmer", "minicpm5_moe"):
             # the tiny checkpoint is stored in bfloat16, force fp32 so tracing does not mix dtypes
             loading_kwargs["dtype"] = torch.float32
 
@@ -297,7 +302,11 @@ class ExportModelTest(unittest.TestCase):
 
                 # Models with a Multi-Token Prediction head export it as a separate submodel;
                 # make sure the openvino_mtp_model.xml file is actually produced.
-                if model_type in ("qwen3_5_mtp", "qwen3_5_moe_mtp", "qwen3_5_moe_mtp_legacy_weights"):
+                has_mtp = model_type in ("qwen3_5_mtp", "qwen3_5_moe_mtp", "qwen3_5_moe_mtp_legacy_weights") or (
+                    model_type in ("qwen4_exp", "qwen4", "qwen4_moe")
+                    and model.config.text_config.mtp_num_hidden_layers > 0
+                )
+                if has_mtp:
                     self.assertTrue(
                         (Path(tmpdirname) / "openvino_mtp_model.xml").is_file(),
                         "openvino_mtp_model.xml was not created during export",
@@ -327,6 +336,10 @@ class ExportModelTest(unittest.TestCase):
                     self.assertTrue(
                         ov_model.language_model.model.has_rt_info(["runtime_options", "ACTIVATIONS_SCALE_FACTOR"])
                     )
+                    if model_type in ("qwen4_exp", "qwen4", "qwen4_moe") and has_mtp:
+                        # the MTP head input is located through rt_info
+                        self.assertTrue(ov_model.language_model.model.has_rt_info("mtp_hidden_states"))
+                        self.assertNotIn("last_hidden_state", ov_model.language_model.output_names)
                     if model_type in {"gemma3n", "gemma4_unified"}:
                         vision_model = ov_model.vision_embeddings.model
                         self.assertTrue(vision_model.has_rt_info(["runtime_options", "ACTIVATIONS_SCALE_FACTOR"]))

@@ -31,6 +31,7 @@ import requests
 import torch
 from huggingface_hub.constants import HUGGINGFACE_HUB_CACHE
 from openvino import Core, Tensor
+from openvino import opset13 as opset
 from torch.utils.data import DataLoader, RandomSampler
 from tqdm import tqdm
 from transformers import AutoProcessor, AutoTokenizer, DataCollator, default_data_collator
@@ -334,6 +335,7 @@ class OVCalibrationDatasetBuilder:
                     dataset_metadata["id"],
                     dataset_split=dataset_metadata["split"],
                     streaming=dataset_metadata["streaming"],
+                    revision=dataset_metadata.get("revision", None),
                 )
             else:
                 raise Exception
@@ -1516,7 +1518,10 @@ class OVQuantizer(OptimumQuantizer):
                     # 8-bit weight only data-aware quantization is not supported
                     nncf_dataset = None
                 # Weight only quantization is performed in-place
-                quantized_model = _weight_only_quantization(ov_model, config, nncf_dataset, **kwargs)
+                if ov_model_name == "ngram_embeddings_model" and config.bits == 8 and config.sym:
+                    quantized_model = _int8_embedding_table_quantization(ov_model)
+                else:
+                    quantized_model = _weight_only_quantization(ov_model, config, nncf_dataset, **kwargs)
             elif isinstance(config, (OVQuantizationConfig, OVMixedQuantizationConfig)):
                 if nncf_dataset is None:
                     raise ValueError(
@@ -1807,6 +1812,64 @@ def _weight_only_quantization(
     _add_nncf_version_flag(compressed_model)
 
     return compressed_model
+
+
+def _int8_embedding_table_quantization(model: openvino.Model, chunk_size: int = 2**20) -> openvino.Model:
+    from nncf.parameters import CompressWeightsMode
+    from nncf.quantization.algorithms.weight_compression.config import WeightCompressionConfig
+    from nncf.quantization.algorithms.weight_compression.weight_lowering import do_integer_quantization
+    from nncf.tensor import Tensor as NNCFTensor
+
+    _verify_not_optimized(model)
+    config = WeightCompressionConfig(mode=CompressWeightsMode.INT8_SYM)
+    float_types = (openvino.Type.f32, openvino.Type.f16, openvino.Type.bf16)
+
+    for gather in model.get_ops():
+        if gather.get_type_name() != "Gather":
+            continue
+        # optional decompression Convert
+        table_output = gather.input_value(0)
+        table = table_output.get_node()
+        if table.get_type_name() == "Convert":
+            table = table.input_value(0).get_node()
+        if (
+            table.get_type_name() != "Constant"
+            or table.get_element_type() not in float_types
+            or len(table.shape) != 2
+            or gather.input_value(2).get_node().get_type_name() != "Constant"
+            or int(gather.input_value(2).get_node().data.item()) != 0
+        ):
+            continue
+
+        is_bf16 = table.get_element_type() == openvino.Type.bf16
+        weight = table.data  # bf16 is exposed as f16 bits
+        num_rows, num_columns = weight.shape
+        quantized = np.empty((num_rows, num_columns), dtype=np.int8)
+        scale = np.empty((num_rows, 1), dtype=np.float16)
+        for start in range(0, num_rows, chunk_size):
+            chunk = weight[start : start + chunk_size]
+            if is_bf16:
+                chunk = (chunk.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
+            compressed = do_integer_quantization(
+                NNCFTensor(chunk.astype(np.float32, copy=False)), config, reduction_axes=(1,)
+            )
+            quantized[start : start + chunk_size] = compressed.tensor.data
+            scale[start : start + chunk_size] = compressed.scale.data
+
+        # decompression subgraph of NNCF
+        name = table.get_friendly_name()
+        quantized_constant = opset.constant(quantized, dtype=openvino.Type.i8, name=name, shared_memory=True)
+        scale_constant = opset.constant(scale, dtype=openvino.Type.f16, name=f"{name}/scale", shared_memory=True)
+        decompressed = opset.multiply(
+            opset.convert(quantized_constant, openvino.Type.f16), scale_constant, name=f"{name}/fq_weights_0"
+        )
+        table_output.replace(opset.convert(decompressed, openvino.Type.f32).output(0))
+
+    model.set_rt_info("int8_sym", ["nncf", "weight_compression", "mode"])
+    _remove_f16_kv_cache_precision_flag(model)
+    _add_nncf_version_flag(model)
+
+    return model
 
 
 def _full_quantization(

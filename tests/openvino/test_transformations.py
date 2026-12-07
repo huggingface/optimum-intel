@@ -29,6 +29,7 @@ from utils_tests import (
 
 from optimum.intel.utils.import_utils import (
     is_diffusers_version,
+    is_funasr_available,
     is_qwen_tts_available,
     is_transformers_version,
 )
@@ -174,6 +175,27 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
             "SDPASubgraphFusion",
             "CausalMaskPreprocessFusion",
             "CommonDecompositions",
+            "ConvertMatMulToFC",
+            "ConvertToPowerStatic",
+            "ConvertToSwishCPU",
+        ],
+    },
+    # gated attention, sigmoid + bias router, packed experts in the tiled 3-GEMM form fused to GatherMatmul on CPU
+    "minicpm5_moe": {
+        "convert": [
+            "SDPAFusion",
+            "MakeStateful",
+            "TransposeMatMul",
+        ],
+        "compile": [
+            "StatefulSDPAFusion",
+            "SDPASubgraphFusion",
+            "CommonDecompositions",
+            "RoPEFusionGPTNEOX",
+            "RoPEFusionPreprocess",
+            "RoPEFusion",
+            "CausalMaskPreprocessFusion",
+            "ConvertTiledMoeBlockToGatherMatmuls",
             "ConvertMatMulToFC",
             "ConvertToPowerStatic",
             "ConvertToSwishCPU",
@@ -370,6 +392,70 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
             "ConvertToCPUSpecificOpset",
         ],
     },
+    "sense_voice": {
+        # SenseVoiceModelPatcher exports the SANM attention with F.scaled_dot_product_attention, so the
+        # PyTorch frontend emits ScaledDotProductAttention directly; the CPU plugin then fuses it into its
+        # SDPA subgraph. The exact op count is checked in test_asr.py::test_sense_voice_sdpa_with_padding_mask.
+        "model_class": "OVModelForSpeechSeq2Seq",
+        "convert": [
+            "ConvertConvertLike",
+            "DecomposeListTupleResults",
+            "ListConstructReplacer",
+            "ReverseShapeAndTypeInfer",
+            "SharedOpOptimization",
+            "DisableShapeOfConstantFolding",
+            "ConstantFolding",
+            "ShapeOfConstFolding",
+            "SmartReshape",
+            "EliminateConvert",
+            "EliminateGatherUnsqueeze",
+            "NopElimination",
+            "GroupedGatherElimination",
+            "CommonFusions",
+            "ConcatFusion",
+            "PackMultiHeadAttention",
+            "SymbolicPropagation",
+            "SDPAFusion",
+            "OptimizeSymbolsUsedAsValues",
+            "ReshapeOptimizations",
+            "SymbolicOptimizations",
+        ],
+        "compile": [
+            "MarkShapeOfSubgraphs",
+            "SymbolicPropagation",
+            "OptimizeSymbolsUsedAsValues",
+            "SharedOpOptimization",
+            "SDPASubgraphFusion",
+            "GatedDeltaNetFusion",
+            "ConstantFolding",
+            "NopElimination",
+            "SymbolicOptimizations",
+            "MarkDividesInShapeSubgraphs",
+            "CommonDecompositions",
+            "MultiplyFusions",
+            "ConvertSoftMax8ToSoftMax1",
+            "StridesOptimization",
+            "TransposeSinking",
+            "ConvertShapeOf3",
+            "ConvertBroadcast3",
+            "MoveEltwiseUpThroughDataMov",
+            "RoPEFusion",
+            "CausalMaskPreprocessFusion",
+            "SnippetsMarkSkipped",
+            "EnumerateNodes",
+            "TokenizeMHASnippets",
+            "CommonOptimizations",
+            "ConvertMatMulToFC",
+            "FullyConnectedBiasFusion",
+            "ConvertToPowerStatic",
+            "AnalyzeBroadcastableInputs",
+            "MatMulToBrgemm",
+            "FuseTransposeBrgemm",
+            "SoftmaxDecomposition",
+            "BrgemmToBrgemmCPU",
+            "EliminateBrgemmCopyB",
+        ],
+    },
     "qwen3_omni_moe": {
         "convert": [
             "SDPAFusion",
@@ -463,6 +549,30 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
             "ConvertToSwishCPU",
         ],
     },
+    "minicpmv4_6": {
+        "convert": [
+            "SDPAFusion",
+            "MakeStateful",
+            "CommonFusions",
+            "TransposeConvert",
+        ],
+        "compile": [
+            "StatefulSDPAFusion",
+            "SDPASubgraphFusion",
+            "CommonDecompositions",
+            "MultiplyFusions",
+            "ConvertSoftMax8ToSoftMax1",
+            "ConvertBroadcast3",
+            "RoPEFusionGPTNEOX",
+            "RoPEFusionPreprocess",
+            "RoPEFusion",
+            "CausalMaskPreprocessFusion",
+            "RMSFusion",
+            "GatedDeltaNetFusion",
+            "ConvertMatMulToFC",
+            "ConvertToSwishCPU",
+        ],
+    },
     "minicpm_ocr": {
         "convert": [
             "SDPAFusion",
@@ -537,6 +647,65 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
             "ConvertToSwishCPU",
         ],
     },
+    "qwen4_exp": {
+        # Gated DeltaNet + QSA language model with MoE
+        "model_class": "OVModelForVisualCausalLM",
+        "convert": [
+            "SDPAFusion",
+            "MakeStateful",
+            "TransposeMatMul",
+            "TransposeConvert",
+            "CommonFusions",
+            "ReshapeAMatMul",
+            "LinOpSequenceFusion",
+        ],
+        "compile": [
+            "GatedDeltaNetFusion",
+            "FuseGDNLoop",
+            # QSA fusions
+            "FuseQSAIndexerQuery",
+            "FuseQSAIndexer",
+            "SparseAttentionKVCacheFusion",
+            # hyper-connection fusions
+            "GatedResidualReadFusion",
+            "GatedResidualWriteSinkReshape",
+            "GatedResidualFusion",
+            "SDPASubgraphFusion",
+            "RMSFusion",
+            "RoPEFusionGPTNEOX",
+            "RoPEFusionIOSlicing",
+            "RoPEFusionPreprocess",
+            "RoPEFusion",
+            "CausalMaskPreprocessFusion",
+            "CommonDecompositions",
+            "ConvertSoftMax8ToSoftMax1",
+            "ConvertScatterElementsUpdate12ToScatterElementsUpdate3",
+            "ConvertBroadcast3",
+            "ConvertTiledMoeBlockToGatherMatmuls",
+            "ConvertMatMulToFC",
+            "ConvertToPowerStatic",
+            "ConvertToSwishCPU",
+        ],
+    },
+}
+
+ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4_moe"] = ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4_exp"]
+# dense MLP: without the transformations of MoE
+_QWEN4_MOE_TRANSFORMATIONS = (
+    "TransposeMatMul",
+    "ConvertScatterElementsUpdate12ToScatterElementsUpdate3",
+    "ConvertTiledMoeBlockToGatherMatmuls",
+)
+ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4"] = {
+    **ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4_exp"],
+    **{
+        stage: [
+            name
+            for name in ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4_exp"][stage]
+            if name not in _QWEN4_MOE_TRANSFORMATIONS
+        ]
+        for stage in ("convert", "compile")
+    },
 }
 
 if is_transformers_version(">=", "5.0.0"):
@@ -559,7 +728,10 @@ else:
 # filter architectures depending on min/max transformers supported versions
 # Architectures exported through an out-of-tree library are not part of the transformers set,
 # so they are kept explicitly and gated on that library being installed.
-_NON_TRANSFORMERS_ARCHS = {"qwen3_tts": is_qwen_tts_available()}
+_NON_TRANSFORMERS_ARCHS = {
+    "qwen3_tts": is_qwen_tts_available(),
+    "sense_voice": is_funasr_available(),
+}
 
 ARCH_TO_EXPECTED_TRANSFORMATIONS = {
     arch: v
