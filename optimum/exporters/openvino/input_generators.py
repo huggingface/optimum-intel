@@ -2801,8 +2801,7 @@ class DummyQwenImage21TransformerInputGenerator(DummyInputGenerator):
     # data-dependent joint-sequence assembly / complex rotary / flex attention of the eager model. All
     # inputs must be mutually consistent: a text-to-image layout (text tokens followed by the
     # target image's latent tokens) is generated, for which the joint gather index is the identity.
-    # The prefix KV cache is traced non-empty so that its concatenation with the current keys/values
-    # keeps a dynamic sequence length; the attention mask spans the cached and the current tokens.
+    # The attention mask spans the cached prefix and the current tokens.
     SUPPORTED_INPUT_NAMES = (
         "hidden_states",
         "encoder_hidden_states",
@@ -2838,6 +2837,9 @@ class DummyQwenImage21TransformerInputGenerator(DummyInputGenerator):
         # target image latent tokens (patch_size == 1, unpacked), 2x downsampled per axis
         self.n_lat = (height // 2) * (width // 2)
         self.seq = self.text_len + self.n_lat
+        # Any past length traces the same graph: the sequence axis of the cache is dynamic through the
+        # `past_sequence_length` axis declared in the inputs. 2 avoids empty and size-1 dimensions, which tracing could
+        # specialize.
         self.past_len = 2
 
     def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
