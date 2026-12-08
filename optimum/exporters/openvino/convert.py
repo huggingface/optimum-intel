@@ -857,7 +857,12 @@ def export_from_model(
 
     if library_name == "diffusers":
         export_config, models_and_export_configs = get_diffusion_models_for_export_ext(model, exporter="openvino")
-        stateful_submodels = False
+        # A diffusion task is never a stateful one, so the request is checked per component: only a component with a
+        # KV cache (e.g. the Qwen-Image-2.1 transformer) is made stateful.
+        stateful_submodels = [
+            requested_stateful and getattr(sub_export_config, "STATEFUL_KV_CACHE", False)
+            for _, sub_export_config in models_and_export_configs.values()
+        ]
     elif stateful and is_encoder_decoder and not custom_architecture:
         export_config, models_and_export_configs = _get_encoder_decoder_stateful_models_for_export(
             model=model, task=task, preprocessors=preprocessors, library_name=library_name, _variant="default"
@@ -2135,6 +2140,7 @@ def get_qwen_image21_models_for_export(pipeline, exporter, int_dtype, float_dtyp
     # is pure tensor algebra with a fusable ScaledDotProductAttention and RoPE.
     transformer = pipeline.transformer
     transformer.config.time_cond_proj_dim = None
+    transformer.config.model_type = "qwenimage21"
     export_config_constructor = TasksManager.get_exporter_config_constructor(
         model=transformer,
         exporter=exporter,
