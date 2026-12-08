@@ -611,7 +611,7 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
                     "bits": 8,
                     "sym": False,
                     "weight_only": True,
-                    "ignored_scope": {"patterns": [".*mlp\\.experts.*"]},
+                    "ignored_scope": {"patterns": [".*mlp\\.(experts|shared_expert\\.).*"]},
                 },
                 "second_stage": {"bits": 4, "sym": False, "group_size": 64, "ratio": 1.0},
             },
