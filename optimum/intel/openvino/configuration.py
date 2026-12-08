@@ -603,12 +603,6 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
             "vision_embeddings_model": {"bits": 8, "sym": True, "weight_only": True},
         },
     },
-    "Qwen/Qwen4-4B": {
-        "quantization_configs": {
-            "lm_model": {"config_class": "qwen4"},
-        },
-        "default_config": {"bits": 8, "sym": True, "weight_only": True},
-    },
     "Qwen/Qwen4-35B-A3B": {
         "quantization_configs": {
             "lm_model": {
