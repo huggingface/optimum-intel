@@ -932,6 +932,7 @@ ARCH_TO_MODEL_CLASS = {
     # Vision-Language / Multimodal models
     "gemma3n": "OVModelForVisualCausalLM",
     "gemma4": "OVModelForVisualCausalLM",
+    "gemma4_assistant": "OVAssistantForCausalLM",
     "llava_next": "OVModelForVisualCausalLM",
     "llava_next_mistral": "OVModelForVisualCausalLM",
     "mistral3": "OVModelForVisualCausalLM",

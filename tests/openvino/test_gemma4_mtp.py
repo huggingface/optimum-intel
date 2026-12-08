@@ -198,7 +198,9 @@ class OVGemma4MTPTest(unittest.TestCase):
         self.assertEqual(
             text_config.layer_types[: -text_config.num_kv_shared_layers], ["sliding_attention", "full_attention"]
         )
-        self.assertEqual(get_shared_kv_source_layers_indices(text_config), {"full_attention": 1, "sliding_attention": 0})
+        self.assertEqual(
+            get_shared_kv_source_layers_indices(text_config), {"full_attention": 1, "sliding_attention": 0}
+        )
 
         text_config.layer_types = [
             "sliding_attention",
@@ -208,7 +210,9 @@ class OVGemma4MTPTest(unittest.TestCase):
             "full_attention",
         ]
         text_config.num_kv_shared_layers = 2
-        self.assertEqual(get_shared_kv_source_layers_indices(text_config), {"full_attention": 2, "sliding_attention": 1})
+        self.assertEqual(
+            get_shared_kv_source_layers_indices(text_config), {"full_attention": 2, "sliding_attention": 1}
+        )
 
         # a target whose layers with their own cache have no full-attention layer cannot feed the assistant
         text_config.layer_types = ["sliding_attention", "sliding_attention", "full_attention", "full_attention"]
@@ -267,4 +271,3 @@ class OVGemma4MTPTest(unittest.TestCase):
             self.assertNotIn(
                 "hidden_state", " ".join(name for port in model.language_model.model.outputs for name in port.names)
             )
-
