@@ -613,7 +613,7 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
                     "weight_only": True,
                     "ignored_scope": {"patterns": [".*mlp\\.(experts|shared_expert\\.).*"]},
                 },
-                "second_stage": {"bits": 4, "sym": False, "group_size": 64, "ratio": 1.0},
+                "second_stage": {"bits": 4, "sym": False, "group_size": 64, "ratio": 1.0, "all_layers": True},
             },
             "mtp_model": {
                 "config_class": "qwen4",
@@ -623,7 +623,7 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
                     "weight_only": True,
                     "ignored_scope": {"patterns": [".*mlp\\.(experts|shared_expert\\.).*"]},
                 },
-                "second_stage": {"bits": 4, "sym": False, "group_size": 64, "ratio": 1.0},
+                "second_stage": {"bits": 4, "sym": False, "group_size": 64, "ratio": 1.0, "all_layers": True},
             },
             "ngram_embeddings_model": {"bits": 4, "sym": True, "group_size": -1, "ratio": 1.0, "all_layers": True},
         },
