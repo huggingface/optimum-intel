@@ -318,8 +318,8 @@ def patch_stateful_hybrid_ssm(ov_model: ov.Model):
 
 
 def patch_stateful(config: PretrainedConfig, ov_model: ov.Model):
-    if not isinstance(config, PretrainedConfig):
-        # A diffusers component with a decoder KV cache: no beam search, so the cache is not reordered.
+    if getattr(config, "model_type", None) == "qwenimage21":
+        # Qwen-Image-2.1 transformer: no beam search, so its prefix KV cache is not reordered.
         return patch_stateful_decoder(config, ov_model, reorder_cache=False)
     if config.is_encoder_decoder and model_has_input_output_name(ov_model, "encoder_hidden_states"):
         return patch_stateful_encoder_decoder(config, ov_model)
@@ -363,7 +363,7 @@ def patch_stateful_decoder(config: PretrainedConfig, ov_model: ov.Model, reorder
 
     # By default, batch is the 0-th but chatglm uses 1-st dimension as batch
     # TODO: Deduce from a model via ordinal reshape (?) and topology
-    batch_dim = 1 if getattr(config, "model_type", None) == "chatglm" and not hasattr(config, "rope_ratio") else 0
+    batch_dim = 1 if config.model_type == "chatglm" and not hasattr(config, "rope_ratio") else 0
 
     if reorder_cache:
         fuse_cache_reorder(ov_model, not_kv_inputs, key_value_input_names, batch_dim)

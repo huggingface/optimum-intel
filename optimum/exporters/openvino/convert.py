@@ -2133,6 +2133,7 @@ def get_qwen_image21_models_for_export(pipeline, exporter, int_dtype, float_dtyp
     # is pure tensor algebra with a fusable ScaledDotProductAttention and RoPE.
     transformer = pipeline.transformer
     transformer.config.time_cond_proj_dim = None
+    transformer.config.model_type = "qwenimage21"
     export_config_constructor = TasksManager.get_exporter_config_constructor(
         model=transformer,
         exporter=exporter,
