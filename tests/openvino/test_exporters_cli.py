@@ -144,6 +144,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         ("image-to-video", "ltx2.3"),
         ("text-to-video", "ltx2.5"),
         ("image-to-video", "ltx2.5"),
+        ("text-to-video", "wan2.2"),
         ("feature-extraction", "sam"),
         ("text-to-audio", "speecht5"),
         ("zero-shot-image-classification", "clip"),
@@ -202,6 +203,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         )
         # DSpark drafts describe their RoPE in the rope_parameters of transformers 5, which earlier versions misread.
         and (model_type != "minicpmv4_7_dspark" or is_transformers_version(">=", "5"))
+        and (model_type != "wan2.2" or is_diffusers_version(">=", "0.35.0"))
     ]
 
     # Add custom model types
@@ -251,6 +253,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         "ltx2": 2,
         "ltx2.3": 2,
         "ltx2.5": 4,  # the text encoder's tokenizer plus the prompt enhancer's processor tokenizer
+        "wan2.2": 2,
         "sam": 0,  # no tokenizer
         "speecht5": 2,
         "kokoro": 0,  # uses g2p, no tokenizer

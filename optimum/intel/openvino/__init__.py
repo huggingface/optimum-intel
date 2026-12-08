@@ -137,6 +137,7 @@ if is_diffusers_available():
         OVStableDiffusionXLImg2ImgPipeline,
         OVStableDiffusionXLInpaintPipeline,
         OVStableDiffusionXLPipeline,
+        OVWanPipeline,
         OVZImageImg2ImgPipeline,
         OVZImageInpaintPipeline,
         OVZImagePipeline,

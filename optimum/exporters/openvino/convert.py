@@ -1344,6 +1344,7 @@ def get_diffusion_models_for_export_ext(
     is_qwen_image_21 = pipeline.__class__.__name__.startswith("QwenImage21")
     is_qwen_image = pipeline.__class__.__name__.startswith("QwenImage") and not is_qwen_image_21
     is_zimage = pipeline.__class__.__name__.startswith("ZImage")
+    is_wan = pipeline.__class__.__name__.startswith("Wan")
     is_sd = pipeline.__class__.__name__.startswith("StableDiffusion") and not is_sd3
     is_lcm = pipeline.__class__.__name__.startswith("LatentConsistencyModel")
 
@@ -1379,6 +1380,8 @@ def get_diffusion_models_for_export_ext(
             models_for_export = get_ltx_video_models_for_export(pipeline, exporter, int_dtype, float_dtype)
     elif is_zimage:
         models_for_export = get_zimage_models_for_export(pipeline, exporter, int_dtype, float_dtype)
+    elif is_wan:
+        models_for_export = get_wan_models_for_export(pipeline, exporter, int_dtype, float_dtype)
     else:
         raise ValueError(f"Unsupported pipeline type `{pipeline.__class__.__name__}` provided")
     return None, models_for_export
@@ -1540,6 +1543,101 @@ def get_ltx_video_models_for_export(pipeline, exporter, int_dtype, float_dtype):
         vae_decoder.config, int_dtype=int_dtype, float_dtype=float_dtype
     )
     vae_decoder_export_config.runtime_options = {"ACTIVATIONS_SCALE_FACTOR": "8.0"}
+    models_for_export["vae_decoder"] = (vae_decoder, vae_decoder_export_config)
+
+    return models_for_export
+
+
+def get_wan_models_for_export(pipeline, exporter, int_dtype, float_dtype):
+    """
+    Build the models_for_export dict for the Wan pipelines (e.g. Wan-AI/Wan2.2-TI2V-5B-Diffusers).
+
+    Components exported:
+      text_encoder - UMT5EncoderModel, taking the prompt padding mask
+      transformer  - WanTransformer3DModel on the 5D latents, with a per-token timestep for Wan2.2 TI2V
+      vae_encoder  - AutoencoderKLWan encoder, run over the whole video (see `WanVaeModelPatcher`)
+      vae_decoder  - AutoencoderKLWan decoder, run over the whole video (see `WanVaeModelPatcher`)
+    """
+    import torch
+    from diffusers.models.autoencoders.autoencoder_kl_wan import patchify, unpatchify
+
+    if getattr(pipeline, "transformer_2", None) is not None:
+        raise ValueError(
+            "Wan pipelines with a second (low-noise) transformer, such as Wan2.2 A14B, are not supported yet."
+        )
+
+    models_for_export = {}
+
+    text_encoder = pipeline.text_encoder
+    export_config_constructor = TasksManager.get_exporter_config_constructor(
+        model=text_encoder,
+        exporter=exporter,
+        library_name="diffusers",
+        task="feature-extraction",
+        model_type="umt5-encoder-model",
+    )
+    export_config = export_config_constructor(text_encoder.config, int_dtype=int_dtype, float_dtype=float_dtype)
+    export_config.runtime_options = {"ACTIVATIONS_SCALE_FACTOR": "8.0"}
+    models_for_export["text_encoder"] = (text_encoder, export_config)
+
+    transformer = pipeline.transformer
+    # Whether the transformer takes one timestep per latent token (Wan2.2 TI2V) is a pipeline setting.
+    transformer.config.expand_timesteps = bool(pipeline.config.get("expand_timesteps", False))
+    export_config_constructor = TasksManager.get_exporter_config_constructor(
+        model=transformer,
+        exporter=exporter,
+        library_name="diffusers",
+        task="semantic-segmentation",
+        model_type="wan-transformer",
+    )
+    transformer_export_config = export_config_constructor(
+        transformer.config, int_dtype=int_dtype, float_dtype=float_dtype
+    )
+    models_for_export["transformer"] = (transformer, transformer_export_config)
+
+    # The VAE encodes/decodes the whole video at once instead of `AutoencoderKLWan`'s chunk-by-chunk loop with a
+    # feature cache. The encoder input is expected to have 1 + 4k frames, as the chunked loop drops the others.
+    vae_encoder = copy.deepcopy(pipeline.vae)
+    patch_size = vae_encoder.config.patch_size
+
+    def _wan_vae_encode(sample, vae_encoder=vae_encoder):
+        if patch_size is not None:
+            sample = patchify(sample, patch_size=patch_size)
+        return {"latent_parameters": vae_encoder.quant_conv(vae_encoder.encoder(sample))}
+
+    vae_encoder.forward = _wan_vae_encode
+    vae_config_constructor = TasksManager.get_exporter_config_constructor(
+        model=vae_encoder,
+        exporter=exporter,
+        library_name="diffusers",
+        task="semantic-segmentation",
+        model_type="wan-vae-encoder",
+    )
+    vae_encoder_export_config = vae_config_constructor(
+        vae_encoder.config, int_dtype=int_dtype, float_dtype=float_dtype
+    )
+    models_for_export["vae_encoder"] = (vae_encoder, vae_encoder_export_config)
+
+    vae_decoder = copy.deepcopy(pipeline.vae)
+
+    def _wan_vae_decode(latent_sample, vae_decoder=vae_decoder):
+        # `first_chunk` makes the Wan2.2 residual up blocks drop the frames duplicated from the first latent frame
+        sample = vae_decoder.decoder(vae_decoder.post_quant_conv(latent_sample), first_chunk=True)
+        if patch_size is not None:
+            sample = unpatchify(sample, patch_size=patch_size)
+        return torch.clamp(sample, min=-1.0, max=1.0)
+
+    vae_decoder.forward = _wan_vae_decode
+    vae_config_constructor = TasksManager.get_exporter_config_constructor(
+        model=vae_decoder,
+        exporter=exporter,
+        library_name="diffusers",
+        task="semantic-segmentation",
+        model_type="wan-vae-decoder",
+    )
+    vae_decoder_export_config = vae_config_constructor(
+        vae_decoder.config, int_dtype=int_dtype, float_dtype=float_dtype
+    )
     models_for_export["vae_decoder"] = (vae_decoder, vae_decoder_export_config)
 
     return models_for_export

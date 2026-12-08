@@ -3900,20 +3900,26 @@ def _qwenimage21_vae_rms_norm_forward(self, x, eps=1e-12):
 # Original code: https://github.com/huggingface/diffusers/blob/344d6e7300716ff245d5941bc1fe3e95ad8cd1c3/src/diffusers/models/autoencoders/autoencoder_kl_qwenimage21.py#L262 and https://github.com/huggingface/diffusers/blob/344d6e7300716ff245d5941bc1fe3e95ad8cd1c3/src/diffusers/models/autoencoders/autoencoder_kl_qwenimage21.py#L267
 # Also swaps in the f16-safe, fusable RMS norm above.
 class QwenImage21VaeModelPatcher(ModelPatcher):
-    def __enter__(self):
-        super().__enter__()
+    @staticmethod
+    def _get_upsample_and_rms_norm_classes():
         from diffusers.models.autoencoders.autoencoder_kl_qwenimage21 import (
             QwenImage21RMS_norm,
             QwenImage21Upsample,
         )
 
+        return QwenImage21Upsample, QwenImage21RMS_norm
+
+    def __enter__(self):
+        super().__enter__()
+        upsample_cls, rms_norm_cls = self._get_upsample_and_rms_norm_classes()
+
         self._patched_upsamplers = []
         self._patched_norms = []
         for module in self._model.modules():
-            if isinstance(module, QwenImage21Upsample) and getattr(module, "mode", None) == "nearest-exact":
+            if isinstance(module, upsample_cls) and getattr(module, "mode", None) == "nearest-exact":
                 module.mode = "nearest"
                 self._patched_upsamplers.append(module)
-            elif isinstance(module, QwenImage21RMS_norm):
+            elif isinstance(module, rms_norm_cls):
                 module.forward = types.MethodType(_qwenimage21_vae_rms_norm_forward, module)
                 self._patched_norms.append(module)
 
@@ -3923,6 +3929,70 @@ class QwenImage21VaeModelPatcher(ModelPatcher):
             module.mode = "nearest-exact"
         for module in self._patched_norms:
             # drop the instance attribute so the class forward is used again
+            del module.forward
+
+
+# `AutoencoderKLWan` encodes and decodes a video chunk by chunk (one latent frame, or 1 + 4k pixel frames, at
+# a time), carrying the last frames of every causal convolution over in a python-list feature cache. The
+# loop over the chunks cannot be traced with a dynamic number of frames, so the export runs the whole
+# sequence at once without the cache. Every causal convolution is then already equivalent (it is
+# zero-padded on the left, which is what the first chunk sees), except the temporal resampling of
+# `WanResample`, which diffusers skips when there is no cache. These are its whole-sequence equivalents:
+#   - upsample3d: the first frame is never upsampled in time, the following ones go through `time_conv`
+#     with the zero causal padding of the second chunk (the cache only holds the "Rep" marker then) and
+#     produce two frames each;
+#   - downsample3d: the first frame is kept, then `time_conv` (stride 2, no padding) runs over the whole
+#     sequence, which gives the same windows as the cached chunks that start with the last frame of
+#     the previous chunk.
+# Both are exact for the 1 + 4k frames (1 + k latent frames) that the pipelines encode and decode.
+# Original code: https://github.com/huggingface/diffusers/blob/v0.35.0/src/diffusers/models/autoencoders/autoencoder_kl_wan.py#L269-L312
+def _wan_vae_resample_forward(self, x, feat_cache=None, feat_idx=[0]):
+    from diffusers.models.autoencoders.autoencoder_kl_wan import WanResample
+
+    if feat_cache is not None:
+        return WanResample.forward(self, x, feat_cache=feat_cache, feat_idx=feat_idx)
+
+    if self.mode == "upsample3d":
+        batch_size, num_channels, _, height, width = x.shape
+        upsampled = self.time_conv(x[:, :, 1:])
+        upsampled = upsampled.reshape(batch_size, 2, num_channels, -1, height, width)
+        upsampled = torch.stack((upsampled[:, 0], upsampled[:, 1]), 3)
+        upsampled = upsampled.reshape(batch_size, num_channels, -1, height, width)
+        x = torch.cat([x[:, :, :1], upsampled], dim=2)
+
+    # spatial resampling, applied to every frame independently
+    x = WanResample.forward(self, x)
+
+    if self.mode == "downsample3d":
+        # the two padded frames only enter an extra last window, which is dropped: they keep the convolution
+        # input longer than its kernel when a single frame (an image) is encoded
+        downsampled = self.time_conv(torch.nn.functional.pad(x, (0, 0, 0, 0, 0, 2)))[:, :, :-1]
+        x = torch.cat([x[:, :, :1], downsampled], dim=2)
+    return x
+
+
+# Besides the "nearest-exact" upsampling and the f16-safe RMS norm of the QwenImage2.1 VAE (which is derived
+# from the Wan one), makes the Wan VAE traceable over a whole video, see `_wan_vae_resample_forward`.
+class WanVaeModelPatcher(QwenImage21VaeModelPatcher):
+    @staticmethod
+    def _get_upsample_and_rms_norm_classes():
+        from diffusers.models.autoencoders.autoencoder_kl_wan import WanRMS_norm, WanUpsample
+
+        return WanUpsample, WanRMS_norm
+
+    def __enter__(self):
+        super().__enter__()
+        from diffusers.models.autoencoders.autoencoder_kl_wan import WanResample
+
+        self._patched_resamples = []
+        for module in self._model.modules():
+            if isinstance(module, WanResample) and module.mode in ("upsample3d", "downsample3d"):
+                module.forward = types.MethodType(_wan_vae_resample_forward, module)
+                self._patched_resamples.append(module)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        for module in self._patched_resamples:
             del module.forward
 
 

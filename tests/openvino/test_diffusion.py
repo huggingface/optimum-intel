@@ -1273,20 +1273,28 @@ class OVPipelineForText2VideoTest(unittest.TestCase):
         SUPPORTED_ARCHITECTURES.append("ltx2.3")
     if is_transformers_version(">=", "5.10.0") and is_diffusers_version(">=", "0.40.0"):
         SUPPORTED_ARCHITECTURES.append("ltx2.5")
+    if is_diffusers_version(">=", "0.35.0"):
+        SUPPORTED_ARCHITECTURES.append("wan2.2")
 
     OVMODEL_CLASS = OVPipelineForText2Video
     AUTOMODEL_CLASS = DiffusionPipeline
 
     TASK = "text-to-video"
 
-    def generate_inputs(self, height=128, width=128, batch_size=1, num_frames=4, model_arch=""):
+    @staticmethod
+    def _num_output_frames(model_arch: str) -> int:
+        # LTX floors the 4 requested frames to a single one; Wan is given two latent frames (1 + 4) so that the
+        # temporal (de)compression of its VAE runs.
+        return 5 if model_arch.startswith("wan") else 1
+
+    def generate_inputs(self, height=128, width=128, batch_size=1, num_frames=None, model_arch=""):
         inputs = _generate_prompts(batch_size=batch_size)
 
         inputs["height"] = height
         inputs["width"] = width
 
         inputs["num_inference_steps"] = 2
-        inputs["num_frames"] = num_frames
+        inputs["num_frames"] = num_frames or (5 if model_arch.startswith("wan") else 4)
         inputs.update(_ltx2_modality_isolation_off(model_arch))
 
         return inputs
@@ -1334,7 +1342,16 @@ class OVPipelineForText2VideoTest(unittest.TestCase):
                         if model_arch == "ltx-video-0.9.5":
                             inputs["decode_timestep"] = [0.0] * batch_size * num_videos_per_prompt
                         outputs = pipeline(**inputs, num_videos_per_prompt=num_videos_per_prompt).frames
-                        self.assertEqual(outputs.shape, (batch_size * num_videos_per_prompt, 1, height, width, 3))
+                        self.assertEqual(
+                            outputs.shape,
+                            (
+                                batch_size * num_videos_per_prompt,
+                                self._num_output_frames(model_arch),
+                                height,
+                                width,
+                                3,
+                            ),
+                        )
 
     @parameterized.expand(SUPPORTED_ARCHITECTURES, skip_on_empty=True)
     @require_diffusers
@@ -1457,6 +1474,30 @@ class OVPipelineForText2VideoTest(unittest.TestCase):
         finally:
             OVModelTransformerLTX2._warned_no_cross_modality_gate = False
 
+    @unittest.skipUnless(is_diffusers_version(">=", "0.35.0"), "Wan2.2 requires diffusers >= 0.35")
+    @require_diffusers
+    def test_wan_vae_compare_to_diffusers(self):
+        # The exported Wan VAE runs over the whole video at once, diffusers frame chunk by frame chunk with a
+        # feature cache for the causal convolutions and the temporal resampling.
+        ov_pipeline = self.OVMODEL_CLASS.from_pretrained(
+            MODEL_NAMES["wan2.2"], ov_config=F32_CONFIG, device=OPENVINO_DEVICE
+        )
+        diffusers_pipeline = self.AUTOMODEL_CLASS.from_pretrained(MODEL_NAMES["wan2.2"])
+        torch.manual_seed(SEED)
+        for num_latent_frames in [1, 3]:
+            latents = torch.randn(1, diffusers_pipeline.vae.config.z_dim, num_latent_frames, 2, 4)
+            ov_video = ov_pipeline.vae.decode(latents, return_dict=False)[0]
+            with torch.no_grad():
+                video = diffusers_pipeline.vae.decode(latents, return_dict=False)[0]
+            self.assertEqual(ov_video.shape, (1, 3, 1 + 4 * (num_latent_frames - 1), 32, 64))
+            np.testing.assert_allclose(ov_video, video, atol=1e-4, rtol=1e-3)
+
+            ov_latents = ov_pipeline.vae.encode(ov_video).latent_dist.mean
+            with torch.no_grad():
+                latents = diffusers_pipeline.vae.encode(ov_video).latent_dist.mean
+            self.assertEqual(ov_latents.shape, latents.shape)
+            np.testing.assert_allclose(ov_latents, latents, atol=1e-4, rtol=1e-3)
+
     @parameterized.expand(SUPPORTED_ARCHITECTURES, skip_on_empty=True)
     @require_diffusers
     def test_shape(self, model_arch: str):
@@ -1470,10 +1511,11 @@ class OVPipelineForText2VideoTest(unittest.TestCase):
         for output_type in ["np", "pt"]:
             inputs["output_type"] = output_type
             outputs = pipeline(**inputs).frames
+            num_frames = self._num_output_frames(model_arch)
             if output_type == "np":
-                self.assertEqual(outputs.shape, (batch_size, 1, height, width, 3))
+                self.assertEqual(outputs.shape, (batch_size, num_frames, height, width, 3))
             elif output_type == "pt":
-                self.assertEqual(outputs.shape, (batch_size, 1, 3, height, width))
+                self.assertEqual(outputs.shape, (batch_size, num_frames, 3, height, width))
 
     @parameterized.expand(SUPPORTED_ARCHITECTURES, skip_on_empty=True)
     @require_diffusers
@@ -1516,9 +1558,9 @@ class OVPipelineForText2VideoTest(unittest.TestCase):
 
         self.assertFalse(ov_pipeline.is_dynamic)
         expected_batch = batch_size * num_images_per_prompt
-        # LTX-2 runs the two classifier-free guidance halves in separate transformer passes, so its
+        # LTX-2 and Wan run the two classifier-free guidance halves in separate transformer passes, so their
         # transformer is sized for one half; LTX-Video runs them together.
-        if not model_arch.startswith("ltx2"):
+        if not model_arch.startswith(("ltx2", "wan")):
             expected_batch *= 2
         self.assertEqual(
             ov_pipeline.batch_size,

@@ -987,6 +987,50 @@ class QwenImage21VaeDummyInputGenerator(LTXVaeDummyInputGenerator):
         super().__init__(*args, num_frames=num_frames, **kwargs)
 
 
+class WanVaeDummyInputGenerator(LTXVaeDummyInputGenerator):
+    # The Wan VAE encodes a first frame followed by whole temporal compression windows (1 + 4k frames), and
+    # its spatial compression (16x with the Wan2.2 patchification) needs larger frames than the decoder latents.
+    def __init__(self, task, normalized_config, *args, width: int = 32, height: int = 32, **kwargs):
+        super().__init__(task, normalized_config, *args, width=width, height=height, **kwargs)
+        self.sample_num_frames = normalized_config.config.scale_factor_temporal + 1
+
+
+class WanTransformerDummyInputGenerator(DummyVisionInputGenerator):
+    SUPPORTED_INPUT_NAMES = ("hidden_states", "timestep")
+
+    def __init__(
+        self,
+        task: str,
+        normalized_config: NormalizedVisionConfig,
+        batch_size: int = DEFAULT_DUMMY_SHAPES["batch_size"],
+        num_channels: int = DEFAULT_DUMMY_SHAPES["num_channels"],
+        width: int = 16,
+        height: int = 8,
+        num_frames: int = 2,
+        **kwargs,
+    ):
+        super().__init__(task, normalized_config, batch_size, num_channels, width, height, **kwargs)
+        self.num_frames = num_frames
+        self.patch_size = normalized_config.config.patch_size
+        # Wan2.2 TI2V gives every token its own timestep, Wan2.1 one timestep per sample
+        self.expand_timesteps = getattr(normalized_config.config, "expand_timesteps", False)
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        if input_name == "hidden_states":
+            return self.random_float_tensor(
+                [self.batch_size, self.num_channels, self.num_frames, self.height, self.width],
+                framework=framework,
+                dtype=float_dtype,
+            )
+        if input_name == "timestep":
+            shape = [self.batch_size]
+            if self.expand_timesteps:
+                patch_t, patch_h, patch_w = self.patch_size
+                shape.append((self.num_frames // patch_t) * (self.height // patch_h) * (self.width // patch_w))
+            return self.random_float_tensor(shape, max_value=1000, framework=framework, dtype=float_dtype)
+        return super().generate(input_name, framework, int_dtype, float_dtype)
+
+
 class LTXTransformerDummyInputGenerator(DummyVisionInputGenerator):
     SUPPORTED_INPUT_NAMES = ("hidden_states", "width", "height", "num_frames", "rope_interpolation_scale", "timestep")
 

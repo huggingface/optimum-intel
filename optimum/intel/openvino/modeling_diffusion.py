@@ -101,6 +101,12 @@ else:
     LTX2ImageToVideoPipeline = object
     LTX2ConditionPipeline = object
 
+if is_diffusers_version(">=", "0.35.0"):
+    # Wan2.2 (per-token timesteps, patchified residual VAE) onwards
+    from diffusers import WanPipeline
+else:
+    WanPipeline = object
+
 if is_diffusers_version(">=", "0.40.0"):
     # LTX-2.5 onwards. Imported for `predict_num_frames`, which `OVModelDurationHead` reuses verbatim.
     from diffusers.pipelines.ltx2 import LTX2DurationHead
@@ -1007,7 +1013,8 @@ class OVDiffusionPipeline(OVBaseModel, DiffusionPipeline):
         num_images_per_prompt: int = -1,
         num_frames: int = -1,
     ):
-        is_ltx = getattr(self, "_is_ltx_pipeline", False)
+        # Wan decodes the whole video in one call, like LTX
+        is_ltx = getattr(self, "_is_ltx_pipeline", False) or self.__class__.__name__.startswith("OVWan")
         is_qwen_image = self.__class__.__name__.startswith("OVQwenImage")
         if is_ltx:
             height = height // self.vae_spatial_compression_ratio if height > 0 else -1
@@ -1100,6 +1107,7 @@ class OVDiffusionPipeline(OVBaseModel, DiffusionPipeline):
                     and not self.__class__.__name__.startswith("OVQwenImage")
                     and not self.__class__.__name__.startswith("OVZImage")
                     and not self.__class__.__name__.startswith("OVFlux2")
+                    and not self.__class__.__name__.startswith("OVWan")
                     and not getattr(self, "_is_ltx_pipeline", False)
                     else -1
                 ),
@@ -3117,6 +3125,75 @@ class OVLTX2ConditionPipeline(_OVLTX2Base, LTX2ConditionPipeline):
         return super()._reshape_vae_encoder(model, 1, height, width, num_frames=-1)
 
 
+class OVWanPipeline(OVDiffusionPipeline, OVTextualInversionLoaderMixin, WanPipeline):
+    """
+    OpenVINO-powered Wan text-to-video pipeline corresponding to [diffusers.WanPipeline](https://huggingface.co/docs/diffusers/api/pipelines/wan),
+    e.g. for Wan2.2-TI2V-5B. The pipelines with a second (low-noise) transformer, such as Wan2.2 A14B, are not supported.
+    """
+
+    main_input_name = "prompt"
+    export_feature = "text-to-video"
+    auto_model_class = WanPipeline
+
+    def __init__(self, *args, boundary_ratio=None, expand_timesteps=False, transformer_2=None, **kwargs):
+        # `transformer_2` comes from model_index.json, where it is null for the single-transformer checkpoints
+        if transformer_2 is not None and transformer_2[0] is not None:
+            raise ValueError("Wan pipelines with a second transformer (`transformer_2`) are not supported.")
+        super().__init__(*args, **kwargs)
+        # the base class only forwards the components to `WanPipeline.__init__`, not these pipeline settings
+        self.register_to_config(boundary_ratio=boundary_ratio, expand_timesteps=expand_timesteps)
+
+    @property
+    def vae_spatial_compression_ratio(self):
+        return self.vae_scale_factor_spatial
+
+    @property
+    def vae_temporal_compression_ratio(self):
+        return self.vae_scale_factor_temporal
+
+    def _reshape_transformer(
+        self,
+        model: openvino.Model,
+        batch_size: int = -1,
+        height: int = -1,
+        width: int = -1,
+        num_images_per_prompt: int = -1,
+        tokenizer_max_length: int = -1,
+        num_frames: int = -1,
+    ):
+        # The conditional and unconditional passes are separate calls, so the batch is not doubled.
+        batch_size = -1 if -1 in {batch_size, num_images_per_prompt} else batch_size * num_images_per_prompt
+        height = height // self.vae_scale_factor_spatial if height > 0 else -1
+        width = width // self.vae_scale_factor_spatial if width > 0 else -1
+        num_frames = (num_frames - 1) // self.vae_scale_factor_temporal + 1 if num_frames > 0 else -1
+        patch_t, patch_h, patch_w = self.transformer.config["patch_size"]
+        video_sequence_length = (
+            (num_frames // patch_t) * (height // patch_h) * (width // patch_w)
+            if -1 not in {height, width, num_frames}
+            else -1
+        )
+        shapes = {}
+        for inputs in model.inputs:
+            shape = inputs.get_partial_shape()
+            if inputs.get_any_name() == "hidden_states":
+                shape = [batch_size, shape[1], num_frames, height, width]
+            elif inputs.get_any_name() == "timestep":
+                # a timestep per latent token with `expand_timesteps` (Wan2.2 TI2V), per sample otherwise
+                shape = [batch_size, video_sequence_length][: shape.rank.get_length()]
+            else:
+                shape[0] = batch_size
+                shape[1] = -1  # prompts are padded to the `max_sequence_length` of the call
+            shapes[inputs] = shape
+        model.reshape(shapes)
+        return model
+
+    def _reshape_vae_encoder(self, model, batch_size=-1, height=-1, width=-1, num_frames=-1):
+        # The VAE config `in_channels` counts the patchified channels, the exported encoder takes RGB frames.
+        shapes = {model.inputs[0]: [batch_size, model.inputs[0].get_partial_shape()[1], num_frames, height, width]}
+        model.reshape(shapes)
+        return model
+
+
 class OVQwenImagePipeline(OVDiffusionPipeline, OVTextualInversionLoaderMixin, QwenImagePipeline):
     main_input_name = "prompt"
     export_feature = "text-to-image"
@@ -3664,6 +3741,10 @@ if is_diffusers_version(">=", "0.38.0"):
     SUPPORTED_OV_PIPELINES.append(OVLTX2Pipeline)
     SUPPORTED_OV_PIPELINES.append(OVLTX2ImageToVideoPipeline)
     SUPPORTED_OV_PIPELINES.append(OVLTX2ConditionPipeline)
+
+if is_diffusers_version(">=", "0.35.0"):
+    OV_TEXT2VIDEO_PIPELINES_MAPPING["wan"] = OVWanPipeline
+    SUPPORTED_OV_PIPELINES.append(OVWanPipeline)
 
 if is_diffusers_version(">=", "0.29.0"):
     SUPPORTED_OV_PIPELINES.extend(

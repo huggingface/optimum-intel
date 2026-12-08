@@ -73,6 +73,7 @@ from optimum.intel import (
     OVStableDiffusionPipeline,
     OVStableDiffusionXLImg2ImgPipeline,
     OVStableDiffusionXLPipeline,
+    OVWanPipeline,
     OVZImagePipeline,
 )
 from optimum.intel.openvino.modeling_base import OVBaseModel
@@ -173,6 +174,8 @@ class ExportModelTest(unittest.TestCase):
 
     if is_diffusers_version(">=", "0.41.0.dev0"):
         SUPPORTED_ARCHITECTURES["qwenimage21"] = OVQwenImage21Pipeline
+    if is_diffusers_version(">=", "0.35.0"):
+        SUPPORTED_ARCHITECTURES["wan2.2"] = OVWanPipeline
 
     # filter architectures depending on min/max transformers supported versions
     SUPPORTED_ARCHITECTURES = {
@@ -209,6 +212,7 @@ class ExportModelTest(unittest.TestCase):
         "ltx2": {"text_encoder": "8.0", "vae_encoder": "8.0", "vae_decoder": "8.0"},
         "ltx2.3": {"text_encoder": "8.0", "vae_encoder": "8.0", "vae_decoder": "8.0"},
         "ltx2.5": {"text_encoder": "8.0", "vae_encoder": "8.0", "vae_decoder": "8.0"},
+        "wan2.2": {"text_encoder": "8.0"},
     }
 
     GENERATIVE_MODELS = ("pix2struct", "t5", "bart", "gpt2", "whisper", "llava", "speecht5")

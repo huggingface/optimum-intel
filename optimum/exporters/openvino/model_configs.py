@@ -140,6 +140,8 @@ from optimum.exporters.openvino.input_generators import (
     QwenDummyPastKeyValuesGenerator,
     QwenImage21VaeDummyInputGenerator,
     SenseVoiceDummyInputGenerator,
+    WanTransformerDummyInputGenerator,
+    WanVaeDummyInputGenerator,
     Zamba2DummyPastKeyValuesGenerator,
     qwen4_exp_ple_layer_ids,
     qwen4_exp_uses_qsa,
@@ -281,6 +283,7 @@ from optimum.exporters.openvino.model_patcher import (
     SentenceTransformersTransformerPatcher,
     SpeechT5ModelPatcher,
     VideoChatFlashQwenVisionEmbeddingModelPatcher,
+    WanVaeModelPatcher,
     XverseModelPatcher,
     Zamba2ModelPatcher,
     ZImageTextEncoderModelPatcher,
@@ -461,6 +464,7 @@ def init_model_configs():
         TasksManager._DIFFUSERS_TASKS_TO_MODEL_MAPPINGS.setdefault("text-to-video", {})
         TasksManager._DIFFUSERS_TASKS_TO_MODEL_MAPPINGS["text-to-video"]["ltx-video"] = "LTXPipeline"
         TasksManager._DIFFUSERS_TASKS_TO_MODEL_MAPPINGS["text-to-video"]["ltx2"] = "LTX2Pipeline"
+        TasksManager._DIFFUSERS_TASKS_TO_MODEL_MAPPINGS["text-to-video"]["wan"] = "WanPipeline"
         TasksManager._DIFFUSERS_TASKS_TO_MODEL_MAPPINGS.setdefault("image-to-video", {})
         TasksManager._DIFFUSERS_TASKS_TO_MODEL_MAPPINGS["image-to-video"]["ltx-video"] = "LTXImageToVideoPipeline"
         TasksManager._DIFFUSERS_TASKS_TO_MODEL_MAPPINGS["image-to-video"]["ltx2"] = "LTX2ImageToVideoPipeline"
@@ -2953,6 +2957,12 @@ class Gemma2TextEncoderOpenVINOConfig(CLIPTextOpenVINOConfig):
         }
 
 
+@register_in_tasks_manager("umt5-encoder-model", *["feature-extraction"], library_name="diffusers")
+class UMT5EncoderOpenVINOConfig(T5EncoderOpenVINOConfig):
+    # The Wan pipelines pad the prompt to `max_sequence_length` and pass the padding mask to the UMT5 encoder.
+    inputs = Gemma2TextEncoderOpenVINOConfig.inputs
+
+
 @register_in_tasks_manager("qwen3-text-encoder", *["feature-extraction"], library_name="diffusers")
 class Qwen3TextEncoderOpenVINOConfig(CLIPTextOpenVINOConfig):
     @property
@@ -3259,6 +3269,33 @@ class LTXVideoTransformerOpenVINOConfig(SanaTransformerOpenVINOConfig):
         }
 
 
+@register_in_tasks_manager("wan-transformer", *["semantic-segmentation"], library_name="diffusers")
+class WanTransformerOpenVINOConfig(UNetOpenVINOConfig):
+    NORMALIZED_CONFIG_CLASS = NormalizedConfig.with_args(
+        num_channels="in_channels",
+        hidden_size="text_dim",
+        vocab_size="attention_head_dim",
+        allow_new=True,
+    )
+    DUMMY_INPUT_GENERATOR_CLASSES = (WanTransformerDummyInputGenerator, DummySeq2SeqDecoderTextInputGenerator)
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        # Wan2.2 TI2V (`expand_timesteps`) gives every latent token its own timestep, Wan2.1 one per sample.
+        expand_timesteps = getattr(self._normalized_config.config, "expand_timesteps", False)
+        return {
+            "hidden_states": {0: "batch_size", 2: "num_frames", 3: "height", 4: "width"},
+            "timestep": {0: "batch_size", 1: "video_sequence_length"} if expand_timesteps else {0: "batch_size"},
+            "encoder_hidden_states": {0: "batch_size", 1: "sequence_length"},
+        }
+
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        return {
+            "out_sample": {0: "batch_size", 2: "num_frames", 3: "height", 4: "width"},
+        }
+
+
 @register_in_tasks_manager("qwenimage-transformer", *["semantic-segmentation"], library_name="diffusers")
 class QwenImageTransformerOpenVINOConfig(UNetOpenVINOConfig):
     NORMALIZED_CONFIG_CLASS = NormalizedConfig.with_args(
@@ -3375,6 +3412,18 @@ class QwenImageVaeDecoderOpenVINOConfig(VisionOpenVINOConfig):
         return {
             "sample": {0: "batch_size", 2: "num_frames", 3: "height", 4: "width"},
         }
+
+
+@register_in_tasks_manager("wan-vae-encoder", *["semantic-segmentation"], library_name="diffusers")
+class WanVaeEncoderOpenVINOConfig(QwenImageVaeEncoderOpenVINOConfig):
+    DUMMY_INPUT_GENERATOR_CLASSES = (WanVaeDummyInputGenerator,)
+    _MODEL_PATCHER = WanVaeModelPatcher
+
+
+@register_in_tasks_manager("wan-vae-decoder", *["semantic-segmentation"], library_name="diffusers")
+class WanVaeDecoderOpenVINOConfig(QwenImageVaeDecoderOpenVINOConfig):
+    DUMMY_INPUT_GENERATOR_CLASSES = (WanVaeDummyInputGenerator,)
+    _MODEL_PATCHER = WanVaeModelPatcher
 
 
 @register_in_tasks_manager("qwenimage21-transformer", *["semantic-segmentation"], library_name="diffusers")

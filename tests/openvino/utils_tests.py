@@ -12,6 +12,8 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 import os
+import shutil
+import tempfile
 import time
 import unittest
 from contextlib import contextmanager
@@ -25,6 +27,104 @@ from huggingface_hub import constants, scan_cache_dir
 import optimum.exporters.openvino  # noqa: F401 (registers OpenVINO export configs in TasksManager)
 from optimum.exporters.tasks import TasksManager
 from optimum.intel.utils.import_utils import is_transformers_version
+
+
+def _create_tiny_wan_model():
+    """Generate a tiny random Wan2.2-TI2V pipeline (as Wan-AI/Wan2.2-TI2V-5B-Diffusers) and return its local path.
+
+    Keeps the architecture of the original: `WanTransformer3DModel` with per-token timesteps (`expand_timesteps`),
+    the Wan2.2 residual `AutoencoderKLWan` (48 latent channels, 2x2 patchification, 16x spatial and 4x temporal
+    compression), a `UMT5EncoderModel` and the `UniPCMultistepScheduler` with flow sigmas. Returns None when
+    diffusers does not provide Wan2.2. Result is cached on disk under the system temp dir.
+    """
+    from optimum.intel.utils.import_utils import is_diffusers_version
+
+    if not is_diffusers_version(">=", "0.35.0"):
+        return None
+
+    output_dir = Path(tempfile.gettempdir()) / "optimum_intel_tiny_random_wan2.2_v1"
+    if (output_dir / "model_index.json").exists():
+        return str(output_dir)
+
+    from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanPipeline, WanTransformer3DModel
+    from transformers import AutoTokenizer, UMT5Config, UMT5EncoderModel
+
+    torch.manual_seed(42)
+    tokenizer = AutoTokenizer.from_pretrained("optimum-intel-internal-testing/tiny-random-t5")
+    text_encoder = UMT5EncoderModel(
+        UMT5Config(
+            vocab_size=len(tokenizer),
+            d_model=32,
+            d_kv=8,
+            d_ff=64,
+            num_layers=2,
+            num_heads=4,
+            relative_attention_num_buckets=8,
+            feed_forward_proj="gated-gelu",
+            scalable_attention=True,
+            tie_word_embeddings=False,
+        )
+    )
+    transformer = WanTransformer3DModel(
+        patch_size=(1, 2, 2),
+        num_attention_heads=2,
+        attention_head_dim=24,
+        in_channels=48,
+        out_channels=48,
+        text_dim=32,
+        freq_dim=32,
+        ffn_dim=64,
+        num_layers=2,
+        cross_attn_norm=True,
+        qk_norm="rms_norm_across_heads",
+        rope_max_seq_len=1024,
+    )
+    z_dim = 48
+    vae = AutoencoderKLWan(
+        base_dim=16,
+        decoder_base_dim=16,
+        z_dim=z_dim,
+        dim_mult=[1, 2, 4, 4],
+        num_res_blocks=1,
+        temperal_downsample=[False, True, True],
+        latents_mean=[0.0] * z_dim,
+        latents_std=[1.0] * z_dim,
+        is_residual=True,
+        in_channels=12,
+        out_channels=12,
+        patch_size=2,
+        scale_factor_temporal=4,
+        scale_factor_spatial=16,
+    )
+    scheduler = UniPCMultistepScheduler(
+        prediction_type="flow_prediction", use_flow_sigmas=True, flow_shift=5.0, solver_order=2
+    )
+    pipeline = WanPipeline(
+        tokenizer=tokenizer,
+        text_encoder=text_encoder,
+        vae=vae,
+        scheduler=scheduler,
+        transformer=transformer,
+        expand_timesteps=True,
+    )
+    tmp_dir = Path(tempfile.mkdtemp(dir=output_dir.parent, prefix=output_dir.name))
+    pipeline.save_pretrained(tmp_dir)
+    # Newer transformers write a tokenizer class that older ones cannot load
+    for config_file, set_tokenizer_class in (
+        ("tokenizer/tokenizer_config.json", lambda config: config.update(tokenizer_class="T5TokenizerFast")),
+        ("model_index.json", lambda config: config.update(tokenizer=["transformers", "T5TokenizerFast"])),
+    ):
+        with open(tmp_dir / config_file, encoding="utf-8") as f:
+            config = json.load(f)
+        set_tokenizer_class(config)
+        with open(tmp_dir / config_file, "w", encoding="utf-8") as f:
+            json.dump(config, f, indent=2)
+    try:
+        tmp_dir.rename(output_dir)
+    except OSError:
+        # created concurrently by another process
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    return str(output_dir)
 
 
 SEED = 42
@@ -260,6 +360,7 @@ HUB_MODEL_NAMES = {
     "vit-with-attentions": "optimum-intel-internal-testing/vit-with-attentions",
     "vit-with-hidden-states": "optimum-intel-internal-testing/vit-with-hidden_states",
     "vision-encoder-decoder": "optimum-intel-internal-testing/tiny-random-VisionEncoderDecoderModel-vit-gpt2",
+    "wan2.2": _create_tiny_wan_model(),
     "wavlm": "optimum-intel-internal-testing/tiny-random-WavlmModel",
     "wav2vec2": "optimum-intel-internal-testing/wav2vec2-random-tiny-classifier",
     "wav2vec2-hf": "optimum-intel-internal-testing/tiny-random-Wav2Vec2Model",
@@ -649,6 +750,12 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
         "vocoder": 440,
         "duration_head": 16,
     },
+    "wan2.2": {
+        "transformer": 54,
+        "vae_decoder": 64,
+        "vae_encoder": 48,
+        "text_encoder": 34,
+    },
     "sam": {
         "vision_encoder": 150,
         "prompt_encoder_mask_decoder": 98,
@@ -954,6 +1061,7 @@ ARCH_TO_MODEL_CLASS = {
     "sana-sprint": "OVSanaPipeline",
     "stable-diffusion-3": "OVStableDiffusion3Pipeline",
     "stable-diffusion-xl": "OVStableDiffusionXLPipeline",
+    "wan2.2": "OVWanPipeline",
     "stable-diffusion-xl-refiner": "OVStableDiffusionXLImg2ImgPipeline",
     "stable-diffusion-with-custom-variant": "OVStableDiffusionPipeline",
     "stable-diffusion-with-safety-checker": "OVStableDiffusionPipeline",
@@ -1110,6 +1218,7 @@ TEST_NAME_TO_MODEL_TYPE = {
     "ltx2": "ltx2-video-transformer",
     "ltx2.3": "ltx2-video-transformer",
     "ltx2.5": "ltx2-video-transformer",
+    "wan2.2": "wan-transformer",
     "mistral-nemo": "mistral",
     "minicpm_v4_5": "minicpmv",
     "mixtral_awq": "mixtral",
