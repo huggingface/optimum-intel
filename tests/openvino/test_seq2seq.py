@@ -19,6 +19,7 @@ import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 import openvino
@@ -769,6 +770,29 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
 
     def test_find_untested_architectures(self):
         self._test_find_untested_architectures()
+
+    def test_compile_for_npu(self):
+        # No NPU needed: checks the device and properties chosen for each component
+        model = OVModelForVisualCausalLM.from_pretrained(
+            MODEL_NAMES["qwen2_vl"],
+            export=True,
+            compile=False,
+            device="NPU",
+            ov_config={"NPUW_LLM_MAX_PROMPT_LEN": 2048},
+        )
+        with patch("optimum.intel.openvino.modeling_base.core") as core:
+            model.compile()
+
+        calls = [(c.args[1], c.kwargs.get("config", c.args[-1])) for c in core.compile_model.call_args_list]
+        npu_configs = [config for device, config in calls if device == "NPU"]
+        cpu_configs = [config for device, config in calls if device == "CPU"]
+        # the language model on NPU; the text embeddings, vision embeddings and merger on CPU
+        self.assertEqual((len(npu_configs), len(cpu_configs)), (1, 3))
+        self.assertEqual(npu_configs[0]["NPU_USE_NPUW"], "YES")
+        self.assertEqual(npu_configs[0]["NPUW_LLM"], "YES")
+        self.assertEqual(npu_configs[0]["NPUW_LLM_MAX_PROMPT_LEN"], 2048)
+        self.assertFalse([key for config in cpu_configs for key in config if key.startswith("NPU")])
+        self.assertNotIn("NPUW_LLM", model.language_model.ov_config)
 
     @parameterized.expand(SUPPORTED_ARCHITECTURES)
     def test_compare_to_transformers(self, model_arch):
