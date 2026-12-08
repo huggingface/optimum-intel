@@ -1510,7 +1510,6 @@ class OVQuantizer(OptimumQuantizer):
                 first_stage = config.first_stage.clone()
                 first_stage.num_samples = config.num_samples
                 quantized_model = _weight_only_quantization(ov_model, first_stage, nncf_dataset, **kwargs)
-                _make_node_names_unique(quantized_model)
                 quantized_model = _weight_only_quantization(
                     quantized_model, config.second_stage, verify_not_optimized=False, **kwargs
                 )
@@ -1749,24 +1748,6 @@ class OVQuantizer(OptimumQuantizer):
                 )
 
         return pipeline_quantization_config
-
-
-def _make_node_names_unique(model: openvino.Model):
-    """
-    In two-pass approaches for quantization, sometimes unnamed constant nodes might be duplicated in OpenVINO.
-    To avoid this, we rename these nodes by adding a suffix to their names.
-    """
-    names = {op.get_friendly_name() for op in model.get_ops()}
-    seen = set()
-    for op in model.get_ordered_ops():
-        name, index = op.get_friendly_name(), 0
-        while op.get_friendly_name() in seen:
-            index += 1
-            if f"{name}_{index}" in names:
-                continue
-            op.set_friendly_name(f"{name}_{index}")
-            names.add(op.get_friendly_name())
-        seen.add(op.get_friendly_name())
 
 
 def _weight_only_quantization(
