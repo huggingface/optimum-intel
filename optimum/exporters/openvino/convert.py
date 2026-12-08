@@ -110,7 +110,7 @@ if TYPE_CHECKING:
     from optimum.intel.openvino.configuration import OVConfig
 
 
-def _add_mtp_tensor_names(model, config: "OpenVINOConfig" = None, source_model = None):
+def _add_mtp_tensor_names(model, config: "OpenVINOConfig" = None, source_model=None):
     """
     Add MTP tensor names to the model's runtime info.
 
