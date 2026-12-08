@@ -111,6 +111,6 @@ jobs:
         if: ${{ matrix.test-pattern == '*export*' }}
         run: |
           # QSA needs OpenVINO nightly
-          uv pip install "transformers>=5.26"
-          uv pip install --pre -U "openvino==2027.0.0.dev20261208" "openvino-tokenizers==2027.0.0.0.dev20261208" "openvino-genai==2027.0.0.0.dev20261208" --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
+          uv pip install "transformers>=5.26,<5.27"
+          uv pip install --pre -U "openvino==2027.0.0.dev20261121" "openvino-tokenizers==2027.0.0.0.dev20261121" "openvino-genai==2027.0.0.0.dev20261121" --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
           RUN_SLOW=true pytest tests/openvino/test_{cb_compatible,export,exporters_cli,genai,quantization,seq2seq,transformations}.py -k "qwen4" --durations=0
