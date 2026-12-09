@@ -467,7 +467,7 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
         "resampler_model": 6,
     },
     "minicpmv4_6": {
-        "lm_model": 36,
+        "lm_model": 36 if is_transformers_version("<", "5.22") else 34,
         "text_embeddings_model": 1,
         "vision_embeddings_model": 22,
     },
