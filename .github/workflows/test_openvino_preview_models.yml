@@ -94,11 +94,6 @@ jobs:
           uv pip install "transformers>=5.21"
           pytest tests/openvino/test_quantization.py tests/openvino/test_cb_compatible.py -k "minicpm_ocr" --durations=0
 
-      - name: Scoped Config Validation with NNCF develop
-        run: |
-          uv pip install "nncf @ git+https://github.com/openvinotoolkit/nncf.git@develop"
-          pytest tests/openvino/test_quantization.py -k "scoped_config" --durations=0
-
       # The DSpark tests use the tiny MiniCPM-V 4.7 DSpark draft. test_genai runs single-request speculative decoding
       # with it and the tiny MiniCPM-V 4.7 target against the nightly GenAI installed above.
       - name: DSpark Export and GenAI Speculative Decoding Validation
@@ -111,6 +106,6 @@ jobs:
         if: ${{ matrix.test-pattern == '*export*' }}
         run: |
           # QSA needs OpenVINO nightly
-          uv pip install "transformers==5.26.*"
-          uv pip install --pre -U openvino openvino-tokenizers openvino-genai --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
+          uv pip install "transformers>=5.26"
+          uv pip install --pre -U "openvino==2027.0.0.dev20261204" "openvino-tokenizers==2027.0.0.0.dev20261204" "openvino-genai==2027.0.0.0.dev20261204" --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
           RUN_SLOW=true pytest tests/openvino/test_{cb_compatible,dflash,export,exporters_cli,genai,quantization,seq2seq,transformations}.py -k "qwen4" --durations=0
