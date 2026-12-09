@@ -1199,10 +1199,14 @@ class OVWeightCompressionTest(unittest.TestCase):
         (OVModelForVisualCausalLM, "qwen3_5_mtp", False),
         (OVModelForVisualCausalLM, "qwen3_5_moe", False),
         (OVModelForVisualCausalLM, "qwen3_5_moe_mtp", False),
+        (OVModelForVisualCausalLM, "qwen4_exp", False),
+        (OVModelForVisualCausalLM, "qwen4", False),
+        (OVModelForVisualCausalLM, "qwen4_moe", False),
         (OVModelForVisualCausalLM, "qwen3_5_moe_mtp_legacy_weights", False),
         (OVModelForVisualCausalLM, "gemma4", False),
         (OVModelForVisualCausalLM, "gemma4_moe", False),
         (OVModelForVisualCausalLM, "deepseek_ocr2", False),
+        (OVModelForVisualCausalLM, "minicpmv4_6", False),
         (OVModelForVisualCausalLM, "mistral3", False),
         (OVModelForVisualCausalLM, "ministral3", False),
         (OVModelForVisualCausalLM, "minicpmv4_7", False),
@@ -1210,6 +1214,7 @@ class OVWeightCompressionTest(unittest.TestCase):
         (OVModelForCausalLM, "lfm3", True),
         (OVModelForVisualCausalLM, "lfm3_vl", True),
         (OVModelForVisualCausalLM, "lfm3_omni", True),
+        (OVModelForCausalLM, "minicpm5_moe", False),
     ]
 
     # gemma3n openvino>=2026.2.0 because it needs erfinv operation,

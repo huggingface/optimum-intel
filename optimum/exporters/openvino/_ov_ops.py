@@ -16,7 +16,12 @@
 # The `RecurrentAttentionCellOp` appears in the Torch graph as a result of replacing
 # the `torch.nn.Module` block `RecurrentAttentionCell` via a registered
 # `ModuleExtension` for `RecurrentAttentionCell` in the OpenVINO PyTorch frontend.
+import functools
+import itertools
+from typing import Sequence, Tuple
+
 import numpy as np
+import torch
 
 import openvino as ov
 import openvino.opset14 as ops
@@ -266,3 +271,249 @@ def convert_recurrent_selective_ssm_cell(context):
     final_output = ops.concat([output_new, output_recurrent_state_new], 0)
 
     return [final_output.output(0)]
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Qwen Sparse Attention (QSA): modules converted into the operations of `openvino.opset17` (OpenVINO nightly). `forward`
+# returns a placeholder for tracing. ModuleExtension has a single output: several outputs are packed and then unpacked.
+# ----------------------------------------------------------------------------------------------------------------------
+
+
+def _const_i64(value):
+    return ops.constant(np.array(value, dtype=np.int64))
+
+
+def _qsa_op(name: str):
+    """The QSA operation `openvino.opset17.<name>`."""
+    try:
+        import openvino.opset17 as opset17
+
+        return getattr(opset17, name)
+    except (ImportError, AttributeError):
+        raise RuntimeError(
+            f"Qwen Sparse Attention needs the `{name}` operation of the OpenVINO opset17, which OpenVINO {ov.__version__} "
+            "does not have. Please install OpenVINO nightly: pip install --pre -U openvino openvino-tokenizers "
+            "--extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly"
+        )
+
+
+# packed outputs by the id in the rt_info of the packing Concat
+_PACKED_OUTPUTS = {}
+_PACKED_OUTPUTS_KEY = "optimum_packed_outputs"
+_packed_outputs_ids = itertools.count()
+
+
+def _pack_outputs(outputs, like):
+    """Packs the outputs into one tensor. The Concat has no consumers after the conversion of `PackedOutput`."""
+    flat = _const_i64([-1])
+    pack = ops.concat([ops.reshape(ops.convert_like(output, like), flat, False) for output in outputs], 0)
+    key = next(_packed_outputs_ids)
+    pack.get_rt_info()[_PACKED_OUTPUTS_KEY] = key
+    _PACKED_OUTPUTS[key] = [output.output(0) if isinstance(output, ov.Node) else output for output in outputs]
+    return pack.output(0)
+
+
+class _OVOperationModule(torch.nn.Module):
+    """Module replaced by a single OpenVINO operation."""
+
+    _OP_TYPE = None
+    _instance_counter = itertools.count()
+
+    def __init__(self):
+        super().__init__()
+        self._op_name = f"{self._OP_TYPE}Op{next(_OVOperationModule._instance_counter)}"
+
+    def _conversion_attributes(self) -> dict:
+        raise NotImplementedError
+
+    @staticmethod
+    def _convert(context, **attributes):
+        raise NotImplementedError
+
+    def openvino_extensions(self) -> Tuple["ModuleExtension", "ConversionExtension"]:  # noqa: F821
+        from openvino.frontend.pytorch import ConversionExtension, ModuleExtension
+
+        convert_fn = functools.partial(self._convert, **self._conversion_attributes())
+        return ModuleExtension(self, self._op_name), ConversionExtension(self._op_name, convert_fn)
+
+
+class PackedOutput(_OVOperationModule):
+    """Output `index` of a packed tensor, `references` have the shapes of all the packed outputs."""
+
+    _OP_TYPE = "PackedOutput"
+
+    def __init__(self, index: int):
+        super().__init__()
+        self.index = index
+
+    def forward(self, packed, *references):
+        start = sum(reference.numel() for reference in references[: self.index])
+        reference = references[self.index]
+        return packed[start : start + reference.numel()].reshape(reference.shape)
+
+    def _conversion_attributes(self):
+        return {"index": self.index}
+
+    @staticmethod
+    def _convert(context, index):
+        pack = context.get_input(0).get_node()
+        key = pack.get_rt_info()[_PACKED_OUTPUTS_KEY].astype(int)
+        return [_PACKED_OUTPUTS[key][index]]
+
+
+def _unpack_outputs(selectors, packed, references):
+    """The packed outputs with the shapes of `references`."""
+    return [selector(packed, *references) for selector in selectors]
+
+
+class QSAPrepare(_OVOperationModule):
+    """Index keys of the complete key blocks, see `QSAPrepare` of opset17."""
+
+    _OP_TYPE = "QSAPrepare"
+
+    def __init__(self, key_block_size: int, epsilon: float = 1e-6):
+        super().__init__()
+        if key_block_size < 2:
+            raise ValueError("QSAPrepare needs key_block_size >= 2: with single-token blocks no block key is pooled")
+        self.key_block_size = key_block_size
+        self.epsilon = epsilon
+        # packed order: incomplete_raw_keys, incomplete_rope, block_index_keys
+        self.packed_outputs = torch.nn.ModuleList([PackedOutput(index) for index in range(3)])
+
+    def unpack(self, packed: torch.Tensor, raw_index_keys: torch.Tensor, rope_cos: torch.Tensor):
+        batch_size, _, head_dim = raw_index_keys.shape
+        rope_size = 2 * rope_cos.shape[-1] if rope_cos.numel() > 0 else 0
+        num_keys, num_rope = batch_size * (self.key_block_size - 1) * head_dim, batch_size * rope_size
+        num_blocks = (packed.shape[0] - num_keys - num_rope) // (batch_size * head_dim)
+        references = [
+            raw_index_keys.new_zeros(batch_size, self.key_block_size - 1, head_dim),
+            raw_index_keys.new_zeros(batch_size, rope_size),
+            raw_index_keys.new_zeros(batch_size, num_blocks, head_dim),
+        ]
+        incomplete_raw_keys, incomplete_rope, block_index_keys = _unpack_outputs(
+            self.packed_outputs, packed, references
+        )
+        return block_index_keys, incomplete_raw_keys, incomplete_rope
+
+    def forward(
+        self,
+        raw_index_keys,
+        past_block_index_keys,
+        key_length,
+        rope_cos,
+        rope_sin,
+        k_norm_weight,
+        past_incomplete_raw_keys,
+        past_incomplete_rope,
+    ):
+        batch_size, _, head_dim = raw_index_keys.shape
+        rope_size = 2 * rope_cos.shape[-1] if rope_cos.numel() > 0 else 0
+        num_blocks = int(key_length.max()) // self.key_block_size
+        num_rows = self.key_block_size - 1 + num_blocks
+        return raw_index_keys.new_zeros(batch_size * (num_rows * head_dim + rope_size))
+
+    def _conversion_attributes(self):
+        return {"key_block_size": self.key_block_size, "epsilon": self.epsilon}
+
+    @staticmethod
+    def _convert(context, key_block_size, epsilon):
+        node = _qsa_op("qsa_prepare")(
+            *[context.get_input(i) for i in range(8)], key_block_size=key_block_size, epsilon=epsilon
+        )
+        return [_pack_outputs([node.output(1), node.output(2), node.output(0)], context.get_input(0))]
+
+
+class SparseAttentionIndexer(_OVOperationModule):
+    """Top-k key blocks of every query, see `SparseAttentionIndexer` of opset17."""
+
+    _OP_TYPE = "SparseAttentionIndexer"
+
+    def __init__(
+        self,
+        key_block_size: int,
+        token_budget: int,
+        num_selection_heads: int = 1,
+    ):
+        super().__init__()
+        self.key_block_size = key_block_size
+        self.token_budget = token_budget
+        self.num_selection_heads = num_selection_heads
+        # packed order: block_indices, block_count
+        self.packed_outputs = torch.nn.ModuleList([PackedOutput(index) for index in range(2)])
+
+    @property
+    def block_topk(self):
+        return self.token_budget // self.key_block_size
+
+    def unpack(self, packed: torch.Tensor, index_query: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        batch_size, _, query_length, _ = index_query.shape
+        shape = (batch_size, self.num_selection_heads, query_length)
+        references = [packed.new_zeros(*shape, self.block_topk), packed.new_zeros(*shape)]
+        block_indices, block_count = _unpack_outputs(self.packed_outputs, packed, references)
+        return block_indices, block_count
+
+    def forward(self, index_query, block_index_keys, key_length, index_weights=None):
+        batch_size, _, query_length, _ = index_query.shape
+        size = batch_size * self.num_selection_heads * query_length * (self.block_topk + 1)
+        return torch.zeros(size, dtype=torch.int32)
+
+    def _conversion_attributes(self):
+        return {
+            "key_block_size": self.key_block_size,
+            "token_budget": self.token_budget,
+            "num_selection_heads": self.num_selection_heads,
+        }
+
+    @staticmethod
+    def _convert(context, key_block_size, token_budget, num_selection_heads):
+        inputs = [context.get_input(i) for i in range(context.get_input_size())]
+        node = _qsa_op("sparse_attention_indexer")(
+            *inputs,
+            key_block_size=key_block_size,
+            token_budget=token_budget,
+            num_selection_heads=num_selection_heads,
+        )
+        return [_pack_outputs([node.output(0), node.output(1)], node.output(0))]
+
+
+class SparseAttention(_OVOperationModule):
+    """Attention over the selected key blocks, see `SparseAttention` of opset17."""
+
+    _OP_TYPE = "SparseAttention"
+
+    def __init__(self, key_block_size: int, query_block_size: int = 1, causal: bool = True):
+        super().__init__()
+        self.key_block_size = key_block_size
+        self.query_block_size = query_block_size
+        self.causal = causal
+
+    def forward(self, query, key, value, block_indices, block_count, key_length=None, scale=None):
+        return query.new_zeros(*query.shape[:-1], value.shape[-1])
+
+    def _conversion_attributes(self):
+        return {
+            "key_block_size": self.key_block_size,
+            "query_block_size": self.query_block_size,
+            "causal": self.causal,
+        }
+
+    @staticmethod
+    def _convert(context, key_block_size, query_block_size, causal):
+        inputs = [context.get_input(i) for i in range(context.get_input_size())]
+        node = _qsa_op("sparse_attention")(
+            *inputs, key_block_size=key_block_size, query_block_size=query_block_size, causal=causal
+        )
+        return [node.output(0)]
+
+
+def get_openvino_extensions(modules: Sequence[_OVOperationModule]):
+    """Returns `module_extensions` and `conversion_extensions` of a patcher for the given operation modules."""
+    module_extensions, conversion_extensions = {}, []
+    for module in modules:
+        # the operation modules and their PackedOutput modules
+        for op_module in module.modules():
+            if isinstance(op_module, _OVOperationModule):
+                module_extension, conversion_extension = op_module.openvino_extensions()
+                module_extensions[op_module] = module_extension
+                conversion_extensions.append(conversion_extension)
+    return module_extensions, conversion_extensions

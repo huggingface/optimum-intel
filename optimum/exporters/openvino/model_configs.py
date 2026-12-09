@@ -69,6 +69,7 @@ from optimum.exporters.openvino.input_generators import (
     DummyLfm3AudioInputGenerator,
     DummyLfm3VlInputGenerator,
     DummyLLavaMultiModalProjectorInputGenerator,
+    DummyMiniCPMV4_6VisionInputGenerator,
     DummyMiniCPMV4_7LMInputGenerator,
     DummyMiniCPMV4_7VisionInputGenerator,
     DummyMiniCPMVImageInputGenerator,
@@ -89,6 +90,8 @@ from optimum.exporters.openvino.input_generators import (
     DummyQwen3TTSDecoderStackInputGenerator,
     DummyQwen3VLLMInputGenerator,
     DummyQwen3VLVisionEmbedInputGenerator,
+    DummyQwen4ExpLMInputGenerator,
+    DummyQwen4ExpNGramInputGenerator,
     DummyQwenImage21I2ITextInputGenerator,
     DummyQwenImage21TransformerInputGenerator,
     DummyQwenImage21VisionInputGenerator,
@@ -136,10 +139,14 @@ from optimum.exporters.openvino.input_generators import (
     Qwen3_5MTPDummyInputGenerator,
     Qwen3ASRDummySeq2SeqPastKeyValuesGenerator,
     Qwen3NextDummyPastKeyValuesGenerator,
+    Qwen4ExpDummyPastKeyValuesGenerator,
+    Qwen4ExpMTPDummyInputGenerator,
     QwenDummyPastKeyValuesGenerator,
     QwenImage21VaeDummyInputGenerator,
     SenseVoiceDummyInputGenerator,
     Zamba2DummyPastKeyValuesGenerator,
+    qwen4_exp_ple_layer_ids,
+    qwen4_exp_uses_qsa,
 )
 from optimum.exporters.openvino.model_patcher import (
     AfmoeModelPatcher,
@@ -207,7 +214,9 @@ from optimum.exporters.openvino.model_patcher import (
     MairaImageEmbeddingModelPatcher,
     MambaPatcher,
     MiniCPM3Patcher,
+    MiniCPM5MoeModelPatcher,
     MiniCPMModelPatcher,
+    MiniCPMV4_6VisionEmbeddingsModelPatcher,
     MiniCPMV4_7LanguageModelPatcher,
     MiniCPMV4_7VisionEmbeddingsModule,
     MiniCPMV4_7VisionEmbeddingsPatcher,
@@ -259,6 +268,10 @@ from optimum.exporters.openvino.model_patcher import (
     Qwen3TTSSpeakerEncoderPatcher,
     Qwen3VLLanguageModelPatcher,
     Qwen3VLVisionEmbMergerPatcher,
+    Qwen4ExpLanguageModelPatcher,
+    Qwen4ExpMTPModelPatcher,
+    Qwen4ExpMTPModule,
+    Qwen4ExpNGramEmbeddings,
     QwenImage21I2ITextEncoderModelPatcher,
     QwenImage21TextEncoderModelPatcher,
     QwenImage21TransformerModelPatcher,
@@ -270,6 +283,7 @@ from optimum.exporters.openvino.model_patcher import (
     QwenModelPatcher,
     SAMModelPatcher,
     SanaTextEncoderModelPatcher,
+    SenseVoiceModelPatcher,
     SentenceTransformersTransformerPatcher,
     SpeechT5ModelPatcher,
     VideoChatFlashQwenVisionEmbeddingModelPatcher,
@@ -759,6 +773,17 @@ class MiniCPMOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
     DUMMY_PKV_GENERATOR_CLASS = MistralDummyPastKeyValuesGenerator
     NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
     _MODEL_PATCHER = MiniCPMModelPatcher
+
+
+@register_in_tasks_manager(
+    "minicpm5_moe", *["text-generation", "text-generation-with-past"], library_name="transformers"
+)
+class MiniCPM5MoeOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
+    MIN_TRANSFORMERS_VERSION = "5.25.0"
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyTextInputGenerator, MistralDummyPastKeyValuesGenerator)
+    DUMMY_PKV_GENERATOR_CLASS = MistralDummyPastKeyValuesGenerator
+    NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
+    _MODEL_PATCHER = MiniCPM5MoeModelPatcher
 
 
 @register_in_tasks_manager("minicpm3", *["text-generation", "text-generation-with-past"], library_name="transformers")
@@ -3378,28 +3403,46 @@ class QwenImage21TransformerOpenVINOConfig(UNetOpenVINOConfig):
     )
     DUMMY_INPUT_GENERATOR_CLASSES = (DummyQwenImage21TransformerInputGenerator,)
     _MODEL_PATCHER = QwenImage21TransformerModelPatcher
+    # The `past_key_values` inputs and `present` outputs are a decoder KV cache: the stateful export turns them into state.
+    STATEFUL_KV_CACHE = True
 
     def generate_dummy_inputs(self, framework: str = "pt", **kwargs):
-        return OpenVINOConfig.generate_dummy_inputs(self, framework=framework, **kwargs)
+        # The per-layer `past_key_values.{i}.key/value` inputs are traced from one nested `past_key_values` argument.
+        dummy_input_generator = self._create_dummy_input_generator_classes(**kwargs)[0]
+        input_names = [name for name in self.inputs if not name.startswith("past_key_values.")] + ["past_key_values"]
+        return {
+            name: dummy_input_generator.generate(
+                name, framework=framework, int_dtype=self.int_dtype, float_dtype=self.float_dtype
+            )
+            for name in input_names
+        }
 
     @property
     def inputs(self):
-        return {
+        inputs = {
             "hidden_states": {0: "batch_size", 1: "packed_height_width", 2: "in_channels"},
             "encoder_hidden_states": {0: "batch_size", 1: "text_sequence_length", 2: "context_in_dim"},
             "timestep": {0: "batch_size"},
             "cos": {1: "joint_sequence_length"},
             "sin": {1: "joint_sequence_length"},
             "gather_idx": {0: "joint_sequence_length"},
-            "attn_mask": {0: "batch_size", 2: "joint_sequence_length", 3: "joint_sequence_length"},
+            "attn_mask": {0: "batch_size", 2: "joint_sequence_length", 3: "key_sequence_length"},
             "modulation_mask": {0: "joint_sequence_length"},
         }
+        for i in range(self._config.num_layers):
+            inputs[f"past_key_values.{i}.key"] = {0: "batch_size", 2: "past_sequence_length"}
+            inputs[f"past_key_values.{i}.value"] = {0: "batch_size", 2: "past_sequence_length"}
+        return inputs
 
     @property
     def outputs(self) -> Dict[str, Dict[int, str]]:
-        return {
+        outputs = {
             "out_hidden_states": {0: "batch_size", 1: "joint_sequence_length"},
         }
+        for i in range(self._config.num_layers):
+            outputs[f"present.{i}.key"] = {0: "batch_size", 2: "present_sequence_length"}
+            outputs[f"present.{i}.value"] = {0: "batch_size", 2: "present_sequence_length"}
+        return outputs
 
 
 @register_in_tasks_manager("qwenimage21-text-encoder", *["feature-extraction"], library_name="diffusers")
@@ -3994,6 +4037,61 @@ class MiniCPMOcrOpenVINOConfig(MiniCPMV4_7OpenVINOConfig):
     """
 
     MIN_TRANSFORMERS_VERSION = "5.21.0"
+
+
+@register_in_tasks_manager("minicpmv4_6", *["image-text-to-text"], library_name="transformers")
+class MiniCPMV4_6OpenVINOConfig(BaseVLMOpenVINOConfig):
+    MIN_TRANSFORMERS_VERSION = "5.15.0"
+    NORMALIZED_CONFIG_CLASS = NormalizedVisionConfig
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyMiniCPMV4_6VisionInputGenerator,)
+
+    def __init__(
+        self,
+        config: "PretrainedConfig",
+        task: str = "feature-extraction",
+        int_dtype: str = "int64",
+        float_dtype: str = "fp32",
+        behavior: VLMConfigBehavior = VLMConfigBehavior.VISION_EMBEDDINGS,
+        preprocessors: Optional[List[Any]] = None,
+        **kwargs,
+    ):
+        super().__init__(
+            config=config,
+            task=task,
+            int_dtype=int_dtype,
+            float_dtype=float_dtype,
+            behavior=behavior,
+            preprocessors=preprocessors,
+        )
+        self._orig_config = config
+        if self._behavior == VLMConfigBehavior.VISION_EMBEDDINGS and hasattr(config, "vision_config"):
+            # keep the full model config so the dummy generator can access both
+            # the nested ``vision_config`` and the top-level ``merge_kernel_size``
+            self._config = config
+            self._normalized_config = self.NORMALIZED_CONFIG_CLASS(config)
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        if self._behavior == VLMConfigBehavior.VISION_EMBEDDINGS:
+            return {
+                "pixel_values": {3: "packed_width"},
+                "position_ids": {1: "num_patches"},
+                "window_index": {0: "num_patches"},
+                "merge_index": {0: "num_window_tokens"},
+            }
+        return {}
+
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        if self._behavior == VLMConfigBehavior.VISION_EMBEDDINGS:
+            return {"last_hidden_state": {0: "num_tokens"}}
+        return {}
+
+    def patch_model_for_export(self, model: PreTrainedModel, model_kwargs: Optional[Dict[str, Any]] = None):
+        model_kwargs = model_kwargs or {}
+        if self._behavior == VLMConfigBehavior.VISION_EMBEDDINGS:
+            return MiniCPMV4_6VisionEmbeddingsModelPatcher(self, model, model_kwargs)
+        return super().patch_model_for_export(model, model_kwargs)
 
 
 class Phi3VisionConfigBehavior(str, enum.Enum):
@@ -5580,6 +5678,7 @@ class SenseVoiceOpenVINOConfig(AudioOpenVINOConfig):
 
     DUMMY_INPUT_GENERATOR_CLASSES = (SenseVoiceDummyInputGenerator,)
     NORMALIZED_CONFIG_CLASS = NormalizedConfig.with_args(feature_size="num_mel_bins", allow_new=True)
+    _MODEL_PATCHER = SenseVoiceModelPatcher
 
     @property
     def inputs(self) -> Dict[str, Dict[int, str]]:
@@ -8849,6 +8948,278 @@ class Qwen3_5MoeOpenVINOConfig(Qwen3_5OpenVINOConfig):
                 "qwen3_5_moe_text", self._orig_config.text_config, self.int_dtype, self.float_dtype
             ).outputs
         return super().outputs
+
+
+@register_in_tasks_manager(
+    "qwen4_exp_text",
+    *["text-generation-with-past"],
+    library_name="transformers",
+)
+class Qwen4ExpTextOpenVINOConfig(Qwen3_5TextOpenVINOConfig):
+    """Language model of `qwen4_exp`, `qwen4_moe` and `qwen4`."""
+
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyQwen4ExpLMInputGenerator, Qwen4ExpDummyPastKeyValuesGenerator)
+    DUMMY_PKV_GENERATOR_CLASS = Qwen4ExpDummyPastKeyValuesGenerator
+    MIN_TRANSFORMERS_VERSION = "5.26.0"
+    MAX_TRANSFORMERS_VERSION = None
+    _MODEL_PATCHER = Qwen4ExpLanguageModelPatcher
+
+    def add_past_key_values(self, inputs_or_outputs: Dict[str, Dict[int, str]], direction: str):
+        if direction not in ["inputs", "outputs"]:
+            raise ValueError(f'direction must either be "inputs" or "outputs", but {direction} was given')
+
+        if direction == "inputs":
+            decoder_sequence_name = "past_sequence_length"
+            decoder_blocks_name = "past_num_blocks"
+            cache_name_prefix = "cache_params.past"
+        else:
+            decoder_sequence_name = "past_sequence_length + sequence_length"
+            decoder_blocks_name = "num_blocks"
+            cache_name_prefix = "cache_params.present"
+
+        layer_types = self._normalized_config.layer_types
+        num_linear_attn_layers = layer_types.count("linear_attention")
+        num_attn_layers = len(layer_types) - num_linear_attn_layers
+        num_qsa_layers = num_attn_layers if qwen4_exp_uses_qsa(self._normalized_config.config) else 0
+        num_ple_layers = len(qwen4_exp_ple_layer_ids(self._normalized_config.config))
+
+        for i in range(num_linear_attn_layers):
+            inputs_or_outputs[f"{cache_name_prefix}.conv.{i}"] = {0: "batch_size"}
+            inputs_or_outputs[f"{cache_name_prefix}.ssm.{i}"] = {0: "batch_size"}
+        for i in range(num_attn_layers):
+            inputs_or_outputs[f"{cache_name_prefix}.key.{i}"] = {0: "batch_size", 2: decoder_sequence_name}
+            inputs_or_outputs[f"{cache_name_prefix}.value.{i}"] = {0: "batch_size", 2: decoder_sequence_name}
+        for i in range(num_qsa_layers):
+            # raw index keys of the incomplete block
+            inputs_or_outputs[f"{cache_name_prefix}.incomplete_index_key.{i}"] = {0: "batch_size"}
+        for i in range(num_qsa_layers):
+            # index keys of the complete blocks
+            inputs_or_outputs[f"{cache_name_prefix}.block_index_key.{i}"] = {0: "batch_size", 1: decoder_blocks_name}
+        for i in range(num_qsa_layers):
+            # cos / sin of the incomplete block
+            inputs_or_outputs[f"{cache_name_prefix}.incomplete_index_rope.{i}"] = {0: "batch_size"}
+        for i in range(num_ple_layers):
+            inputs_or_outputs[f"{cache_name_prefix}.ple_conv.{i}"] = {0: "batch_size"}
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        common_inputs = {
+            "input_ids": {0: "batch_size", 1: "sequence_length"},
+            "attention_mask": {0: "batch_size", 1: "past_sequence_length + sequence_length"},
+            "position_ids": {1: "batch_size", 2: "sequence_length"},
+        }
+        if qwen4_exp_ple_layer_ids(self._normalized_config.config):
+            common_inputs["ngram_embeddings"] = {0: "batch_size", 1: "sequence_length"}
+        if self.use_past_in_inputs:
+            self.add_past_key_values(common_inputs, direction="inputs")
+        return common_inputs
+
+
+class Qwen4ExpMTPOpenVINOConfig(OpenVINOConfigWithPast):
+    """Multi-Token Prediction head, see `Qwen4ExpMTPModule`."""
+
+    NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
+    DUMMY_INPUT_GENERATOR_CLASSES = (Qwen4ExpMTPDummyInputGenerator,)
+    _MODEL_PATCHER = Qwen4ExpMTPModelPatcher
+
+    def __init__(
+        self,
+        config: "PretrainedConfig",
+        int_dtype: str = "int64",
+        float_dtype: str = "fp32",
+    ):
+        text_config = getattr(config, "text_config", config)
+        super().__init__(
+            text_config,
+            task="text-generation-with-past",
+            int_dtype=int_dtype,
+            float_dtype=float_dtype,
+            use_past=True,
+            use_past_in_inputs=True,
+        )
+        self._orig_config = config
+
+    def add_past_key_values(self, inputs_or_outputs: Dict[str, Dict[int, str]], direction: str):
+        if direction == "inputs":
+            sequence_name, blocks_name, prefix = "past_sequence_length", "past_num_blocks", "cache_params.past"
+        else:
+            sequence_name, blocks_name, prefix = (
+                "past_sequence_length + sequence_length",
+                "num_blocks",
+                "cache_params.present",
+            )
+        num_layers = self._config.mtp_num_hidden_layers
+        for i in range(num_layers):
+            inputs_or_outputs[f"{prefix}.key.{i}"] = {0: "batch_size", 2: sequence_name}
+            inputs_or_outputs[f"{prefix}.value.{i}"] = {0: "batch_size", 2: sequence_name}
+        if not qwen4_exp_uses_qsa(self._config):
+            # no QSA states
+            return
+        for i in range(num_layers):
+            inputs_or_outputs[f"{prefix}.incomplete_index_key.{i}"] = {0: "batch_size"}
+        for i in range(num_layers):
+            inputs_or_outputs[f"{prefix}.block_index_key.{i}"] = {0: "batch_size", 1: blocks_name}
+        for i in range(num_layers):
+            inputs_or_outputs[f"{prefix}.incomplete_index_rope.{i}"] = {0: "batch_size"}
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        common_inputs = OrderedDict(
+            {
+                "hidden_states": {0: "batch_size", 1: "sequence_length"},
+                "inputs_embeds": {0: "batch_size", 1: "sequence_length"},
+                "attention_mask": {0: "batch_size", 1: "past_sequence_length + sequence_length"},
+                "position_ids": {1: "batch_size", 2: "sequence_length"},
+            }
+        )
+        self.add_past_key_values(common_inputs, direction="inputs")
+        return common_inputs
+
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        common_outputs = OrderedDict(
+            {
+                "last_hidden_state": {0: "batch_size", 1: "sequence_length"},
+                "next_hidden_states": {0: "batch_size", 1: "sequence_length"},
+            }
+        )
+        self.add_past_key_values(common_outputs, direction="outputs")
+        return common_outputs
+
+    def generate_dummy_inputs(self, framework: str = "pt", **kwargs):
+        generator = self.DUMMY_INPUT_GENERATOR_CLASSES[0](self.task, self._normalized_config, **kwargs)
+        input_names = [name for name in self.inputs if not name.startswith("cache_params")] + ["cache_params"]
+        return {
+            name: generator.generate(name, framework=framework, int_dtype=self.int_dtype, float_dtype=self.float_dtype)
+            for name in input_names
+        }
+
+
+class Qwen4ExpConfigBehavior(str, enum.Enum):
+    LANGUAGE = "language"
+    VISION_EMBEDDINGS = "vision_embeddings"
+    VISION_EMBEDDINGS_MERGER = "vision_embeddings_merger"
+    TEXT_EMBEDDINGS = "text_embeddings"
+    VISION_EMBEDDINGS_POS = "vision_embeddings_pos"
+    NGRAM_EMBEDDINGS = "ngram_embeddings"
+    MTP = "mtp"
+
+
+@register_in_tasks_manager("qwen4_exp", *["image-text-to-text"], library_name="transformers")
+class Qwen4ExpOpenVINOConfig(Qwen3_5OpenVINOConfig):
+    """Qwen3.8-Flash-Next, with the n-gram embeddings and the MTP head as separate models."""
+
+    SUPPORTED_BEHAVIORS = [
+        behavior.value for behavior in Qwen4ExpConfigBehavior if behavior != Qwen4ExpConfigBehavior.MTP
+    ]
+    MIN_TRANSFORMERS_VERSION = "5.26.0"
+    MAX_TRANSFORMERS_VERSION = None
+
+    def __init__(
+        self,
+        config: "PretrainedConfig",
+        task: str = "feature-extraction",
+        int_dtype: str = "int64",
+        float_dtype: str = "fp32",
+        behavior: Qwen4ExpConfigBehavior = Qwen4ExpConfigBehavior.VISION_EMBEDDINGS,
+        preprocessors: Optional[List[Any]] = None,
+    ):
+        super().__init__(
+            config=config,
+            task=task,
+            int_dtype=int_dtype,
+            float_dtype=float_dtype,
+            behavior=behavior,
+            preprocessors=preprocessors,
+        )
+        # optional models
+        text_config = getattr(config, "text_config", config)
+        self.SUPPORTED_BEHAVIORS = list(type(self).SUPPORTED_BEHAVIORS)
+        if not qwen4_exp_ple_layer_ids(text_config):
+            self.SUPPORTED_BEHAVIORS.remove(Qwen4ExpConfigBehavior.NGRAM_EMBEDDINGS.value)
+        if getattr(text_config, "mtp_num_hidden_layers", 0) > 0:
+            self.SUPPORTED_BEHAVIORS.append(Qwen4ExpConfigBehavior.MTP.value)
+        if self._behavior == Qwen4ExpConfigBehavior.NGRAM_EMBEDDINGS:
+            self._config = config.text_config
+            self._normalized_config = NormalizedTextConfig(self._config)
+            self.DUMMY_INPUT_GENERATOR_CLASSES = (DummyQwen4ExpNGramInputGenerator,)
+
+    def with_behavior(self, behavior: Union[str, Qwen4ExpConfigBehavior]):
+        if isinstance(behavior, str) and not isinstance(behavior, Qwen4ExpConfigBehavior):
+            behavior = Qwen4ExpConfigBehavior(behavior)
+
+        if behavior == Qwen4ExpConfigBehavior.TEXT_EMBEDDINGS:
+            return get_vlm_text_embeddings_config(
+                "qwen4_exp_text", self._orig_config.text_config, self.int_dtype, self.float_dtype
+            )
+
+        if behavior == Qwen4ExpConfigBehavior.LANGUAGE:
+            return get_vlm_text_generation_config(
+                "qwen4_exp_text",
+                self._orig_config.text_config,
+                self.int_dtype,
+                self.float_dtype,
+                model_patcher=Qwen4ExpLanguageModelPatcher,
+                inputs_update={"position_ids": {1: "batch_size", 2: "sequence_length"}},
+            )
+
+        if behavior == Qwen4ExpConfigBehavior.MTP:
+            return Qwen4ExpMTPOpenVINOConfig(self._orig_config, int_dtype=self.int_dtype, float_dtype=self.float_dtype)
+
+        return self.__class__(
+            self._orig_config,
+            task=self.task,
+            int_dtype=self.int_dtype,
+            float_dtype=self.float_dtype,
+            behavior=behavior,
+            preprocessors=self._preprocessors,
+        )
+
+    @staticmethod
+    def get_model_for_behavior(model, behavior: Union[str, Qwen4ExpConfigBehavior]):
+        if behavior == Qwen4ExpConfigBehavior.NGRAM_EMBEDDINGS:
+            return Qwen4ExpNGramEmbeddings(_get_model_attribute(model, "language_model"))
+        if behavior == Qwen4ExpConfigBehavior.MTP:
+            return Qwen4ExpMTPModule.from_pretrained_model(model)
+        return Qwen3_5OpenVINOConfig.get_model_for_behavior(model, behavior)
+
+    def patch_model_for_export(self, model: Union["PreTrainedModel"], model_kwargs: Optional[Dict[str, Any]] = None):
+        model_kwargs = model_kwargs or {}
+        if self._behavior == Qwen4ExpConfigBehavior.NGRAM_EMBEDDINGS:
+            return ModelPatcher(self, model, model_kwargs)
+        return super().patch_model_for_export(model, model_kwargs)
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        if self._behavior == Qwen4ExpConfigBehavior.NGRAM_EMBEDDINGS:
+            return {
+                "input_ids": {0: "batch_size", 1: "sequence_length"},
+                "ngram_history": {0: "batch_size"},
+            }
+        return super().inputs
+
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        if self._behavior == Qwen4ExpConfigBehavior.NGRAM_EMBEDDINGS:
+            return {
+                "ngram_embeddings": {0: "batch_size", 1: "sequence_length"},
+                "new_ngram_history": {0: "batch_size"},
+            }
+        if self._behavior == Qwen4ExpConfigBehavior.LANGUAGE:
+            return get_vlm_internal_text_generation_config(
+                "qwen4_exp_text", self._orig_config.text_config, self.int_dtype, self.float_dtype
+            ).outputs
+        return super().outputs
+
+
+@register_in_tasks_manager("qwen4", *["image-text-to-text"], library_name="transformers")
+class Qwen4OpenVINOConfig(Qwen4ExpOpenVINOConfig):
+    """Qwen4: dense MLP, no PLE layers."""
+
+
+@register_in_tasks_manager("qwen4_moe", *["image-text-to-text"], library_name="transformers")
+class Qwen4MoeOpenVINOConfig(Qwen4ExpOpenVINOConfig):
+    """Qwen4-MoE: same as `qwen4_exp`."""
 
 
 @register_in_tasks_manager(
