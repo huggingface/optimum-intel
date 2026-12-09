@@ -95,11 +95,16 @@ jobs:
           uv pip install "transformers>=5.18,<5.24"
           pytest tests/openvino/test_quantization.py tests/openvino/test_cb_compatible.py tests/openvino/test_dflash.py -k "minicpmv4_7" --durations=0
 
-      - name: Scoped Config Validation with NNCF develop
-        if: ${{ matrix.test-pattern != '*dflash*' && matrix.test-pattern != '*cb_compatible*' }}
+      - name: MiniCPM-OCR Validation
         run: |
-          uv pip install "nncf @ git+https://github.com/openvinotoolkit/nncf.git@develop"
-          pytest tests/openvino/test_quantization.py -k "scoped_config" --durations=0
+          uv pip install "transformers>=5.21"
+          pytest tests/openvino/${{ matrix.test-pattern }} -k "minicpm_ocr" --durations=0
+
+      - name: MiniCPM-OCR Quantization and Continuous Batching Validation
+        if: ${{ matrix.test-pattern == '*export*' }}
+        run: |
+          uv pip install "transformers>=5.21"
+          pytest tests/openvino/test_quantization.py tests/openvino/test_cb_compatible.py -k "minicpm_ocr" --durations=0
 
       # The DSpark tests use the tiny MiniCPM-V 4.7 DSpark draft. test_genai runs single-request speculative decoding
       # with it and the tiny MiniCPM-V 4.7 target against the nightly GenAI installed above.
@@ -112,7 +117,7 @@ jobs:
       - name: Qwen4 and Qwen3.8-Flash-Next Validation
         if: ${{ matrix.test-pattern == '*export*' }}
         run: |
-          # transformers 5.26 is not released yet, QSA needs OpenVINO nightly
-          uv pip install git+https://github.com/huggingface/transformers.git@main
-          uv pip install --pre -U openvino openvino-tokenizers --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
+          # QSA needs OpenVINO nightly
+          uv pip install "transformers>=5.26"
+          uv pip install --pre -U "openvino==2027.0.0.dev20261203" "openvino-tokenizers==2027.0.0.0.dev20261203" "openvino-genai==2027.0.0.0.dev20261203" --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
           RUN_SLOW=true pytest tests/openvino/test_{cb_compatible,export,exporters_cli,genai,quantization,seq2seq,transformations}.py -k "qwen4" --durations=0

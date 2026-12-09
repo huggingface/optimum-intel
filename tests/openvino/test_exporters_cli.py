@@ -624,6 +624,17 @@ class OVCLIExportTestCase(unittest.TestCase):
         (
             "text-generation-with-past",
             "opt125m",
+            "mxfp8",
+            {
+                "model": {
+                    "f8e8m0": 74,
+                    "f8e4m3": 74,
+                }
+            },
+        ),
+        (
+            "text-generation-with-past",
+            "opt125m",
             "nf4",
             {
                 "model": {

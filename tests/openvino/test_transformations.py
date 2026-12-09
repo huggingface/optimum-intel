@@ -803,7 +803,6 @@ if is_diffusers_version(">=", "0.41.0.dev0"):
             "CommonDecompositions",
             "CommonOptimizations",
             "FullyConnectedBiasFusion",
-            "FuseTransposeBrgemm",
             "RMSFusion",
             "RoPEFusion",
             "RoPEFusionGPTNEOX",
