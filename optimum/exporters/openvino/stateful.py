@@ -76,7 +76,11 @@ def fuse_cache_reorder(
 
     if model_has_input_output_name(ov_model, "beam_idx"):
         raise ValueError("Model already has fused cache")
-    main_input_name = "input_ids" if model_has_input_output_name(ov_model, "input_ids") else "inputs_embeds"
+    # Diffusion models with a KV cache (e.g. the Qwen-Image-2.1 transformer) take the batch from their latents.
+    main_input_name = next(
+        (name for name in ("input_ids", "inputs_embeds") if model_has_input_output_name(ov_model, name)),
+        "hidden_states",
+    )
     input_batch = ov_model.input(main_input_name).get_partial_shape()[0]
     beam_idx = opset13.parameter(name="beam_idx", dtype=ov.Type.i32, shape=ov.PartialShape([input_batch]))
     beam_idx.output(0).get_tensor().add_names({"beam_idx"})  # why list is not accepted?
@@ -102,7 +106,11 @@ def build_state_initializer(ov_model: ov.Model, batch_dim: int):
       batch_dim (int):
           index of dimension corresponding to batch size
     """
-    main_input_name = "input_ids" if model_has_input_output_name(ov_model, "input_ids") else "inputs_embeds"
+    # Diffusion models with a KV cache (e.g. the Qwen-Image-2.1 transformer) take the batch from their latents.
+    main_input_name = next(
+        (name for name in ("input_ids", "inputs_embeds") if model_has_input_output_name(ov_model, name)),
+        "hidden_states",
+    )
     input_ids = ov_model.input(main_input_name)
     batch = opset13.gather(opset13.shape_of(input_ids, output_type="i64"), opset13.constant([0]), opset13.constant(0))
     for op in ov_model.get_ops():
@@ -325,6 +333,9 @@ def patch_stateful_hybrid_ssm(ov_model: ov.Model):
 
 
 def patch_stateful(config: PretrainedConfig, ov_model: ov.Model):
+    if getattr(config, "model_type", None) == "qwenimage21":
+        # Qwen-Image-2.1 transformer: no beam search, so its prefix KV cache is not reordered.
+        return patch_stateful_decoder(config, ov_model, reorder_cache=False)
     if config.is_encoder_decoder and model_has_input_output_name(ov_model, "encoder_hidden_states"):
         return patch_stateful_encoder_decoder(config, ov_model)
     if config.model_type in SSM_MODELS:
@@ -339,7 +350,7 @@ def patch_stateful(config: PretrainedConfig, ov_model: ov.Model):
     return patch_stateful_decoder(config, ov_model)
 
 
-def patch_stateful_decoder(config: PretrainedConfig, ov_model: ov.Model):
+def patch_stateful_decoder(config: PretrainedConfig, ov_model: ov.Model, reorder_cache: bool = True):
     """
     Apply stateful transformation to model to hide key values inputs inside model.
     Select transformation parameters based on model architecture
@@ -349,6 +360,8 @@ def patch_stateful_decoder(config: PretrainedConfig, ov_model: ov.Model):
             model pretrained config
         ov_model (`ov.Model`):
             openvino model
+        reorder_cache (`bool`, defaults to `True`):
+            whether to add the `beam_idx` input that reorders the cache for beam search
     """
 
     key_value_input_names = [
@@ -367,7 +380,8 @@ def patch_stateful_decoder(config: PretrainedConfig, ov_model: ov.Model):
     # TODO: Deduce from a model via ordinal reshape (?) and topology
     batch_dim = 1 if config.model_type == "chatglm" and not hasattr(config, "rope_ratio") else 0
 
-    fuse_cache_reorder(ov_model, not_kv_inputs, key_value_input_names, batch_dim)
+    if reorder_cache:
+        fuse_cache_reorder(ov_model, not_kv_inputs, key_value_input_names, batch_dim)
     make_stateful(ov_model, not_kv_inputs, key_value_input_names, key_value_output_names, batch_dim, None)
 
 

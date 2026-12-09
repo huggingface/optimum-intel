@@ -1124,6 +1124,8 @@ def _get_compression_mode(
     # Codebook is not supported by scopedconfig.
     if mode == "cb4" and is_nncf_version("<=", "2.19"):
         mode = "cb4_f8e4m3"
+    if mode == "mxfp8":
+        mode = "mxfp8_e4m3"
     return nncf.CompressWeightsMode(mode)
 
 
@@ -1351,8 +1353,9 @@ class OVWeightQuantizationConfig(OVQuantizationConfigBase):
             Indicates whether to apply a scale estimation algorithm that minimizes the L2 error between the original and
             compressed layers. Providing a dataset is required to run scale estimation.
         dtype (`str`, *optional*):
-            Data type weights are compressed to. Possible values: ['int2', 'int3', 'int4', 'int8', 'mxfp4', 'nf4', 'cb4'].
-            Option 'cb4' represents a codebook with 16 fixed fp8 values in E4M3 format.
+            Data type weights are compressed to. Possible values: ['int2', 'int3', 'int4', 'int8', 'mxfp4', 'nf4', 'cb4', 'mxfp8'].
+            Option 'cb4' represents a codebook with 16 fixed fp8 values in E4M3 format. Option 'mxfp8' uses the MX-compliant FP8 format,
+            where E4M3 values share an E8M0 scale within groups of 32 elements.
         qptq (`bool`, *optional*):
             Whether to apply GPTQ algorithm. GPTQ optimizes compressed weights in a layer-wise fashion to minimize the
             difference between activations of a compressed and original layer. Dataset is required to run GPTQ.
@@ -1571,11 +1574,17 @@ class OVWeightQuantizationConfig(OVQuantizationConfigBase):
         if self.dtype is None:
             self.dtype = {2: "int2", 3: "int3", 4: "int4", 8: "int8"}[self.bits]
 
-        if self.dtype not in ["int2", "int3", "int4", "int8", "mxfp4", "nf4", "cb4"]:
+        if self.dtype not in ["int2", "int3", "int4", "int8", "mxfp4", "nf4", "cb4", "mxfp8"]:
             raise ValueError(
                 "Weights quantization data type must be one of the following: "
-                f"['int2', 'int3', 'int4', 'int8', 'mxfp4', 'nf4', 'cb4'], but found: {self.dtype}."
+                f"['int2', 'int3', 'int4', 'int8', 'mxfp4', 'nf4', 'cb4', 'mxfp8'], but found: {self.dtype}."
             )
+
+        if self.dtype == "mxfp8" and self.bits != 8:
+            raise ValueError(
+                f"When applying weight compression with '{self.dtype}' data type, the `bits` parameter must be set to 8, but found {self.bits}"
+            )
+
         if self.dtype in ["mxfp4", "nf4", "cb4"]:
             if self.bits != 4:
                 raise ValueError(
