@@ -162,6 +162,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         ("text-generation-with-past", "muse_glimmer_assistant"),
         ("text-generation-with-past", "qwen3_deepspec_dflash"),
         ("text-generation-with-past", "qwen3_dflash2"),
+        ("text-generation-with-past", "qwen4_dflash2"),
         ("text-generation-with-past", "minicpmv4_7_dspark"),
         ("text-generation-with-past", "zamba2"),
         ("text-generation-with-past", "exaone4"),
@@ -1771,7 +1772,9 @@ class OVCLIExportTestCase(unittest.TestCase):
             for component in ["text_encoder", "tokenizer", "unet", "vae_encoder", "vae_decoder"]:
                 self.assertIsNotNone(getattr(model, component))
 
-    @parameterized.expand((("minicpmv4_7_dspark", "vanilla", "64"), ("qwen3_dflash2", "dflash2", "4")))
+    @parameterized.expand(
+        (("minicpmv4_7_dspark", "vanilla", "64"), ("qwen3_dflash2", "dflash2", "4"), ("qwen4_dflash2", "dflash2", "4"))
+    )
     def test_exporters_cli_markov_head_package(self, model_name, markov_head_type, top_k):
         import openvino as ov
 

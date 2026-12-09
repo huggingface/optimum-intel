@@ -374,7 +374,7 @@ if not (is_transformers_version(">=", "5.10") and is_transformers_version("<", "
     _GENAI_VLM_UNSUPPORTED_ARCHITECTURES += ("gemma4_unified",)
 
 # TODO: remove once the model types are supported in OpenVINO GenAI nightly
-_GENAI_VLM_SKIPPED_MODEL_TYPES = ("qwen4", "qwen4_moe")
+_GENAI_VLM_SKIPPED_MODEL_TYPES = ("qwen4",)
 
 
 class VLMPipelineTestCase(unittest.TestCase):
@@ -692,7 +692,10 @@ class LLMPipelineWithSpeculativeDecodingTestCase(unittest.TestCase):
 
     SPECULATIVE_DECODING_MODELS = _filter_models(
         [(model_arch, model_pair, "Eagle3", "2026.0") for model_arch, model_pair in EAGLE3_MODELS.items()]
-        + [(model_arch, model_pair, "DFlash", "2026.5") for model_arch, model_pair in DFLASH_MODELS.items()]
+        + [
+            (model_arch, model_pair, "DFlash", "2026.5.1" if "dflash2" in model_arch else "2026.5")
+            for model_arch, model_pair in DFLASH_MODELS.items()
+        ]
     )
     SPECULATIVE_DECODING_VLM_MODELS = _filter_models(
         [
@@ -700,7 +703,13 @@ class LLMPipelineWithSpeculativeDecodingTestCase(unittest.TestCase):
             for model_arch, model_pair in EAGLE3_VLM_MODELS.items()
         ]
         + [
-            (model_arch, model_pair, "DFlash", "2026.5", "text-generation-with-past")
+            (
+                model_arch,
+                model_pair,
+                "DFlash",
+                "2026.5.1" if "dflash2" in model_arch else "2026.5",
+                "text-generation-with-past",
+            )
             for model_arch, model_pair in DFLASH_VLM_MODELS.items()
         ]
         + [
@@ -721,10 +730,6 @@ class LLMPipelineWithSpeculativeDecodingTestCase(unittest.TestCase):
     ):
         if is_openvino_version("<", min_openvino_version):
             self.skipTest(f"{speculative_decoding_type} requires openvino-genai >= {min_openvino_version}")
-        # TODO: enable once openvinotoolkit/openvino.genai#4847 is merged. Until then GenAI supports only the vanilla
-        # Markov head and rejects the draft.
-        if model_arch == "qwen3_dflash2":
-            self.skipTest("DFlash v2 drafts require openvinotoolkit/openvino.genai#4847")
 
         draft_model_name, target_model_name = model_pair
         draft_model_id, target_model_id = MODEL_NAMES[draft_model_name], MODEL_NAMES[target_model_name]
@@ -798,10 +803,14 @@ class LLMPipelineWithSpeculativeDecodingTestCase(unittest.TestCase):
         logger.info("Testing %s VLM %s on device=%s", speculative_decoding_type, model_arch, OPENVINO_DEVICE)
         if is_openvino_version("<", min_openvino_version):
             self.skipTest(f"{speculative_decoding_type} VLM requires openvino-genai >= {min_openvino_version}")
-        if model_arch in _GENAI_VLM_SKIPPED_MODEL_TYPES:
-            self.skipTest(f"{model_arch} is not supported in OpenVINO GenAI yet")
-
         draft_model_name, target_model_name = model_pair
+        if model_arch in _GENAI_VLM_SKIPPED_MODEL_TYPES or target_model_name in _GENAI_VLM_SKIPPED_MODEL_TYPES:
+            self.skipTest(f"{target_model_name} is not supported in OpenVINO GenAI yet")
+        if speculative_decoding_type == "MTP" and target_model_name in ("qwen4_exp", "qwen4_moe"):
+            # TODO: enable once fixed. Since transformers 5.26.0, OpenVINO GenAI fails with
+            # "Hidden-state import: hidden size mismatch" (512 streams vs 128).
+            self.skipTest("Qwen4 MTP fails in OpenVINO GenAI on models exported with transformers >= 5.26.0")
+
         draft_model_id, target_model_id = MODEL_NAMES[draft_model_name], MODEL_NAMES[target_model_name]
         trust_remote_code = model_arch in REMOTE_CODE_MODELS
 
