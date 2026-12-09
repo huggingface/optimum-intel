@@ -478,7 +478,6 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
         "sym": False,
         "group_size": 128,
         "ratio": 1.0,
-        "group_size_fallback": "ignore",
         "dq_group_size": 128,
     },
     "google/gemma-4-E4B-it": {
@@ -611,6 +610,36 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
         "ratio": 1.0,
         "dataset": "gsm8k",
         "scale_estimation": True,
+    },
+    "openbmb/MiniCPM5-15B-A2.5B": {
+        "quantization_configs": {
+            "model": {
+                "config_class": "minicpm_ocr",
+                # int8: all but routed experts, embeddings, router and rotary
+                "first_stage": {
+                    "bits": 8,
+                    "sym": False,
+                    "weight_only": True,
+                    "ignored_scope": {
+                        "patterns": [
+                            ".*\\.mlp\\.experts/.*",
+                            ".*embed_tokens.*",
+                            ".*\\.mlp\\.gate/.*",
+                            ".*rotary_emb.*",
+                        ]
+                    },
+                },
+                # int4: routed experts, embeddings; router and rotary stay uncompressed
+                "second_stage": {
+                    "bits": 4,
+                    "sym": False,
+                    "group_size": 128,
+                    "ratio": 1.0,
+                    "all_layers": True,
+                    "ignored_scope": {"patterns": [".*\\.mlp\\.gate/.*", ".*rotary_emb.*"]},
+                },
+            },
+        },
     },
     "LiquidAI/LFM3-Omni-2B": {"bits": 4, "sym": False, "group_size": 64},
     "LiquidAI/LFM3-1.7B": {"bits": 4, "sym": False, "group_size": 64},
@@ -1069,6 +1098,8 @@ def _get_compression_mode(
     # Codebook is not supported by scopedconfig.
     if mode == "cb4" and is_nncf_version("<=", "2.19"):
         mode = "cb4_f8e4m3"
+    if mode == "mxfp8":
+        mode = "mxfp8_e4m3"
     return nncf.CompressWeightsMode(mode)
 
 
@@ -1296,8 +1327,9 @@ class OVWeightQuantizationConfig(OVQuantizationConfigBase):
             Indicates whether to apply a scale estimation algorithm that minimizes the L2 error between the original and
             compressed layers. Providing a dataset is required to run scale estimation.
         dtype (`str`, *optional*):
-            Data type weights are compressed to. Possible values: ['int2', 'int3', 'int4', 'int8', 'mxfp4', 'nf4', 'cb4'].
-            Option 'cb4' represents a codebook with 16 fixed fp8 values in E4M3 format.
+            Data type weights are compressed to. Possible values: ['int2', 'int3', 'int4', 'int8', 'mxfp4', 'nf4', 'cb4', 'mxfp8'].
+            Option 'cb4' represents a codebook with 16 fixed fp8 values in E4M3 format. Option 'mxfp8' uses the MX-compliant FP8 format,
+            where E4M3 values share an E8M0 scale within groups of 32 elements.
         qptq (`bool`, *optional*):
             Whether to apply GPTQ algorithm. GPTQ optimizes compressed weights in a layer-wise fashion to minimize the
             difference between activations of a compressed and original layer. Dataset is required to run GPTQ.
@@ -1371,7 +1403,7 @@ class OVWeightQuantizationConfig(OVQuantizationConfigBase):
         lora_correction: bool = None,
         backup_precision: Optional[str] = None,
         statistics_path: Optional[str] = None,
-        group_size_fallback: Optional[str] = None,
+        group_size_fallback: Optional[str] = "ignore",
         dq_group_size: Optional[int] = None,
         scoped_configs: Optional[List[dict]] = None,
         **kwargs,
@@ -1516,11 +1548,17 @@ class OVWeightQuantizationConfig(OVQuantizationConfigBase):
         if self.dtype is None:
             self.dtype = {2: "int2", 3: "int3", 4: "int4", 8: "int8"}[self.bits]
 
-        if self.dtype not in ["int2", "int3", "int4", "int8", "mxfp4", "nf4", "cb4"]:
+        if self.dtype not in ["int2", "int3", "int4", "int8", "mxfp4", "nf4", "cb4", "mxfp8"]:
             raise ValueError(
                 "Weights quantization data type must be one of the following: "
-                f"['int2', 'int3', 'int4', 'int8', 'mxfp4', 'nf4', 'cb4'], but found: {self.dtype}."
+                f"['int2', 'int3', 'int4', 'int8', 'mxfp4', 'nf4', 'cb4', 'mxfp8'], but found: {self.dtype}."
             )
+
+        if self.dtype == "mxfp8" and self.bits != 8:
+            raise ValueError(
+                f"When applying weight compression with '{self.dtype}' data type, the `bits` parameter must be set to 8, but found {self.bits}"
+            )
+
         if self.dtype in ["mxfp4", "nf4", "cb4"]:
             if self.bits != 4:
                 raise ValueError(

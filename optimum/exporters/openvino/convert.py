@@ -90,7 +90,7 @@ from .stateful import (
     ensure_stateful_is_available,
     patch_stateful,
 )
-from .utils_annotations import add_hidden_states_rt_info
+from .utils_annotations import add_hidden_states_rt_info, add_mtp_hidden_states_rt_info
 
 
 logger = logging.getLogger(__name__)
@@ -161,6 +161,11 @@ def _set_runtime_options(
             and getattr(getattr(sub_export_config, "_config", None), "export_model_type", None) == "sense_voice"
         ):
             sub_export_config.runtime_options["ACTIVATIONS_SCALE_FACTOR"] = "4.0"
+        # GraniteMoeHybrid (Granite-4.0) overflows fp16 on GPU and emits only token 0 ("!") without
+        # activation scaling. Because the GPU plugin ignores the default 8.0 for LLMs
+        # (openvinotoolkit/openvino#39233), set a non-default scale factor that the plugin applies.
+        if getattr(getattr(sub_export_config, "_config", None), "model_type", None) == "granitemoehybrid":
+            sub_export_config.runtime_options["ACTIVATIONS_SCALE_FACTOR"] = "4.0"
 
 
 def _save_model(
@@ -204,9 +209,16 @@ def _save_model(
             "muse_glimmer_text",
             "minicpmv4_7",
             "minicpm_ocr",
+            "minicpm5_moe",
         }
     ):
         add_hidden_states_rt_info(source_model, model, config)
+    if getattr(getattr(config, "_config", None), "model_type", None) in {
+        "qwen4_exp_text",
+        "qwen4_moe_text",
+        "qwen4_text",
+    }:
+        add_mtp_hidden_states_rt_info(model, config)
 
     save_model(model, path, compress_to_fp16)
     del model
@@ -851,7 +863,12 @@ def export_from_model(
 
     if library_name == "diffusers":
         export_config, models_and_export_configs = get_diffusion_models_for_export_ext(model, exporter="openvino")
-        stateful_submodels = False
+        # A diffusion task is never a stateful one, so the request is checked per component: only a component with a
+        # KV cache (e.g. the Qwen-Image-2.1 transformer) is made stateful.
+        stateful_submodels = [
+            requested_stateful and getattr(sub_export_config, "STATEFUL_KV_CACHE", False)
+            for _, sub_export_config in models_and_export_configs.values()
+        ]
     elif stateful and is_encoder_decoder and not custom_architecture:
         export_config, models_and_export_configs = _get_encoder_decoder_stateful_models_for_export(
             model=model, task=task, preprocessors=preprocessors, library_name=library_name, _variant="default"
@@ -1659,7 +1676,7 @@ def get_ltx2_video_models_for_export(pipeline, exporter, int_dtype, float_dtype)
     vae_decoder_export_config.runtime_options = {"ACTIVATIONS_SCALE_FACTOR": "8.0"}
     models_for_export["vae_decoder"] = (vae_decoder, vae_decoder_export_config)
 
-    # VAE Encoder (needed for image-to-video conditioning; harmless for text-to-video, which won't load it)
+    # VAE Encoder (needed for image-to-video and video-to-video conditioning; harmless for text-to-video, which won't load it)
     vae_encoder = copy.deepcopy(pipeline.vae)
     vae_encoder.forward = lambda sample: {"latent_parameters": vae_encoder.encode(x=sample)["latent_dist"].parameters}
     vae_encoder_config_constructor = TasksManager.get_exporter_config_constructor(
@@ -2129,6 +2146,7 @@ def get_qwen_image21_models_for_export(pipeline, exporter, int_dtype, float_dtyp
     # is pure tensor algebra with a fusable ScaledDotProductAttention and RoPE.
     transformer = pipeline.transformer
     transformer.config.time_cond_proj_dim = None
+    transformer.config.model_type = "qwenimage21"
     export_config_constructor = TasksManager.get_exporter_config_constructor(
         model=transformer,
         exporter=exporter,
