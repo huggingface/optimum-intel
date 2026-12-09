@@ -10900,8 +10900,9 @@ class DFlash2MarkovHeadForExport(MarkovHeadForExport):
         self.config = config
         self.hidden_projection = candidate_selector.hidden_projection
         dflash_config = parse_and_validate_dflash_config(config, expected_version=2).values
-        self.output_multiplier = dflash_config.get("output_multiplier", 1.0)
-        self.final_logit_softcapping = dflash_config.get("final_logit_softcapping", 0.0)
+        # checkpoints may store these fields as null
+        self.output_multiplier = dflash_config.get("output_multiplier") or 1.0
+        self.final_logit_softcapping = dflash_config.get("final_logit_softcapping") or 0.0
         # 16-bit export keeps module weights in checkpoint precision but casts bare parameters to float32.
         self.predecessor_lookup = nn.Embedding.from_pretrained(candidate_selector.predecessor_codebook, freeze=True)
         self.successor_lookup = nn.Embedding.from_pretrained(candidate_selector.successor_codebook, freeze=True)
