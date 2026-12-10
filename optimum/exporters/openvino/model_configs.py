@@ -1694,7 +1694,7 @@ class Gemma4AssistantOpenVINOConfig(OpenVINOConfig):
     # the key/value states of the last full-attention and sliding-attention layers of the target are model inputs.
     NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
     DUMMY_INPUT_GENERATOR_CLASSES = (Gemma4AssistantDummyInputGenerator,)
-    MIN_TRANSFORMERS_VERSION = "5.5"
+    MIN_TRANSFORMERS_VERSION = "5.8"
     _MODEL_PATCHER = Gemma4AssistantModelPatcher
     use_past = False
 
