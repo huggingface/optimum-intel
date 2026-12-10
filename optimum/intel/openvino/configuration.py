@@ -603,6 +603,32 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
             "vision_embeddings_model": {"bits": 8, "sym": True, "weight_only": True},
         },
     },
+    "Qwen/Qwen4-35B-A3B": {
+        "quantization_configs": {
+            "lm_model": {
+                "config_class": "qwen4",
+                "first_stage": {
+                    "bits": 8,
+                    "sym": False,
+                    "weight_only": True,
+                    "ignored_scope": {"patterns": [".*mlp\\.experts.*"]},
+                },
+                "second_stage": {"bits": 4, "sym": False, "group_size": 64, "ratio": 1.0, "all_layers": True},
+            },
+            "mtp_model": {
+                "config_class": "qwen4",
+                "first_stage": {
+                    "bits": 8,
+                    "sym": False,
+                    "weight_only": True,
+                    "ignored_scope": {"patterns": [".*mlp\\.experts.*"]},
+                },
+                "second_stage": {"bits": 4, "sym": True, "group_size": 128, "ratio": 1.0, "all_layers": True},
+            },
+            "ngram_embeddings_model": {"bits": 4, "sym": True, "group_size": -1, "ratio": 1.0, "all_layers": True},
+        },
+        "default_config": {"bits": 8, "sym": False, "weight_only": True},
+    },
     "openbmb/MiniCPM5-2B": {
         "bits": 4,
         "sym": False,
@@ -1855,7 +1881,7 @@ class OVConfig(BaseConfig):
             dtype = "_".join(dtypes)
         elif isinstance(quantization_config, _GPTOSSQuantizationConfig):
             dtype = "int4"
-        elif isinstance(quantization_config, _MiniCPMOCRQuantizationConfig):
+        elif isinstance(quantization_config, _TwoStageQuantizationConfig):
             dtype = quantization_config.first_stage.dtype
         else:
             raise ValueError(f"Unsupported type of quantization config: {type(quantization_config)}")
@@ -2106,22 +2132,9 @@ class _GPTOSSQuantizationConfig(QuantizationConfigMixin):
         return result
 
 
-class _MiniCPMOCRQuantizationConfig(OVQuantizationConfigBase):
-    CONFIG_CLASS = "minicpm_ocr"
-
-    # Settings of the two compression passes for the language model of openbmb/MiniCPM-OCR-1.0
-    DEFAULT_FIRST_STAGE = {
-        "bits": 4,
-        "sym": False,
-        "group_size": 64,
-        "ratio": 1.0,
-        "dataset": "textvqa",
-        "num_samples": 32,
-        "quant_method": OVQuantizationMethod.AWQ,
-        "scale_estimation": True,
-        # MLP weights are kept in original precision at the first stage and quantized to int8 at the second
-        "ignored_scope": {"patterns": [".*mlp\\.(gate_proj|up_proj|down_proj)/.*"]},
-    }
+class _TwoStageQuantizationConfig(OVQuantizationConfigBase):
+    CONFIG_CLASS = None
+    DEFAULT_FIRST_STAGE = None
     DEFAULT_SECOND_STAGE = {"bits": 8, "sym": False, "weight_only": True}
 
     def __init__(
@@ -2130,7 +2143,6 @@ class _MiniCPMOCRQuantizationConfig(OVQuantizationConfigBase):
         second_stage: Optional[Union[Dict, OVWeightQuantizationConfig]] = None,
         **kwargs,
     ):
-        """Two-pass weight compression config for the language model of openbmb/MiniCPM-OCR-1.0."""
         kwargs.pop("config_class", None)
         first_stage = self.DEFAULT_FIRST_STAGE if first_stage is None else first_stage
         second_stage = self.DEFAULT_SECOND_STAGE if second_stage is None else second_stage
@@ -2152,6 +2164,28 @@ class _MiniCPMOCRQuantizationConfig(OVQuantizationConfigBase):
         return result
 
 
+class _MiniCPMOCRQuantizationConfig(_TwoStageQuantizationConfig):
+    CONFIG_CLASS = "minicpm_ocr"
+
+    # Settings of the two compression passes for the language model of openbmb/MiniCPM-OCR-1.0
+    DEFAULT_FIRST_STAGE = {
+        "bits": 4,
+        "sym": False,
+        "group_size": 64,
+        "ratio": 1.0,
+        "dataset": "textvqa",
+        "num_samples": 32,
+        "quant_method": OVQuantizationMethod.AWQ,
+        "scale_estimation": True,
+        # MLP weights are kept in original precision at the first stage and quantized to int8 at the second
+        "ignored_scope": {"patterns": [".*mlp\\.(gate_proj|up_proj|down_proj)/.*"]},
+    }
+
+
+class _Qwen4QuantizationConfig(_TwoStageQuantizationConfig):
+    CONFIG_CLASS = "qwen4"
+
+
 def _quantization_config_from_dict(config_dict: Dict[str, Any]) -> OVQuantizationConfigBase:
     """
     Helper function to create a quantization config from a dictionary.
@@ -2165,9 +2199,9 @@ def _quantization_config_from_dict(config_dict: Dict[str, Any]) -> OVQuantizatio
     if "quantization_configs" in config_dict:
         return OVPipelineQuantizationConfig.from_dict(config_dict)
 
-    # Check for MiniCPM-OCR quantization config
-    if config_dict.get("config_class") == _MiniCPMOCRQuantizationConfig.CONFIG_CLASS:
-        return _MiniCPMOCRQuantizationConfig.from_dict(config_dict)
+    for config_cls in _TwoStageQuantizationConfig.__subclasses__():
+        if config_dict.get("config_class") == config_cls.CONFIG_CLASS:
+            return config_cls.from_dict(config_dict)
 
     # Check for GPT-OSS quantization config
     if "quantization_config1" in config_dict and "quantization_config2" in config_dict:

@@ -57,7 +57,7 @@ from .configuration import (
     OVQuantizationMethod,
     OVWeightQuantizationConfig,
     _merge_ignored_scopes,
-    _MiniCPMOCRQuantizationConfig,
+    _TwoStageQuantizationConfig,
 )
 from .modeling import OVModelForFeatureExtraction, OVModelForMaskedLM, OVModelForZeroShotImageClassification
 from .modeling_base import OVBaseModel
@@ -1506,7 +1506,7 @@ class OVQuantizer(OptimumQuantizer):
                 config = config.clone()
                 config.num_samples = nncf_dataset.get_length()
 
-            if isinstance(config, _MiniCPMOCRQuantizationConfig):
+            if isinstance(config, _TwoStageQuantizationConfig):
                 first_stage = config.first_stage.clone()
                 first_stage.num_samples = config.num_samples
                 quantized_model = _weight_only_quantization(ov_model, first_stage, nncf_dataset, **kwargs)
