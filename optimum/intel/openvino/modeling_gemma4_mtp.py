@@ -138,10 +138,10 @@ class OVGemma4AssistantForCausalLM(OVBaseModel, GenerationMixin):
     speculative decoding:
 
     ```python
-    from optimum.intel.openvino import OVGemma4AssistantForCausalLM, OVModelForVisualCausalLM
+    from optimum.intel import OVAssistantForCausalLM, OVModelForVisualCausalLM
 
     model = OVModelForVisualCausalLM.from_pretrained("gemma-4-E2B-it-ov")
-    assistant = OVGemma4AssistantForCausalLM.from_pretrained("gemma-4-E2B-it-assistant-ov")
+    assistant = OVAssistantForCausalLM.from_pretrained("gemma-4-E2B-it-assistant-ov")
     model.generate(**inputs, max_new_tokens=64, assistant_model=assistant)
     ```
 
