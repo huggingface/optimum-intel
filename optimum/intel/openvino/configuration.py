@@ -757,22 +757,6 @@ _DEFAULT_8BIT_WQ_CONFIGS = {
     },
 }
 
-# The int8 configs used instead of the ones above that need a newer NNCF version than the installed one
-_DEFAULT_8BIT_WQ_CONFIGS_FOR_OLDER_NNCF = {
-    "diffusers/LTX-2.3-Diffusers": {
-        "quantization_configs": {
-            "transformer": {"bits": 8, "sym": False, "weight_only": True},
-            "text_encoder": {"bits": 8, "sym": False, "weight_only": True},
-        },
-    },
-    "Lightricks/LTX-2.5-Diffusers": {
-        "quantization_configs": {
-            "transformer": {"bits": 8, "sym": False, "weight_only": True},
-            "text_encoder": {"bits": 8, "sym": False, "weight_only": True},
-        },
-    },
-}
-
 # Add configs for model id aliases
 # The list below contains pairs of model ids: config for the second model id will be copied from the first model id.
 model_id_aliases = [
@@ -965,14 +949,12 @@ def get_default_quantization_config(
         quant_mode (`str`, *optional*):
             The quantization mode. Currently only "int8" value is supported.
     Returns:
-        Default quantization config for the given model if found and `None` otherwise. If the installed NNCF version
-        does not support the default config, the one registered for older NNCF versions is returned instead, if any.
+        Default quantization config for the given model if found and `None` otherwise.
     """
 
     if weight_format is None and quant_mode is None:
         raise ValueError("Either `weight_format` or `quant_mode` must be provided.")
 
-    configs_for_older_nncf = {}
     if weight_format == "int2":
         default_configs_dict = _DEFAULT_2BIT_WQ_CONFIGS
     elif weight_format == "int3":
@@ -981,23 +963,12 @@ def get_default_quantization_config(
         default_configs_dict = _DEFAULT_4BIT_WQ_CONFIGS
     elif weight_format == "int8":
         default_configs_dict = _DEFAULT_8BIT_WQ_CONFIGS
-        configs_for_older_nncf = _DEFAULT_8BIT_WQ_CONFIGS_FOR_OLDER_NNCF
     elif quant_mode == "int8":
         default_configs_dict = _DEFAULT_INT8_FQ_CONFIGS
     else:
         return None
 
-    config = _find_model_config(model_id_or_path, default_configs_dict)
-    missing_nncf_version = _get_missing_nncf_version(config)
-    if missing_nncf_version is not None:
-        logger.warning(
-            f"The default {weight_format or quant_mode} config of {model_id_or_path} needs "
-            f"nncf>={missing_nncf_version}, so it is replaced with one that the installed nncf version supports, "
-            "which may keep less of the model quality. Please install the latest nncf version, e.g. with "
-            "`pip install -U nncf`."
-        )
-        config = _find_model_config(model_id_or_path, configs_for_older_nncf)
-    return config
+    return _find_model_config(model_id_or_path, default_configs_dict)
 
 
 def _find_model_config(model_id_or_path: str, default_configs_dict: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1017,29 +988,6 @@ def _find_model_config(model_id_or_path: str, default_configs_dict: Dict[str, An
         if model_path.name == short_id:
             return config
 
-    return None
-
-
-def _get_missing_nncf_version(quantization_config: Optional[Dict[str, Any]]) -> Optional[str]:
-    """
-    Returns the NNCF version that the given quantization config needs if the installed NNCF version is older, and
-    `None` otherwise. So far, only group-wise int8 weight compression needs a newer NNCF version: NNCF supports it
-    since 3.5.0.
-    """
-    if quantization_config is None:
-        return None
-
-    if "quantization_configs" in quantization_config:  # a config per submodel
-        configs = quantization_config["quantization_configs"].values()
-    else:
-        configs = [quantization_config]
-    for config in configs:
-        # The data type of the weights is given either by `dtype` or by `bits`, which is 8 by default
-        is_int8 = (config.get("dtype") or f"int{config.get('bits', 8)}") == "int8"
-        # Only the release counts: a development build of NNCF 3.5.0 (3.5.0.dev0+<commit>) supports group-wise int8
-        # weight compression only if it includes the commit that added it, which its version does not tell
-        if is_int8 and config.get("group_size") not in (None, -1) and not is_nncf_version(">=", "3.5.0"):
-            return "3.5.0"
     return None
 
 
