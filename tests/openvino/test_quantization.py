@@ -45,8 +45,8 @@ from transformers.utils.quantization_config import QuantizationMethod
 
 from optimum.intel import (
     OVConfig,
+    OVAssistantForCausalLM,
     OVFluxPipeline,
-    OVGemma4AssistantForCausalLM,
     OVLTX2Pipeline,
     OVLatentConsistencyModelPipeline,
     OVModelForAudioClassification,
@@ -1209,7 +1209,7 @@ class OVWeightCompressionTest(unittest.TestCase):
         (OVModelForVisualCausalLM, "qwen3_5_moe_mtp_legacy_weights", False),
         (OVModelForVisualCausalLM, "gemma4", False),
         (OVModelForVisualCausalLM, "gemma4_moe", False),
-        (OVGemma4AssistantForCausalLM, "gemma4_assistant", False),
+        (OVAssistantForCausalLM, "gemma4_assistant", False),
         (OVModelForVisualCausalLM, "deepseek_ocr2", False),
         (OVModelForVisualCausalLM, "mistral3", False),
         (OVModelForVisualCausalLM, "ministral3", False),
@@ -1822,7 +1822,7 @@ class OVWeightCompressionTest(unittest.TestCase):
         reference = AutoModelForCausalLM.from_pretrained(model_id, dtype=torch.float32).eval()
         with TemporaryDirectory() as tmp_dir:
             main_export(model_id, output=tmp_dir, task="text-generation", ov_config=OVConfig(dtype="fp32"))
-            model = OVGemma4AssistantForCausalLM.from_pretrained(
+            model = OVAssistantForCausalLM.from_pretrained(
                 tmp_dir,
                 quantization_config=OVWeightQuantizationConfig(bits=bits, group_size=group_size, sym=False),
                 ov_config=F32_CONFIG,

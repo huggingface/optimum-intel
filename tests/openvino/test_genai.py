@@ -52,6 +52,7 @@ from utils_tests import (
     EAGLE3_MODELS,
     EAGLE3_VLM_MODELS,
     F32_CONFIG,
+    GEMMA4_MTP_MODELS,
     MODEL_NAMES,
     MTP_VLM_MODELS,
     OPENVINO_DEVICE,
@@ -700,6 +701,11 @@ class LLMPipelineWithSpeculativeDecodingTestCase(unittest.TestCase):
             # image-text-to-text export as the target.
             (model_arch, model_pair, "MTP", "2026.4", "image-text-to-text")
             for model_arch, model_pair in MTP_VLM_MODELS.items()
+        ]
+        + [
+            # The Gemma4 assistant is a standalone stateless draft model that reads the target's key/value states.
+            (model_arch, model_pair, "MTP", "2026.5", "text-generation")
+            for model_arch, model_pair in GEMMA4_MTP_MODELS.items()
         ]
     )
 

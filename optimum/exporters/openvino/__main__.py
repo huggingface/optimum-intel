@@ -970,7 +970,7 @@ def _main_quantize(
                 # a VLM with a sequence classification head is exported as VLM parts
                 model_cls_name = "OVModelForVisualSequenceClassification"
             elif library_name == "transformers" and model_type == "gemma4_assistant":
-                model_cls_name = "OVGemma4AssistantForCausalLM"
+                model_cls_name = "OVAssistantForCausalLM"
             model_cls = getattr(__import__("optimum.intel", fromlist=[model_cls_name]), model_cls_name)
         except (AttributeError, ImportError, KeyError) as e:
             raise RuntimeError(f"Wasn't able to locate OpenVINO class for task {original_task} ({task}).") from e

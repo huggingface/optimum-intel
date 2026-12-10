@@ -76,7 +76,6 @@ _import_structure = {
         "OVModelForVision2Seq",
         "OVModelForVisualCausalLM",
         "OVAssistantForCausalLM",
-        "OVGemma4AssistantForCausalLM",
         "OVModelForVisualSequenceClassification",
         "OVModelForSequenceClassification",
         "OVModelForTokenClassification",
@@ -213,7 +212,6 @@ if TYPE_CHECKING:
     from .openvino import (
         OVAssistantForCausalLM,
         OVConfig,
-        OVGemma4AssistantForCausalLM,
         OVModelForAudioClassification,
         OVModelForAudioFrameClassification,
         OVModelForAudioXVector,

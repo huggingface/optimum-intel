@@ -46,10 +46,10 @@ from utils_tests import (
 from optimum.exporters.openvino.__main__ import main_export
 from optimum.exporters.openvino.utils import COMPLEX_CHAT_TEMPLATES
 from optimum.intel import (  # noqa
+    OVAssistantForCausalLM,
     OVFlux2KleinPipeline,
     OVFluxFillPipeline,
     OVFluxPipeline,
-    OVGemma4AssistantForCausalLM,
     OVLatentConsistencyModelPipeline,
     OVLTXPipeline,
     OVModelForAudioClassification,
@@ -1049,7 +1049,7 @@ class OVCLIExportTestCase(unittest.TestCase):
             model_cls_name = "OVModelForCausalLM"
         # the Gemma4 assistant is a stateless draft model, not a causal LM with a KV cache
         elif model_type == "gemma4_assistant":
-            model_cls_name = "OVGemma4AssistantForCausalLM"
+            model_cls_name = "OVAssistantForCausalLM"
         elif task.replace("-with-past", "") in _HEAD_TO_AUTOMODELS:
             model_cls_name = _HEAD_TO_AUTOMODELS[task.replace("-with-past", "")]
         else:

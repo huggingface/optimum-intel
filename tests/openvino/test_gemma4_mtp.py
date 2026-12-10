@@ -34,13 +34,13 @@ from optimum.exporters.openvino import main_export
 from optimum.intel import (
     OVAssistantForCausalLM,
     OVConfig,
-    OVGemma4AssistantForCausalLM,
     OVModelForCausalLM,
     OVModelForVisualCausalLM,
 )
 from optimum.intel.openvino.modeling_gemma4_mtp import (
     ASSISTANT_INPUT_NAMES,
     ASSISTANT_OUTPUT_NAMES,
+    OVGemma4AssistantForCausalLM,
     get_shared_kv_source_layers_indices,
     is_gemma4_assistant,
 )

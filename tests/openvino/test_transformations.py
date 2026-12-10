@@ -744,7 +744,7 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen3_dflash2"] = _DFLASH_DRAFT_TRANSFORMATION
 # the Gemma4 assistant classes of transformers 5.8.
 if is_transformers_version(">=", "5.8"):
     ARCH_TO_EXPECTED_TRANSFORMATIONS["gemma4_assistant"] = {
-        "model_class": "OVGemma4AssistantForCausalLM",
+        "model_class": "OVAssistantForCausalLM",
         "convert": [
             "SDPAFusion",
             "TransposeMatMul",
