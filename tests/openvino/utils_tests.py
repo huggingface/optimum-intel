@@ -372,6 +372,7 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
     "gpt2": {"model": 44},
     "granitemoehybrid": {"model": 70 if is_transformers_version(">=", "5.13") else 118},
     "nemotron_h": {"model": 46},
+    "olmo3": {"model": 60},
     "wav2vec2": {"model": 34},
     "distilbert": {"model": 66},
     "t5": {

@@ -7081,6 +7081,7 @@ class Olmo2OOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
 @register_in_tasks_manager("olmo3", *COMMON_TEXT_GENERATION_TASKS, library_name="transformers")
 class Olmo3OpenVINOConfig(Olmo2OOpenVINOConfig):
     MIN_TRANSFORMERS_VERSION = "4.57.0"
+    _MODEL_PATCHER = OVDecoderModelPatcher
 
 
 @register_in_tasks_manager("opt", *[*COMMON_TEXT_GENERATION_TASKS, "text-classification", "question-answering"])

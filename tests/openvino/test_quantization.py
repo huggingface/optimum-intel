@@ -1182,6 +1182,7 @@ class OVWeightCompressionTest(unittest.TestCase):
         (OVModelForVisualCausalLM, "llava", False),
         (OVModelForVisualCausalLM, "qwen2_vl", False),
         (OVModelForCausalLM, "cohere2", False),
+        (OVModelForCausalLM, "olmo3", False),
         (OVModelForVisualCausalLM, "qwen3_vl", False),
         (OVModelForCausalLM, "hunyuan_v1_dense", False),
         (OVModelForCausalLM, "smollm3", False),
