@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import os
 import shutil
 import subprocess
 import unittest
@@ -1147,9 +1148,10 @@ class OVCLIExportTestCase(unittest.TestCase):
             if model_type in REMOTE_CODE_MODELS:
                 add_ops = "--trust-remote-code"
             output = subprocess.check_output(
-                f"TRANSFORMERS_VERBOSITY=debug optimum-cli export openvino --model {MODEL_NAMES[model_type]} --task {task} {add_ops} {tmpdir}",
+                f"optimum-cli export openvino --model {MODEL_NAMES[model_type]} --task {task} {add_ops} {tmpdir}",
                 shell=True,
                 stderr=subprocess.STDOUT,
+                env={**os.environ, "TRANSFORMERS_VERBOSITY": "debug"},
             ).decode()
             if not is_openvino_tokenizers_available():
                 self.assertTrue(
@@ -1196,13 +1198,14 @@ class OVCLIExportTestCase(unittest.TestCase):
             task = model_test_config["task"]
             model_id = MODEL_NAMES[model_type]
             remote_code = model_test_config.get("remote_code", False)
-            cmd = f"TRANSFORMERS_VERBOSITY=debug optimum-cli export openvino --model {model_id} --task {task} {tmpdir}"
+            cmd = f"optimum-cli export openvino --model {model_id} --task {task} {tmpdir}"
             if remote_code:
                 cmd += " --trust-remote-code"
             output = subprocess.check_output(
                 cmd,
                 shell=True,
                 stderr=subprocess.STDOUT,
+                env={**os.environ, "TRANSFORMERS_VERBOSITY": "debug"},
             ).decode()
             number_of_tokenizers = sum("tokenizer" in file for file in map(str, Path(tmpdir).rglob("*.xml")))
             expected_num_tokenizers = model_test_config["num_tokenizers"]
@@ -1644,7 +1647,7 @@ class OVCLIExportTestCase(unittest.TestCase):
             "decoder",
             AutoModelForTextToSpectrogram,
             OVModelForSpeechSeq2Seq,
-            '--task text-to-speech --weight-format int8 --model-kwargs \'{"vocoder": "fxmarty/speecht5-hifigan-tiny"}\'',
+            '--task text-to-speech --weight-format int8 --model-kwargs "{\\"vocoder\\": \\"fxmarty/speecht5-hifigan-tiny\\"}"',
         ),
     ]
 
