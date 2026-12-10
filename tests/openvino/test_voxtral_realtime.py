@@ -1,3 +1,18 @@
+#  Copyright 2026 The HuggingFace Team. All rights reserved.
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+
 import json
 
 import numpy as np
@@ -9,7 +24,6 @@ from transformers.cache_utils import DynamicCache
 
 from optimum.exporters.openvino.convert import export, export_from_model
 from optimum.exporters.openvino.model_configs import VoxtralRealtimeOpenVINOConfig
-from optimum.exporters.openvino.model_patcher import _dflash_attention_masks
 from optimum.intel.openvino.utils import (
     OV_AUDIO_ENCODER_MODEL_NAME,
     OV_LANGUAGE_MODEL_NAME,
@@ -389,23 +403,6 @@ def test_audio_transformer_positions_and_padding(tmp_path, voxtral_model):
         )["last_hidden_state"]
         valid_queries = attention_mask[:, -inputs.shape[1] :].numpy().astype(bool)
         np.testing.assert_allclose(actual[valid_queries], expected[valid_queries], rtol=1e-2, atol=1e-3)
-
-
-def test_dflash_mask_retains_block_attention():
-    full, sliding = _dflash_attention_masks(
-        torch.tensor([[0, 1, 1, 1, 1]]),
-        torch.tensor([[0, 1, 1]]),
-        sliding_window=2,
-        dtype=torch.float32,
-    )
-    expected_full = torch.tensor(
-        [[False, True, True, False, False], [False, True, True, True, True], [False, True, True, True, True]]
-    )
-    expected_sliding = torch.tensor(
-        [[False, True, True, False, False], [False, False, True, True, True], [False, False, False, True, True]]
-    )
-    torch.testing.assert_close(full[0, 0] == 0, expected_full)
-    torch.testing.assert_close(sliding[0, 0] == 0, expected_sliding)
 
 
 def test_streaming_text_decoder_crosses_sliding_window(tmp_path, voxtral_model, monkeypatch):

@@ -1517,7 +1517,7 @@ class MistralOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
     library_name="transformers",
 )
 class VoxtralRealtimeOpenVINOConfig(MistralOpenVINOConfig):
-    """Experimental top-level Voxtral Realtime export registration."""
+    """Top-level Voxtral Realtime export registration."""
 
     MIN_TRANSFORMERS_VERSION = "5.2.0"
     NORMALIZED_CONFIG_CLASS = NormalizedTextConfig.with_args(
