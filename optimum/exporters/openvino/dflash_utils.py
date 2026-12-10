@@ -161,10 +161,12 @@ def _validate_dflash2_config(config: PretrainedConfig, dflash_config: Dict[str, 
         raise ValueError("DFlash v2 dflash_config['selector_rank'] must be a positive integer.")
     if not _is_positive_int(selector_top_k) or selector_top_k > vocab_size:
         raise ValueError("DFlash v2 dflash_config['selector_top_k'] must be between 1 and vocab_size.")
-    if not _is_positive_int(num_target_layers):
-        raise ValueError("DFlash v2 export requires a positive integer num_target_layers.")
-    if any(layer_id >= num_target_layers for layer_id in dflash_config["target_layer_ids"]):
-        raise ValueError("DFlash v2 dflash_config['target_layer_ids'] must be smaller than num_target_layers.")
+    # optional: target_layer_ids are explicit, num_target_layers only bounds them
+    if num_target_layers is not None:
+        if not _is_positive_int(num_target_layers):
+            raise ValueError("DFlash v2 num_target_layers must be a positive integer.")
+        if any(layer_id >= num_target_layers for layer_id in dflash_config["target_layer_ids"]):
+            raise ValueError("DFlash v2 dflash_config['target_layer_ids'] must be smaller than num_target_layers.")
 
     for name in ("input_embedding_scale", "output_multiplier"):
         value = dflash_config.get(name)
