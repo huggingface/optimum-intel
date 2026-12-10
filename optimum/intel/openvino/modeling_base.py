@@ -1065,6 +1065,17 @@ class OVBaseModel(OptimizedModel, OVModelHostMixin):
         return None
 
 
+def _fall_back_from_npu(model, device: str, ov_config: Dict[str, str], name: str):
+    """
+    The NPU compiler needs static or bounded shapes. A component with dynamic shapes is compiled for CPU instead,
+    without the NPU-only properties that the CPU plugin would reject.
+    """
+    if not device.startswith("NPU") or not model.is_dynamic():
+        return device, ov_config
+    logger.warning(f"The {name} has dynamic shapes, which the NPU does not support. Compiling it to CPU instead.")
+    return "CPU", {key: value for key, value in ov_config.items() if not key.startswith("NPU")}
+
+
 class OVModelPart(OVModelHostMixin):
     def __init__(
         self,
@@ -1103,8 +1114,11 @@ class OVModelPart(OVModelHostMixin):
             ):
                 self.ov_config["CACHE_DIR"] = os.path.join(self._model_dir, self._model_name, "model_cache")
 
-            logger.info(f"Compiling the {self._model_name} to {self._device} ...")
-            self.request = core.compile_model(self.model, self._device, self.ov_config)
+            device, ov_config = self._device, self.ov_config
+            if getattr(self.parent_model, "_npu_falls_back_to_cpu", False):
+                device, ov_config = _fall_back_from_npu(self.model, device, ov_config, self._model_name)
+            logger.info(f"Compiling the {self._model_name} to {device} ...")
+            self.request = core.compile_model(self.model, device, ov_config)
             # OPENVINO_LOG_LEVEL can be found in https://docs.openvino.ai/2023.2/openvino_docs_OV_UG_supported_plugins_AUTO_debugging.html
             if "OPENVINO_LOG_LEVEL" in os.environ and int(os.environ["OPENVINO_LOG_LEVEL"]) > 2:
                 _print_compiled_model_properties(self.request)
