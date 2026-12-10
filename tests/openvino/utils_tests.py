@@ -143,6 +143,7 @@ HUB_MODEL_NAMES = {
     "llava_next_video": "optimum-intel-internal-testing/tiny-random-llava-next-video",
     "m2m_100": "optimum-intel-internal-testing/tiny-random-m2m_100",
     "olmo2": "optimum-intel-internal-testing/tiny-random-olmo2",
+    "olmo3": "optimum-intel-internal-testing/tiny-random-olmo3",
     "opt": "optimum-intel-internal-testing/tiny-random-OPTModel",
     "opt125m": "optimum-intel-internal-testing/opt-125m",
     "opt_gptq": "optimum-intel-internal-testing/opt-125m-gptq-4bit",
@@ -929,6 +930,7 @@ ARCH_TO_MODEL_CLASS = {
     "gemma3": "OVModelForVisualCausalLM",
     "olmo": "OVModelForCausalLM",
     "olmo2": "OVModelForCausalLM",
+    "olmo3": "OVModelForCausalLM",
     "opt125m": "OVModelForCausalLM",
     "phimoe": "OVModelForCausalLM",
     # Vision-Language / Multimodal models

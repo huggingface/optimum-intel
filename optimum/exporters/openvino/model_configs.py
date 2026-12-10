@@ -7078,6 +7078,11 @@ class Olmo2OOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
     NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
 
 
+@register_in_tasks_manager("olmo3", *COMMON_TEXT_GENERATION_TASKS, library_name="transformers")
+class Olmo3OpenVINOConfig(Olmo2OOpenVINOConfig):
+    MIN_TRANSFORMERS_VERSION = "4.57.0"
+
+
 @register_in_tasks_manager("opt", *[*COMMON_TEXT_GENERATION_TASKS, "text-classification", "question-answering"])
 class OPTOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
     NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
