@@ -131,7 +131,7 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
 
     # config loading failing coming from type mismatch coming from transformers v5.4
     if is_transformers_version("!=", "5.4"):
-        SUPPORTED_ARCHITECTURES += ("mbart", "olmo", "cohere2", "phimoe", "olmo2")
+        SUPPORTED_ARCHITECTURES += ("mbart", "olmo", "cohere2", "phimoe", "olmo2", "olmo3")
 
     SUPPORTED_SSM_ARCHITECTURES = (
         "granitemoehybrid",
@@ -193,6 +193,7 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         "mpt": 5,
         "nemotron": 2,
         "olmo2": 2,
+        "olmo3": 4,
         "opt": 5,
         "pegasus": 2,
         "qwen": 2,

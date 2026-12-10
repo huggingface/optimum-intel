@@ -125,6 +125,7 @@ class ExportModelTest(unittest.TestCase):
         "kokoro": OVModelForTextToSpeechSeq2Seq,
         "qwen3_tts": OVModelForTextToSpeechSeq2Seq,
         "cohere2": OVModelForCausalLM,
+        "olmo3": OVModelForCausalLM,
         "granitemoehybrid": OVModelForCausalLM,
         "nemotron_h": OVModelForCausalLM,
         "smollm3": OVModelForCausalLM,
