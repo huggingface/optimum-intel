@@ -62,3 +62,9 @@ jobs:
         run: |
           uv pip install "transformers==4.51.0" transformers_stream_generator
           pytest tests/openvino/${{ matrix.test-pattern }} -k "(chatglm and not chatglm4) or (minicpm and not minicpmv) or (qwen and not qwen2 and not qwen3 and not videochat_flash_qwen) or arctic or deepseek or llava-qwen2 or phi3_v or phi4mm or minicpmo or test_filtered_architectures" --durations=0
+
+      - if: ${{ matrix.test-pattern == '*seq2seq*' }}
+        name: Legacy remote-code models GenAI validation
+        run: |
+          uv pip install "transformers==4.51.0"
+          pytest tests/openvino/test_genai.py -k "VLMPipeline and phi4mm" --durations=0
