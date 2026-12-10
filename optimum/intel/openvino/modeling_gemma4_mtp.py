@@ -230,7 +230,7 @@ class OVGemma4AssistantForCausalLM(OVBaseModel, GenerationMixin):
 # --------------------------------------------------------------------------------------
 
 
-class OVGemma4MTPCandidateGenerator(SinglePositionMultiTokenCandidateGenerator):
+class _OVGemma4MTPCandidateGenerator(SinglePositionMultiTokenCandidateGenerator):
     """`SinglePositionMultiTokenCandidateGenerator` driving OpenVINO models."""
 
     # The target returns its last hidden state and the shared key/value states itself (see `_setup_mtp`),
@@ -316,7 +316,7 @@ class OVGemma4MTPTargetMixin:
                 **kwargs,
             )
         self._setup_mtp()
-        return OVGemma4MTPCandidateGenerator(
+        return _OVGemma4MTPCandidateGenerator(
             input_ids=input_ids,
             assistant_model=assistant_model,
             target_model_input_embeddings=OVDFlashTargetLayer(self.language_model.embed_tokens),
