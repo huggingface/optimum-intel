@@ -1423,7 +1423,6 @@ class OVCLIExportTestCase(unittest.TestCase):
                 # them; there is nothing to check.
                 return
 
-            # Starting from NNCF 2.17 there is a support for data-free AWQ
             awq_str = b"Applying data-aware AWQ" if "--dataset" in option else b"Applying data-free AWQ"
             self.assertTrue("--awq" not in option or awq_str in result.stdout)
             self.assertTrue("--scale-estimation" not in option or b"Applying Scale Estimation" in result.stdout)
