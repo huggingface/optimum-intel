@@ -174,6 +174,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         ("text-generation-with-past", "lfm3"),
         ("image-text-to-text", "lfm3_vl"),
         ("image-text-to-text", "lfm3_omni"),
+        ("image-text-to-text", "bagel"),
         ("text-generation", "minicpm5_moe"),
         ("text-generation-with-past", "minicpm5_moe"),
         ("text-generation-with-past", "mamba"),
@@ -242,6 +243,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         "lfm3": 2,
         "lfm3_vl": 2,
         "lfm3_omni": 2,
+        "bagel": 2,
         "llava": 2,
         "mistral3": 2,
         "ministral3": 2,
@@ -963,6 +965,20 @@ class OVCLIExportTestCase(unittest.TestCase):
                 "vision_embeddings_model": {"int8": 22},
             },
         ),
+        # the INT4 recipe of the BAGEL docs
+        (
+            "image-text-to-text",
+            "bagel",
+            "int4 --sym --group-size 128 --ratio 1.0 --backup-precision int8_sym --group-size-fallback adjust",
+            {
+                "lm_model": {"int8": 5, "int4": 24},
+                "text_embeddings_model": {},
+                "vision_embeddings_model": {},
+                "transformer_model": {"int8": 11, "int4": 50},
+                "vae_encoder_model": {},
+                "vae_decoder_model": {},
+            },
+        ),
     ]
 
     # Pre-quantized compressed-tensors (AWQ pack-quantized) model. It is already quantized, so
@@ -1076,6 +1092,7 @@ class OVCLIExportTestCase(unittest.TestCase):
                 "qwen3_vl",
                 "minicpmv4_7",
                 "minicpm_ocr",
+                "bagel",
             )
             if not is_model_type_transformers_compatible(model_type)
         }
@@ -1431,6 +1448,76 @@ class OVCLIExportTestCase(unittest.TestCase):
             self.assertTrue(
                 "--lora-correction" not in option or b"with correction of low-rank adapters" in result.stdout
             )
+
+    @unittest.skipIf(
+        "bagel" not in get_supported_model_for_library("transformers"),
+        reason="bagel is not supported by the installed transformers version",
+    )
+    def test_exporters_cli_bagel_reference_weights_and_frames(self):
+        import openvino as ov
+
+        model_kwargs = json.dumps({"num_frames": 3, "reference_weights": True})
+        with TemporaryDirectory() as tmpdir:
+            subprocess.run(
+                f"optimum-cli export openvino --model {MODEL_NAMES['bagel']} --task image-text-to-text "
+                "--weight-format int4 --sym --group-size 128 --ratio 1.0 --backup-precision int8_sym "
+                f"--group-size-fallback adjust --model-kwargs '{model_kwargs}' {tmpdir}",
+                shell=True,
+                check=True,
+            )
+            model = OVModelForVisualCausalLM.from_pretrained(tmpdir)
+            # the INT4 recipe of the original OpenVINO BAGEL demo: INT8 LM head and latent position embedding
+            check_compression_state_per_model(
+                self,
+                model.ov_models,
+                {
+                    "lm_model": {"int8": 5, "int4": 24},
+                    "text_embeddings_model": {},
+                    "vision_embeddings_model": {},
+                    "transformer_model": {"int8": 11, "int4": 51},
+                    "vae_encoder_model": {},
+                    "vae_decoder_model": {},
+                },
+            )
+            core = ov.Core()
+            # the logits of the demo export, which the default export leaves out
+            transformer = core.read_model(Path(tmpdir) / "openvino_transformer_model.xml")
+            self.assertIn("logits", [port.get_any_name() for port in transformer.outputs])
+            ports = {
+                "vision_embeddings_3img": (["pixel_values", "position_ids"], ["image_embeds"]),
+                "vae_encoder_3img": (["image"], ["latent"]),
+                "vae_decoder_3img": (["latent"], ["image"]),
+            }
+            for name, (inputs, outputs) in ports.items():
+                frames_model = core.read_model(Path(tmpdir) / f"openvino_{name}_model.xml")
+                self.assertEqual(
+                    [port.get_any_name() for port in frames_model.inputs],
+                    [f"{p}_{i}" for p in inputs for i in range(3)],
+                )
+                self.assertEqual(
+                    [port.get_any_name() for port in frames_model.outputs],
+                    [f"{p}_{i}" for p in outputs for i in range(3)],
+                )
+            # attention scaled inside SDPA, as the original model, not by an f16-rounded scale constant
+            for name in (
+                "vision_embeddings",
+                "vae_encoder",
+                "vae_decoder",
+                "vision_embeddings_3img",
+                "language",
+                "transformer",
+            ):
+                ops = core.read_model(Path(tmpdir) / f"openvino_{name}_model.xml").get_ops()
+                sdpa = [op for op in ops if op.get_type_name() == "ScaledDotProductAttention"]
+                self.assertTrue(sdpa, name)
+                self.assertTrue(all(op.get_input_size() < 5 for op in sdpa), name)
+                # floating point weights in FP16, as that demo
+                bf16 = [
+                    op.get_friendly_name()
+                    for op in ops
+                    if op.get_type_name() == "Constant" and op.get_output_element_type(0) == ov.Type.bf16
+                ]
+                self.assertEqual(bf16, [], name)
 
     def test_exporters_cli_4bit_with_statistics_path(self):
         with TemporaryDirectory() as tmpdir:

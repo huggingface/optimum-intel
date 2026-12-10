@@ -11,10 +11,15 @@
 #  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
+import atexit
+import importlib.util
 import os
+import shutil
+import tempfile
 import time
 import unittest
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Dict, Optional
 
 import numpy as np
@@ -25,6 +30,89 @@ from huggingface_hub import constants, scan_cache_dir
 import optimum.exporters.openvino  # noqa: F401 (registers OpenVINO export configs in TasksManager)
 from optimum.exporters.tasks import TasksManager
 from optimum.intel.utils.import_utils import is_transformers_version
+
+
+def _create_tiny_bagel_model():
+    """Generate a tiny random BAGEL model with its processor and return its local path.
+
+    The text model has 4 layers so that the f16 rescaling of the export (from layer 3 on) is exercised. Images are
+    resized to 4x4 ViT patches and to 32x32 pixels (8x8 latent tokens) for the VAE. The model is built on first use,
+    in a private temporary directory that is removed when the process exits.
+    """
+    if importlib.util.find_spec("transformers.models.bagel") is None:
+        # BAGEL is not available in this transformers version, its tests are skipped
+        return "tiny-random-bagel-not-available"
+
+    from transformers import (
+        AutoTokenizer,
+        BagelConfig,
+        BagelForConditionalGeneration,
+        BagelImageProcessor,
+        BagelProcessor,
+    )
+    from transformers.models.bagel.convert_bagel_weights_to_hf import CHAT_TEMPLATE
+
+    tokenizer = AutoTokenizer.from_pretrained("optimum-intel-internal-testing/tiny-random-qwen2vl")
+    tokenizer.chat_template = CHAT_TEMPLATE
+    image_processor = BagelImageProcessor(
+        size={"longest_edge": 56, "shortest_edge": 28},
+        max_num_patches_per_side=4,
+        max_pixels=56 * 56,
+        vae_max_size=32,
+        vae_min_size=16,
+    )
+    processor = BagelProcessor(image_processor=image_processor, tokenizer=tokenizer, chat_template=CHAT_TEMPLATE)
+    config = BagelConfig(
+        text_config={
+            "vocab_size": len(tokenizer),
+            "hidden_size": 32,
+            "intermediate_size": 37,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 512,
+            "eos_token_id": tokenizer.convert_tokens_to_ids("<|im_end|>"),
+        },
+        vision_config={
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "patch_size": 14,
+            "image_size": 56,
+            "max_num_patches_per_side": 4,
+        },
+        vae_config={"base_channels": 32, "channel_multiplier": [1, 2], "num_res_blocks": 1, "latent_channels": 4},
+        max_latent_size=8,
+        start_of_image_token_id=tokenizer.convert_tokens_to_ids("<|vision_start|>"),
+        end_of_image_token_id=tokenizer.convert_tokens_to_ids("<|vision_end|>"),
+        image_token_id=tokenizer.convert_tokens_to_ids("<|image_pad|>"),
+    )
+    torch.manual_seed(0)
+    model = BagelForConditionalGeneration(config).eval()
+    output_dir = Path(tempfile.mkdtemp(prefix="optimum_intel_tiny_random_bagel_"))
+    atexit.register(shutil.rmtree, output_dir, ignore_errors=True)
+    model.save_pretrained(output_dir)
+    processor.save_pretrained(output_dir)
+    return str(output_dir)
+
+
+class _LazyModelNames(dict):
+    """Model names where the models in `LOCAL_MODELS` are generated on first lookup by name, not when iterating."""
+
+    LOCAL_MODELS = {"bagel": _create_tiny_bagel_model}
+
+    def __getitem__(self, key):
+        if key in self.LOCAL_MODELS:
+            if not hasattr(self, "_local"):
+                self._local = {}
+            if key not in self._local:
+                self._local[key] = self.LOCAL_MODELS[key]()
+            return self._local[key]
+        return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        return self[key] if key in self else default
 
 
 SEED = 42
@@ -43,6 +131,7 @@ HUB_MODEL_NAMES = {
     "arcee": "optimum-intel-internal-testing/tiny-random-ArceeForCausalLM",
     "arctic": "optimum-intel-internal-testing/tiny-random-snowflake",
     "audio-spectrogram-transformer": "optimum-intel-internal-testing/tiny-random-ast",
+    "bagel": "optimum-intel-internal-testing/tiny-random-bagel",  # not on the Hub yet, see `_LazyModelNames`
     "bge": "optimum-intel-internal-testing/bge-small-en-v1.5",
     "beit": "optimum-intel-internal-testing/tiny-random-BeitForImageClassification",
     "bert": "optimum-intel-internal-testing/tiny-random-bert",
@@ -293,6 +382,7 @@ HUB_MODEL_NAMES = {
     "qwen3_vl_eagle3_target": "optimum-intel-internal-testing/tiny-random-qwen3-vl-layer10",
     "videochat_flash_qwen": "optimum-intel-internal-testing/tiny-videochat-flash-qwen",
 }
+HUB_MODEL_NAMES = _LazyModelNames(HUB_MODEL_NAMES)
 
 
 def _resolve_cached_model_paths(model_names: dict) -> dict:
@@ -318,7 +408,7 @@ def _resolve_cached_model_paths(model_names: dict) -> dict:
                     break
             if best is not None:
                 repo_id_to_local_paths[repo.repo_id] = str(best.snapshot_path)
-        return {k: repo_id_to_local_paths.get(v, v) for k, v in model_names.items()}
+        return type(model_names)({k: repo_id_to_local_paths.get(v, v) for k, v in dict.items(model_names)})
     except Exception:
         return model_names
 
@@ -701,6 +791,15 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
         "depth_decoder_model": 29,
         "audio_decoder_model": 59,
     },
+    # only the language model and the transformer are compressed, the other parts stay in FP16
+    "bagel": {
+        "lm_model": 58,
+        "text_embeddings_model": 0,
+        "vision_embeddings_model": 0,
+        "transformer_model": 122,
+        "vae_encoder_model": 0,
+        "vae_decoder_model": 0,
+    },
     "hunyuan_v1_dense": {"model": 32},
     "qwen3_eagle3": {"model": 20},
     "qwen3_dflash": {"model": 30},
@@ -807,6 +906,7 @@ ARCH_TO_MODEL_CLASS = {
     "lfm2_moe": "OVModelForCausalLM",
     "lfm3": "OVModelForCausalLM",
     "lfm3_vl": "OVModelForVisualCausalLM",
+    "bagel": "OVModelForVisualCausalLM",
     "lfm3_omni": "OVModelForVisualCausalLM",
     "minicpm5_moe": "OVModelForCausalLM",
     "qwen3_moe": "OVModelForCausalLM",
@@ -1148,6 +1248,9 @@ TEST_NAME_TO_MODEL_TYPE = {
 }
 
 
+_MODEL_TYPE_TRANSFORMERS_MODULES = {"bagel": "transformers.models.bagel"}
+
+
 def get_transformers_versions(model_type, library_name="transformers", task=None):
     # the export config of `task`, or of the first registered task: tasks of one model type can support different versions
     export_configs = TasksManager._LIBRARY_TO_SUPPORTED_MODEL_TYPES[library_name][model_type]["openvino"]
@@ -1158,6 +1261,10 @@ def get_transformers_versions(model_type, library_name="transformers", task=None
 
 
 def is_model_type_transformers_compatible(model_type, library_name="transformers", task=None):
+    # a model type whose port is in no release inside its version range, e.g. a transformers release without BAGEL
+    required_module = _MODEL_TYPE_TRANSFORMERS_MODULES.get(model_type)
+    if required_module is not None and importlib.util.find_spec(required_module) is None:
+        return False
     min_transformers, max_transformers = get_transformers_versions(model_type, library_name, task)
     return is_transformers_version(">=", min_transformers) and is_transformers_version("<=", max_transformers)
 

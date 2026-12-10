@@ -42,6 +42,8 @@ def main() -> None:
     api = HfApi()
     candidates = {}
     for name, repo_id in HUB_MODEL_NAMES.items():
+        if name in getattr(HUB_MODEL_NAMES, "LOCAL_MODELS", {}):
+            continue
         if not isinstance(repo_id, str) or not repo_id or repo_id.startswith("/"):
             continue
         candidates[repo_id] = name
