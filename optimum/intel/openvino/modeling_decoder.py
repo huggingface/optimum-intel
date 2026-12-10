@@ -990,7 +990,9 @@ class OVPhi3ForCausalLM(OVModelForCausalLM):
             and self.config.rope_scaling
             and input_ids.shape[1] >= self.config.original_max_position_embeddings + 1
         ):
-            past_length = cache_position[0]
+            # transformers>=5.4 no longer passes `cache_position` to `prepare_inputs_for_generation`, so get the
+            # number of already processed tokens from the cache itself (as upstream does with `get_seq_length()`)
+            past_length = self._get_past_length(past_key_values)
             if past_length <= self.config.original_max_position_embeddings:
                 past_key_values = None
 
