@@ -208,6 +208,7 @@ def _save_model(
             "muse_glimmer",
             "muse_glimmer_text",
             "minicpmv4_7",
+            "minicpm_ocr",
             "minicpm5_moe",
         }
     ):

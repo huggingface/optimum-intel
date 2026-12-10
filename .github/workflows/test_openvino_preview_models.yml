@@ -88,19 +88,27 @@ jobs:
           uv pip install "transformers>=5.21"
           pytest tests/openvino/${{ matrix.test-pattern }} -k "minicpm_ocr" --durations=0
 
-      - name: MiniCPM-OCR Quantization and Continuous Batching Validation
+      - name: MiniCPM-OCR Quantization, Continuous Batching and DFlash Validation
         if: ${{ matrix.test-pattern == '*export*' }}
         run: |
           uv pip install "transformers>=5.21"
-          pytest tests/openvino/test_quantization.py tests/openvino/test_cb_compatible.py -k "minicpm_ocr" --durations=0
+          pytest tests/openvino/test_quantization.py tests/openvino/test_cb_compatible.py tests/openvino/test_dflash.py -k "minicpm_ocr" --durations=0
 
-      # The DSpark tests use the tiny MiniCPM-V 4.7 DSpark draft. test_genai runs single-request speculative decoding
-      # with it and the tiny MiniCPM-V 4.7 target against the nightly GenAI installed above.
-      - name: DSpark Export and GenAI Speculative Decoding Validation
+      # test_genai runs single-request speculative decoding with each tiny DSpark draft and its tiny target against the
+      # nightly GenAI installed above. The MiniCPM-OCR draft is the one with a pruned vocabulary, so the pruned
+      # vocabulary tests run with it.
+      - name: MiniCPM-V-4.7 DSpark Export and GenAI Speculative Decoding Validation
         if: ${{ matrix.test-pattern == '*export*' }}
         run: |
           uv pip install "transformers>=5.18,<5.24"
-          pytest tests/openvino/test_exporters_cli.py tests/openvino/test_dflash.py tests/openvino/test_genai.py -k dspark --durations=0
+          pytest tests/openvino/test_exporters_cli.py tests/openvino/test_dflash.py tests/openvino/test_genai.py -k "dspark and not (minicpm_ocr or pruned)" --durations=0
+
+      # MiniCPM-OCR inherits the MiniCPM-V 4.7 transformers ceiling, above which its target drops out of the tests.
+      - name: MiniCPM-OCR DSpark Export and GenAI Speculative Decoding Validation
+        if: ${{ matrix.test-pattern == '*export*' }}
+        run: |
+          uv pip install "transformers>=5.21,<5.24"
+          pytest tests/openvino/test_exporters_cli.py tests/openvino/test_dflash.py tests/openvino/test_genai.py -k "dspark and (minicpm_ocr or pruned)" --durations=0
 
       - name: Qwen4 and Qwen3.8-Flash-Next Validation
         if: ${{ matrix.test-pattern == '*export*' }}
