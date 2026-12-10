@@ -9682,12 +9682,8 @@ class NemotronHModelPatcher(GraniteMoeHybridModelPatcher):
     """
     NemotronH shares the cache layout and the Mamba2 mixer of GraniteMoeHybrid. Differences:
     - each layer has a single mixer, so the Mamba2 mixers are selected by block type;
-    - `dt` is clamped at `config.time_step_min` as in the PyTorch path of transformers: in every call up to 5.14, and
-      since 5.15 only in calls with more than one token, as its single-token update does not clamp. Several sequences
-      in one call, as a batch or with continuous batching, count as several tokens. NVIDIA's implementation,
-      mamba_ssm and vLLM use `config.time_step_limit` instead, (0, inf) for the released models, and
-      https://github.com/huggingface/transformers/pull/48989 would switch transformers to it. Update this clamp if it
-      is merged;
+    - `dt` is clamped using `config.time_step_limit` (matching NVIDIA's implementation, `mamba_ssm`, and vLLM)
+      rather than `config.time_step_min`, which degrades long-context recall;
     - the experts are also patched before transformers 5.13, with `ov_batched_mm`.
     """
 
@@ -9698,8 +9694,7 @@ class NemotronHModelPatcher(GraniteMoeHybridModelPatcher):
         model_kwargs: Optional[Dict[str, Any]] = None,
     ):
         super().__init__(config, model, model_kwargs)
-        self._mamba_time_step_limit = (self._model.config.time_step_min, float("inf"))
-        self._mamba_clamp_single_token = is_transformers_version("<", "5.15")
+        self._mamba_time_step_limit = tuple(self._model.config.time_step_limit)
 
     def _get_mamba_layers(self):
         return [
