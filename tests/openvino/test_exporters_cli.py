@@ -174,6 +174,8 @@ class OVCLIExportTestCase(unittest.TestCase):
         ("text-generation-with-past", "lfm3"),
         ("image-text-to-text", "lfm3_vl"),
         ("image-text-to-text", "lfm3_omni"),
+        ("text-generation", "minicpm5_moe"),
+        ("text-generation-with-past", "minicpm5_moe"),
         ("text-generation-with-past", "mamba"),
         ("text-generation-with-past", "falcon_mamba"),
         ("text-to-image", "flux.2-klein"),
@@ -181,7 +183,11 @@ class OVCLIExportTestCase(unittest.TestCase):
         ("image-text-to-text", "ministral3"),
         ("text-to-image", "z-image"),
         ("image-text-to-text", "muse_glimmer"),
+        ("image-text-to-text", "minicpmv4_6"),
         ("image-text-to-text", "minicpmv4_7"),
+        ("image-text-to-text", "qwen4_exp"),
+        ("image-text-to-text", "qwen4"),
+        ("image-text-to-text", "qwen4_moe"),
         ("image-text-to-text", "minicpm_ocr"),
     ]
     # filter architectures depending on min/max transformers supported versions
@@ -264,8 +270,13 @@ class OVCLIExportTestCase(unittest.TestCase):
         "qwen3_vl_eagle3": 0,
         "qwen3_vl_embedding": 2,
         "muse_glimmer": 2,
+        "minicpmv4_6": 2,
         "minicpmv4_7": 2,
+        "qwen4_exp": 2,
+        "qwen4": 2,
+        "qwen4_moe": 2,
         "minicpm_ocr": 2,
+        "minicpm5_moe": 2,
     }
 
     TOKENIZER_CHAT_TEMPLATE_TESTS_MODELS = {
@@ -607,6 +618,17 @@ class OVCLIExportTestCase(unittest.TestCase):
                     "f4e2m1": 72,
                     "f8e4m3": 2 if is_transformers_version("<", "5") or is_transformers_version(">=", "5.5") else 3,
                     "f8e8m0": 74 if is_transformers_version("<", "5") or is_transformers_version(">=", "5.5") else 75,
+                }
+            },
+        ),
+        (
+            "text-generation-with-past",
+            "opt125m",
+            "mxfp8",
+            {
+                "model": {
+                    "f8e8m0": 74,
+                    "f8e4m3": 74,
                 }
             },
         ),

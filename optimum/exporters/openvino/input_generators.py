@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import math
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 
@@ -1381,6 +1381,57 @@ class DummyMiniCPMVImageInputGenerator(DummyVisionInputGenerator):
                 shape=[self.batch_size, (self.height // self.patch_size) * (self.width // self.patch_size)],
                 max_value=self.patch_size,
             )
+
+
+class DummyMiniCPMV4_6VisionInputGenerator(DummyVisionInputGenerator):
+    """Generate one NaViT-packed image per vision invocation, not a batch of padded images.
+
+    The runtime invokes the vision graph separately for each image, and its spatial
+    mergers consume a single packed patch sequence. ``batch_size`` applies to the
+    language model, not to this per-image graph.
+    """
+
+    SUPPORTED_INPUT_NAMES = ("pixel_values", "position_ids", "window_index", "merge_index")
+
+    def __init__(
+        self,
+        task: str,
+        normalized_config: NormalizedVisionConfig,
+        batch_size: int = DEFAULT_DUMMY_SHAPES["batch_size"],
+        num_channels: int = DEFAULT_DUMMY_SHAPES["num_channels"],
+        width: int = DEFAULT_DUMMY_SHAPES["width"],
+        height: int = DEFAULT_DUMMY_SHAPES["height"],
+        **kwargs,
+    ):
+        super().__init__(task, normalized_config, batch_size, num_channels, width, height)
+        vision_config = normalized_config.config.vision_config
+        self.patch_size = vision_config.patch_size
+        self.num_patches_per_side = vision_config.image_size // vision_config.patch_size
+        window_h, window_w = vision_config.window_kernel_size
+        merge_h, merge_w = normalized_config.config.merge_kernel_size
+        # Minimal dummy patch grid divisible by both the window (window merger)
+        # and the merge kernel so every spatial merge stays integral.
+        self.grid_h = window_h * merge_h
+        self.grid_w = window_w * merge_w
+        self.num_patches = self.grid_h * self.grid_w
+        # number of tokens after the intermediate window-attention merger
+        self.num_window_tokens = (self.grid_h // window_h) * (self.grid_w // window_w)
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        if input_name == "pixel_values":
+            return self.random_float_tensor(
+                shape=[1, self.num_channels, self.patch_size, self.patch_size * self.num_patches],
+                framework=framework,
+                dtype=float_dtype,
+            )
+        if input_name == "position_ids":
+            return self.constant_tensor(
+                shape=[1, self.num_patches], framework=framework, value=0, dtype=DTYPE_MAPPER.pt(int_dtype)
+            )
+        if input_name == "window_index":
+            return torch.arange(self.num_patches, dtype=DTYPE_MAPPER.pt(int_dtype))
+        if input_name == "merge_index":
+            return torch.arange(self.num_window_tokens, dtype=DTYPE_MAPPER.pt(int_dtype))
 
 
 class DummyMiniCPMV4_7VisionInputGenerator(DummyVisionInputGenerator):
@@ -2799,8 +2850,9 @@ class DummyQwenImageResolutionInputGenerator(DummyInputGenerator):
 class DummyQwenImage21TransformerInputGenerator(DummyInputGenerator):
     # QwenImage21's traceable single-pass transformer consumes host-precomputed tensors instead of the
     # data-dependent joint-sequence assembly / complex rotary / flex attention of the eager model. All
-    # eight inputs must be mutually consistent: a text-to-image layout (text tokens followed by the
+    # inputs must be mutually consistent: a text-to-image layout (text tokens followed by the
     # target image's latent tokens) is generated, for which the joint gather index is the identity.
+    # The attention mask spans the cached prefix and the current tokens.
     SUPPORTED_INPUT_NAMES = (
         "hidden_states",
         "encoder_hidden_states",
@@ -2810,6 +2862,7 @@ class DummyQwenImage21TransformerInputGenerator(DummyInputGenerator):
         "gather_idx",
         "attn_mask",
         "modulation_mask",
+        "past_key_values",
     )
 
     def __init__(
@@ -2830,9 +2883,15 @@ class DummyQwenImage21TransformerInputGenerator(DummyInputGenerator):
         self.in_channels = cfg.in_channels
         self.context_in_dim = cfg.context_in_dim
         self.head_dim = cfg.attention_head_dim
+        self.num_heads = cfg.num_attention_heads
+        self.num_layers = cfg.num_layers
         # target image latent tokens (patch_size == 1, unpacked), 2x downsampled per axis
         self.n_lat = (height // 2) * (width // 2)
         self.seq = self.text_len + self.n_lat
+        # Any past length traces the same graph: the sequence axis of the cache is dynamic through the
+        # `past_sequence_length` axis declared in the inputs. 2 avoids empty and size-1 dimensions, which tracing could
+        # specialize.
+        self.past_len = 2
 
     def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
         if input_name == "hidden_states":
@@ -2854,8 +2913,17 @@ class DummyQwenImage21TransformerInputGenerator(DummyInputGenerator):
             ) + torch.arange(self.seq, dtype=getattr(torch, int_dtype))
         if input_name == "attn_mask":
             return self.random_float_tensor(
-                [self.batch_size, 1, self.seq, self.seq], framework=framework, dtype=float_dtype
+                [self.batch_size, 1, self.seq, self.past_len + self.seq], framework=framework, dtype=float_dtype
             )
+        if input_name == "past_key_values":
+            shape = [self.batch_size, self.num_heads, self.past_len, self.head_dim]
+            return [
+                (
+                    self.random_float_tensor(shape, framework=framework, dtype=float_dtype),
+                    self.random_float_tensor(shape, framework=framework, dtype=float_dtype),
+                )
+                for _ in range(self.num_layers)
+            ]
         if input_name == "modulation_mask":
             mask = torch.zeros(self.seq, dtype=torch.bool)
             mask[self.text_len :] = True
@@ -3273,3 +3341,182 @@ class DummyQwen3TTSComponentInputGenerator(DummyInputGenerator):
                 shape, max_value=self.config.codebook_size, framework=framework, dtype=int_dtype
             )
         raise ValueError(f"Unsupported input name {input_name} for {self.__class__.__name__}")
+
+
+class DummyQwen4ExpLMInputGenerator(DummyTextInputGenerator):
+    """Adds 4D `position_ids` and `ngram_embeddings` of the PLE layers."""
+
+    SUPPORTED_INPUT_NAMES = DummyTextInputGenerator.SUPPORTED_INPUT_NAMES + ("ngram_embeddings",)
+
+    def __init__(self, task: str, normalized_config: NormalizedTextConfig, **kwargs):
+        super().__init__(task, normalized_config, **kwargs)
+        config = normalized_config.config
+        self.num_ple_layers = len(qwen4_exp_ple_layer_ids(config))
+        self.ple_embed_dim = getattr(config, "ple_embed_dim", None)
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        if input_name == "ngram_embeddings":
+            shape = (self.batch_size, self.sequence_length, self.num_ple_layers, self.ple_embed_dim)
+            return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
+        if input_name == "attention_mask":
+            # over the past and the current tokens
+            shape = (self.batch_size, 2 * self.sequence_length)
+            return self.random_int_tensor(shape, min_value=1, max_value=2, framework=framework, dtype=int_dtype)
+        generated_input = super().generate(input_name, framework, int_dtype, float_dtype)
+        if input_name == "position_ids":
+            return generated_input.unsqueeze(0).expand(4, -1, -1)
+        return generated_input
+
+
+class DummyQwen4ExpNGramInputGenerator(DummyTextInputGenerator):
+    """Token ids and the previous `ngram_size - 1` tokens."""
+
+    SUPPORTED_INPUT_NAMES = ("input_ids", "ngram_history")
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        if input_name == "ngram_history":
+            shape = (self.batch_size, self.normalized_config.config.ngram_size - 1)
+            return self.random_int_tensor(shape, max_value=self.vocab_size, framework=framework, dtype=int_dtype)
+        return super().generate(input_name, framework, int_dtype, float_dtype)
+
+
+def _qwen4_exp_rotary_dim(config, head_dim: int) -> int:
+    # number of rotated dimensions
+    rope_parameters = getattr(config, "rope_parameters", None) or {}
+    factor = getattr(config, "partial_rotary_factor", None) or rope_parameters.get("partial_rotary_factor", 1.0)
+    return int(head_dim * factor)
+
+
+def qwen4_exp_uses_qsa(config) -> bool:
+    # dense variants may have no QSA indexer
+    return getattr(config, "indexer_budget", None) is not None
+
+
+def qwen4_exp_ple_layer_ids(config) -> List[int]:
+    # `qwen4` has no PLE layers
+    return getattr(config, "ple_layer_ids", None) or []
+
+
+class Qwen4ExpDummyPastKeyValuesGenerator(DummyPastKeyValuesGenerator):
+    """`cache_params` in the order of Qwen4ExpTextOpenVINOConfig.add_past_key_values."""
+
+    SUPPORTED_INPUT_NAMES = ("cache_params",)
+
+    def __init__(
+        self,
+        task: str,
+        normalized_config,
+        batch_size: int = DEFAULT_DUMMY_SHAPES["batch_size"],
+        sequence_length: int = DEFAULT_DUMMY_SHAPES["sequence_length"],
+        **kwargs,
+    ):
+        super().__init__(
+            task=task,
+            normalized_config=normalized_config,
+            batch_size=batch_size,
+            sequence_length=sequence_length,
+            **kwargs,
+        )
+        self.config = normalized_config.config
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        config = self.config
+        layer_types = config.layer_types
+        num_linear = layer_types.count("linear_attention")
+        num_attn = len(layer_types) - num_linear
+        num_qsa = num_attn if qwen4_exp_uses_qsa(config) else 0
+        num_ple = len(qwen4_exp_ple_layer_ids(config))
+        conv_dim = 2 * config.linear_num_key_heads * config.linear_key_head_dim
+        conv_dim += config.linear_num_value_heads * config.linear_value_head_dim
+        head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+
+        def random_float(shape):
+            return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
+
+        cache_params = []
+        for _ in range(num_linear):
+            cache_params.append(random_float((self.batch_size, conv_dim, config.linear_conv_kernel_dim)))
+            cache_params.append(
+                random_float(
+                    (
+                        self.batch_size,
+                        config.linear_num_value_heads,
+                        config.linear_key_head_dim,
+                        config.linear_value_head_dim,
+                    )
+                )
+            )
+        for _ in range(num_attn):
+            kv_shape = (self.batch_size, config.num_key_value_heads, self.sequence_length, head_dim)
+            cache_params += [random_float(kv_shape), random_float(kv_shape)]
+        if num_qsa:
+            ratio = config.indexer_compress_ratio
+            for _ in range(num_qsa):
+                cache_params.append(random_float((self.batch_size, ratio - 1, config.indexer_head_dim)))
+            num_blocks = self.sequence_length // ratio
+            for _ in range(num_qsa):
+                cache_params.append(random_float((self.batch_size, num_blocks, config.indexer_head_dim)))
+            for _ in range(num_qsa):
+                cache_params.append(random_float((self.batch_size, 2 * _qwen4_exp_rotary_dim(config, head_dim))))
+        for _ in range(num_ple):
+            ple_conv_state_len = (config.ple_conv_kernel_size - 1) * config.ngram_size
+            cache_params.append(
+                random_float((self.batch_size, config.hc_count * config.hidden_size, ple_conv_state_len))
+            )
+        return cache_params
+
+
+class Qwen4ExpMTPDummyInputGenerator(DummyInputGenerator):
+    """Inputs of the MTP head, `cache_params` in the order of Qwen4ExpMTPOpenVINOConfig.add_past_key_values."""
+
+    SUPPORTED_INPUT_NAMES = ("hidden_states", "inputs_embeds", "attention_mask", "position_ids", "cache_params")
+
+    def __init__(
+        self,
+        task: str,
+        normalized_config: NormalizedTextConfig,
+        batch_size: int = DEFAULT_DUMMY_SHAPES["batch_size"],
+        sequence_length: int = DEFAULT_DUMMY_SHAPES["sequence_length"],
+        **kwargs,
+    ):
+        self.task = task
+        self.batch_size = batch_size
+        self.sequence_length = sequence_length
+        self.past_sequence_length = sequence_length
+        self.config = normalized_config.config
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        config = self.config
+        batch, seq, past = self.batch_size, self.sequence_length, self.past_sequence_length
+        hidden_size = config.hidden_size
+
+        def random_float(shape):
+            return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
+
+        if input_name == "hidden_states":
+            return random_float((batch, seq, config.hc_count * hidden_size))
+        if input_name == "inputs_embeds":
+            return random_float((batch, seq, hidden_size))
+        if input_name == "attention_mask":
+            return self.random_int_tensor(
+                (batch, past + seq), min_value=1, max_value=2, framework=framework, dtype=int_dtype
+            )
+        if input_name == "position_ids":
+            position_ids = torch.arange(past, past + seq, dtype=DTYPE_MAPPER.pt(int_dtype))
+            return position_ids.view(1, 1, -1).expand(4, batch, -1).contiguous()
+
+        num_layers = config.mtp_num_hidden_layers
+        head_dim = getattr(config, "head_dim", None) or hidden_size // config.num_attention_heads
+        cache_params = []
+        for _ in range(num_layers):
+            kv_shape = (batch, config.num_key_value_heads, past, head_dim)
+            cache_params += [random_float(kv_shape), random_float(kv_shape)]
+        if qwen4_exp_uses_qsa(config):
+            ratio = config.indexer_compress_ratio
+            for _ in range(num_layers):
+                cache_params.append(random_float((batch, ratio - 1, config.indexer_head_dim)))
+            for _ in range(num_layers):
+                cache_params.append(random_float((batch, past // ratio, config.indexer_head_dim)))
+            for _ in range(num_layers):
+                cache_params.append(random_float((batch, 2 * _qwen4_exp_rotary_dim(config, head_dim))))
+        return cache_params

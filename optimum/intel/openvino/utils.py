@@ -234,6 +234,8 @@ PREDEFINED_SAM_DATASETS = {
         "id": "detection-datasets/coco",
         "split": "train",
         "streaming": True,
+        # pinned so that datasets<4 doesn't fetch features from the dataset viewer, which now uses the 4.x "List" type
+        "revision": "cf0b22332314a937e9dc8a1957b21725430bb41d",
     }
 }
 

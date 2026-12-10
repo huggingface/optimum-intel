@@ -362,12 +362,19 @@ _GENAI_VLM_UNSUPPORTED_ARCHITECTURES = (
     "muse_glimmer",
 )
 
+if is_openvino_version("<", "2026.5"):
+    # MinicPM v4.6 is supported starting from OpenVINO 2026.5
+    _GENAI_VLM_UNSUPPORTED_ARCHITECTURES += ("minicpmv4_6",)
+
 # Gemma 4 version requirements for OpenVINO GenaAI are documented at:
 # https://openvinotoolkit.github.io/openvino.genai/docs/supported-models/#vision-language-models-vlms
 if not (is_transformers_version(">=", "5.5") and is_transformers_version("<", "5.6")):
     _GENAI_VLM_UNSUPPORTED_ARCHITECTURES += ("gemma4", "gemma4_moe")
 if not (is_transformers_version(">=", "5.10") and is_transformers_version("<", "5.11")):
     _GENAI_VLM_UNSUPPORTED_ARCHITECTURES += ("gemma4_unified",)
+
+# TODO: remove once the model types are supported in OpenVINO GenAI nightly
+_GENAI_VLM_SKIPPED_MODEL_TYPES = ("qwen4", "qwen4_moe")
 
 
 class VLMPipelineTestCase(unittest.TestCase):
@@ -416,6 +423,8 @@ class VLMPipelineTestCase(unittest.TestCase):
     @parameterized.expand(SUPPORTED_ARCHITECTURES, skip_on_empty=True)
     def test_compare_outputs(self, model_arch):
         logger.info("Testing %s on device=%s", model_arch, OPENVINO_DEVICE)
+        if model_arch in _GENAI_VLM_SKIPPED_MODEL_TYPES:
+            self.skipTest(f"{model_arch} is not supported in OpenVINO GenAI yet")
         model_id = MODEL_NAMES[model_arch]
         trust_remote_code = model_arch in REMOTE_CODE_MODELS
 
@@ -450,6 +459,10 @@ class VLMPipelineTestCase(unittest.TestCase):
                 config._name_or_path = model_id
             tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=trust_remote_code)
             processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=trust_remote_code)
+            genai_kwargs = dict(self.GEN_KWARGS)
+            if model_arch == "minicpmv4_6":
+                # The older Transformers vision merger cannot reshape crops with unequal patch counts.
+                processor.image_processor.max_slice_nums = genai_kwargs["max_slice_nums"] = 1
             # On NPU, the optimum models cannot be loaded, so we use the preprocess_inputs method
             # from the model class directly
             model_cls = MODEL_TYPE_TO_CLS_MAPPING[config.model_type]
@@ -492,7 +505,7 @@ class VLMPipelineTestCase(unittest.TestCase):
                 images=[ov.Tensor(np.array(image))],
                 ignore_eos=True,
                 apply_chat_template=apply_chat_template,
-                **self.GEN_KWARGS,
+                **genai_kwargs,
             ).texts[0]
         finally:
             # Release on failure too: a failing test's traceback keeps its frame locals alive for the
@@ -785,6 +798,8 @@ class LLMPipelineWithSpeculativeDecodingTestCase(unittest.TestCase):
         logger.info("Testing %s VLM %s on device=%s", speculative_decoding_type, model_arch, OPENVINO_DEVICE)
         if is_openvino_version("<", min_openvino_version):
             self.skipTest(f"{speculative_decoding_type} VLM requires openvino-genai >= {min_openvino_version}")
+        if model_arch in _GENAI_VLM_SKIPPED_MODEL_TYPES:
+            self.skipTest(f"{model_arch} is not supported in OpenVINO GenAI yet")
 
         draft_model_name, target_model_name = model_pair
         draft_model_id, target_model_id = MODEL_NAMES[draft_model_name], MODEL_NAMES[target_model_name]
