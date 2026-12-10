@@ -7,32 +7,45 @@ import torch
 from openvino._offline_transformations import paged_attention_transformation
 from transformers.cache_utils import DynamicCache
 
-transformers = pytest.importorskip("transformers.models.voxtral_realtime")
-from transformers.models.voxtral_realtime.configuration_voxtral_realtime import (
-    VoxtralRealtimeConfig,
-    VoxtralRealtimeEncoderConfig,
-)
-from transformers.models.voxtral_realtime.feature_extraction_voxtral_realtime import VoxtralRealtimeFeatureExtractor
-from transformers.models.voxtral_realtime.modeling_voxtral_realtime import (
-    VoxtralRealtimeEncoder,
-    VoxtralRealtimeForConditionalGeneration,
-)
-
 from optimum.exporters.openvino.convert import export, export_from_model
-from optimum.exporters.openvino.model_patcher import _paged_attention_masks
-from optimum.exporters.openvino.voxtral_realtime import (
-    VoxtralRealtimeAudioTransformer,
-    VoxtralRealtimeAudioTransformerOpenVINOConfig,
-    VoxtralRealtimeStreamingEncoder,
-    VoxtralRealtimeStreamingTextDecoder,
-    export_voxtral_realtime_submodels,
-    export_voxtral_streaming_encoder,
-    export_voxtral_streaming_text_decoder,
-)
+from optimum.exporters.openvino.model_configs import VoxtralRealtimeOpenVINOConfig
+from optimum.exporters.openvino.model_patcher import _dflash_attention_masks
 from optimum.intel.openvino.utils import (
     OV_AUDIO_ENCODER_MODEL_NAME,
     OV_LANGUAGE_MODEL_NAME,
     OV_TEXT_EMBEDDINGS_MODEL_NAME,
+)
+from optimum.intel.utils.import_utils import is_transformers_version
+
+
+MIN_TRANSFORMERS_VERSION = VoxtralRealtimeOpenVINOConfig.MIN_TRANSFORMERS_VERSION
+
+if is_transformers_version(">=", MIN_TRANSFORMERS_VERSION):
+    from transformers.models.voxtral_realtime.configuration_voxtral_realtime import (
+        VoxtralRealtimeConfig,
+        VoxtralRealtimeEncoderConfig,
+    )
+    from transformers.models.voxtral_realtime.feature_extraction_voxtral_realtime import (
+        VoxtralRealtimeFeatureExtractor,
+    )
+    from transformers.models.voxtral_realtime.modeling_voxtral_realtime import (
+        VoxtralRealtimeEncoder,
+        VoxtralRealtimeForConditionalGeneration,
+    )
+
+    from optimum.exporters.openvino.voxtral_realtime import (
+        VoxtralRealtimeAudioTransformer,
+        VoxtralRealtimeAudioTransformerOpenVINOConfig,
+        VoxtralRealtimeStreamingEncoder,
+        VoxtralRealtimeStreamingTextDecoder,
+        export_voxtral_realtime_submodels,
+        export_voxtral_streaming_encoder,
+        export_voxtral_streaming_text_decoder,
+    )
+
+pytestmark = pytest.mark.skipif(
+    is_transformers_version("<", MIN_TRANSFORMERS_VERSION),
+    reason=f"Voxtral Realtime requires transformers>={MIN_TRANSFORMERS_VERSION}",
 )
 
 
@@ -378,8 +391,8 @@ def test_audio_transformer_positions_and_padding(tmp_path, voxtral_model):
         np.testing.assert_allclose(actual[valid_queries], expected[valid_queries], rtol=1e-2, atol=1e-3)
 
 
-def test_paged_mask_retains_dflash_block_attention():
-    full, sliding = _paged_attention_masks(
+def test_dflash_mask_retains_block_attention():
+    full, sliding = _dflash_attention_masks(
         torch.tensor([[0, 1, 1, 1, 1]]),
         torch.tensor([[0, 1, 1]]),
         sliding_window=2,

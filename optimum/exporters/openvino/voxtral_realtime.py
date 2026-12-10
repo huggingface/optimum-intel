@@ -300,7 +300,7 @@ class VoxtralRealtimeAudioTransformer(nn.Module):
         from optimum.exporters.openvino.model_patcher import _paged_attention_masks
 
         full_mask, sliding_mask = _paged_attention_masks(
-            attention_mask, None, self.config.sliding_window, inputs_embeds.dtype, inputs_embeds.shape[1]
+            attention_mask, inputs_embeds.shape[1], self.config.sliding_window, inputs_embeds.dtype
         )
         result = self.encoder(
             inputs_embeds=inputs_embeds,

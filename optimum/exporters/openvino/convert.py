@@ -56,10 +56,6 @@ from optimum.exporters.openvino.utils import (
     save_preprocessors,
     set_simplified_chat_template,
 )
-from optimum.exporters.openvino.voxtral_realtime import (
-    _get_voxtral_realtime_submodels_fn_and_export_configs,
-    _save_voxtral_realtime_assets,
-)
 from optimum.exporters.tasks import TasksManager
 from optimum.exporters.utils import (
     DECODER_NAME,
@@ -851,6 +847,9 @@ def export_from_model(
         )
 
     if model_type == "voxtral_realtime":
+        # transformers.models.voxtral_realtime is only available in transformers>=5.2
+        from optimum.exporters.openvino.voxtral_realtime import _get_voxtral_realtime_submodels_fn_and_export_configs
+
         custom_architecture = True
         custom_export_configs, fn_get_submodels = _get_voxtral_realtime_submodels_fn_and_export_configs(
             model, library_name, task, preprocessors, custom_export_configs, fn_get_submodels
@@ -939,6 +938,8 @@ def export_from_model(
 
         files_subpaths = ["openvino_" + model_name + ".xml" for model_name in models_and_export_configs.keys()]
         if model_type == "voxtral_realtime":
+            from optimum.exporters.openvino.voxtral_realtime import _save_voxtral_realtime_assets
+
             _save_voxtral_realtime_assets(model, output)
             files_subpaths = [
                 (
