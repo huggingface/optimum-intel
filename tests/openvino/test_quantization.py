@@ -44,6 +44,7 @@ from transformers.utils.quantization_config import QuantizationMethod
 
 from optimum.intel import (
     OVConfig,
+    OVAssistantForCausalLM,
     OVFluxPipeline,
     OVLTX2Pipeline,
     OVLatentConsistencyModelPipeline,
@@ -91,7 +92,6 @@ from optimum.intel.openvino.utils import TemporaryDirectory
 from copy import deepcopy
 
 from optimum.intel.openvino.quantization import InferRequestWrapper, OVCalibrationDatasetBuilder
-from optimum.exporters.openvino import main_export
 from optimum.intel.utils.import_utils import (
     is_diffusers_version,
     is_nncf_version,
@@ -1205,6 +1205,7 @@ class OVWeightCompressionTest(unittest.TestCase):
         (OVModelForVisualCausalLM, "qwen3_5_moe_mtp_legacy_weights", False),
         (OVModelForVisualCausalLM, "gemma4", False),
         (OVModelForVisualCausalLM, "gemma4_moe", False),
+        (OVAssistantForCausalLM, "gemma4_assistant", False),
         (OVModelForVisualCausalLM, "deepseek_ocr2", False),
         (OVModelForVisualCausalLM, "minicpmv4_6", False),
         (OVModelForVisualCausalLM, "mistral3", False),

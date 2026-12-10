@@ -94,6 +94,7 @@ HUB_MODEL_NAMES = {
     "gemma3n": "optimum-intel-internal-testing/tiny-random-gemma3n",
     "gemma3n_text": "optimum-intel-internal-testing/tiny-random-gemma3n-text",
     "gemma4": "optimum-intel-internal-testing/tiny-random-gemma4",
+    "gemma4_assistant": "optimum-intel-internal-testing/tiny-random-gemma4-assistant",
     "gemma4_dflash": "optimum-intel-internal-testing/tiny-random-gemma4-dflash",
     "gemma4_moe": "optimum-intel-internal-testing/tiny-random-gemma4-moe",
     "gemma4_unified": "optimum-intel-internal-testing/tiny-random-gemma4-unified",
@@ -359,6 +360,9 @@ MTP_VLM_MODELS = {
     "qwen4": ("qwen4", "qwen4"),
     "qwen4_moe": ("qwen4_moe", "qwen4_moe"),
 }
+
+# Gemma4 MTP: a standalone assistant that drafts from the key/value states of the (gemma4) target.
+GEMMA4_MTP_MODELS = {"gemma4_assistant": ("gemma4_assistant", "gemma4")}
 
 _ARCHITECTURES_TO_EXPECTED_INT8 = {
     "afmoe": {"model": 16},
@@ -708,6 +712,7 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
     "qwen3_dflash2": {"model": 38},
     "minicpmv4_7_dspark": {"model": 30},
     "muse_glimmer_assistant": {"model": 30},
+    "gemma4_assistant": {"model": 28},
     "qwen3_vl_eagle3": {"model": 18},
     "qwen3_next": {"model": 100},
     "gemma3n": {
@@ -934,6 +939,7 @@ ARCH_TO_MODEL_CLASS = {
     # Vision-Language / Multimodal models
     "gemma3n": "OVModelForVisualCausalLM",
     "gemma4": "OVModelForVisualCausalLM",
+    "gemma4_assistant": "OVAssistantForCausalLM",
     "llava_next": "OVModelForVisualCausalLM",
     "llava_next_mistral": "OVModelForVisualCausalLM",
     "mistral3": "OVModelForVisualCausalLM",
@@ -1089,6 +1095,39 @@ def get_num_sdpa(model):
         if op.type_info.name == "ScaledDotProductAttention":
             num_sdpa += 1
     return num_sdpa
+
+
+def random_gemma4_assistant_inputs(config, batch_size, kv_length, query_length=1, seed=SEED):
+    """Random inputs of the Gemma4 assistant, shaped like the ones the MTP candidate generator feeds it."""
+    generator = torch.Generator().manual_seed(seed)
+    text_config = config.get_text_config()
+    # the sliding-attention cache of the target holds at most `sliding_window - 1` positions
+    sliding_length = min(kv_length, text_config.sliding_window - 1)
+    global_head_dim = text_config.global_head_dim
+    num_global_kv_heads = text_config.num_global_key_value_heads or text_config.num_key_value_heads
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=generator)
+
+    attention_mask = torch.ones(batch_size, kv_length, dtype=torch.long)
+    if batch_size > 1:
+        # left padding of the first sequence
+        attention_mask[0, :2] = 0
+    return {
+        "inputs_embeds": rand(batch_size, query_length, 2 * config.backbone_hidden_size),
+        "position_ids": torch.full((batch_size, query_length), kv_length, dtype=torch.long),
+        "attention_mask": attention_mask,
+        "shared_kv_states": {
+            "full_attention": (
+                rand(batch_size, num_global_kv_heads, kv_length, global_head_dim),
+                rand(batch_size, num_global_kv_heads, kv_length, global_head_dim),
+            ),
+            "sliding_attention": (
+                rand(batch_size, text_config.num_key_value_heads, sliding_length, text_config.head_dim),
+                rand(batch_size, text_config.num_key_value_heads, sliding_length, text_config.head_dim),
+            ),
+        },
+    }
 
 
 TEST_NAME_TO_MODEL_TYPE = {

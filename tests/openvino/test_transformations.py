@@ -763,6 +763,29 @@ _DFLASH_DRAFT_TRANSFORMATIONS = {
 }
 ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen3_dflash"] = _DFLASH_DRAFT_TRANSFORMATIONS
 ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen3_dflash2"] = _DFLASH_DRAFT_TRANSFORMATIONS
+# The Gemma4 MTP assistant is a stateless graph (the key/value states of the target are its inputs), so it has no
+# MakeStateful/StatefulSDPAFusion; its attention is matched as a plain SDPA subgraph. The tiny assistant needs
+# the Gemma4 assistant classes of transformers 5.8.
+if is_transformers_version(">=", "5.8"):
+    ARCH_TO_EXPECTED_TRANSFORMATIONS["gemma4_assistant"] = {
+        "model_class": "OVAssistantForCausalLM",
+        "convert": [
+            "SDPAFusion",
+            "TransposeMatMul",
+        ],
+        "compile": [
+            "SDPASubgraphFusion",
+            "CommonDecompositions",
+            "ConvertSoftMax8ToSoftMax1",
+            "ConvertBroadcast3",
+            "RoPEFusionGPTNEOX",
+            "RoPEFusion",
+            "CausalMaskPreprocessFusion",
+            "RMSFusion",
+            "ConvertMatMulToFC",
+            "ConvertToPowerStatic",
+        ],
+    }
 # DSpark drafts describe their RoPE in the rope_parameters of transformers 5, which earlier versions misread.
 if is_transformers_version(">=", "5"):
     ARCH_TO_EXPECTED_TRANSFORMATIONS["minicpmv4_7_dspark"] = _DFLASH_DRAFT_TRANSFORMATIONS

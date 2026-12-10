@@ -325,6 +325,10 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         }
         # muse_glimmer_assistant is a DFlash drafter without an lm_head, tested in test_dflash.py and test_genai.py
         supported_architectures.discard("muse_glimmer_assistant")
+        # gemma4 text config is the language model of the Gemma4 VLM, tested in the seq2seq group
+        supported_architectures.discard("gemma4")
+        # gemma4_assistant is a stateless MTP draft model, tested in test_gemma4_mtp.py
+        supported_architectures.discard("gemma4_assistant")
 
         supported_architectures -= ONNX_SUPPORTED_ARCHITECTURES
         untested_architectures = supported_architectures - tested_architectures
