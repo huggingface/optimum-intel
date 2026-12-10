@@ -51,10 +51,9 @@ if is_transformers_version(">=", MIN_TRANSFORMERS_VERSION):
         VoxtralRealtimeAudioTransformer,
         VoxtralRealtimeAudioTransformerOpenVINOConfig,
         VoxtralRealtimeStreamingEncoder,
+        VoxtralRealtimeStreamingEncoderOpenVINOConfig,
         VoxtralRealtimeStreamingTextDecoder,
-        export_voxtral_realtime_submodels,
-        export_voxtral_streaming_encoder,
-        export_voxtral_streaming_text_decoder,
+        VoxtralRealtimeStreamingTextDecoderOpenVINOConfig,
     )
 
 pytestmark = pytest.mark.skipif(
@@ -77,7 +76,13 @@ def test_streaming_encoder_export_carries_state(tmp_path):
     )
     encoder = VoxtralRealtimeEncoder(config).eval()
     wrapper = VoxtralRealtimeStreamingEncoder(encoder).eval()
-    export_voxtral_streaming_encoder(encoder, tmp_path)
+    export(
+        wrapper,
+        VoxtralRealtimeStreamingEncoderOpenVINOConfig(encoder.config),
+        tmp_path / "openvino_model.xml",
+        stateful=False,
+        library_name="transformers",
+    )
 
     core = ov.Core()
     compiled = core.compile_model(core.read_model(str(tmp_path / "openvino_model.xml")), "CPU")
@@ -151,6 +156,30 @@ def voxtral_model():
     return VoxtralRealtimeForConditionalGeneration(config).eval()
 
 
+def test_voxtral_realtime_split_export_is_detectable(tmp_path, voxtral_model):
+    from optimum.intel.openvino.modeling_seq2seq import _OVModelForVoxtralRealtime
+
+    export_from_model(voxtral_model, tmp_path, task="automatic-speech-recognition")
+
+    assert _OVModelForVoxtralRealtime._is_split_export(tmp_path)
+    loaded = _OVModelForVoxtralRealtime._from_pretrained(
+        tmp_path,
+        voxtral_model.config,
+        compile=False,
+        device="CPU",
+    )
+    assert set(loaded.ov_models) == {"audio_encoder", "text_embeddings", "language_model"}
+
+    quantized = _OVModelForVoxtralRealtime._from_pretrained(
+        tmp_path,
+        voxtral_model.config,
+        compile=False,
+        device="CPU",
+        load_in_8bit=True,
+    )
+    assert set(quantized.ov_models) == {"audio_encoder", "text_embeddings", "language_model"}
+
+
 def test_streaming_submodel_exports_carry_state(tmp_path, voxtral_model):
     model = voxtral_model
     config = model.config
@@ -167,7 +196,7 @@ def test_streaming_submodel_exports_carry_state(tmp_path, voxtral_model):
     text_wrapper = VoxtralRealtimeStreamingTextDecoder(
         model.model.language_model, model.model.time_embedding, model.lm_head
     ).eval()
-    export_voxtral_realtime_submodels(model, tmp_path)
+    export_from_model(model, tmp_path, task="automatic-speech-recognition")
     assert (tmp_path / "preprocessor_config.json").is_file()
     assert (
         json.loads((tmp_path / "config.json").read_text())["audio_config"]["sliding_window"]
@@ -177,13 +206,13 @@ def test_streaming_submodel_exports_carry_state(tmp_path, voxtral_model):
     assert (tmp_path / "tekken.json").read_text() == (source / "tekken.json").read_text()
 
     core = ov.Core()
-    embeddings = core.compile_model(core.read_model(str(tmp_path / "text_embeddings/openvino_model.xml")), "CPU")
+    embeddings = core.compile_model(core.read_model(str(tmp_path / OV_TEXT_EMBEDDINGS_MODEL_NAME)), "CPU")
     input_ids = torch.tensor([[0, 1, 7], [2, 5, 3]], dtype=torch.long)
     with torch.no_grad():
         expected_embeddings = model.model.language_model.get_input_embeddings()(input_ids).numpy()
     np.testing.assert_allclose(embeddings({"input": input_ids.numpy()})["inputs_embeds"], expected_embeddings)
-    audio = core.compile_model(core.read_model(str(tmp_path / "audio_encoder/openvino_model.xml")), "CPU")
-    text = core.compile_model(core.read_model(str(tmp_path / "text_decoder/openvino_model.xml")), "CPU")
+    audio = core.compile_model(core.read_model(str(tmp_path / OV_AUDIO_ENCODER_MODEL_NAME)), "CPU")
+    text = core.compile_model(core.read_model(str(tmp_path / OV_LANGUAGE_MODEL_NAME)), "CPU")
     text_request = text.create_infer_request()
     text_input_names = {name for port in text.inputs for name in port.get_names()}
     assert "inputs_embeds" in text_input_names
@@ -273,10 +302,10 @@ def test_streaming_submodel_exports_carry_state(tmp_path, voxtral_model):
 def test_split_audio_matches_streaming_encoder_across_window(tmp_path, voxtral_model):
     model = voxtral_model
     config = model.config.audio_config
-    export_voxtral_realtime_submodels(model, tmp_path)
+    export_from_model(model, tmp_path, task="automatic-speech-recognition")
     core = ov.Core()
     options = {"INFERENCE_PRECISION_HINT": "f32"}
-    legacy = core.compile_model(str(tmp_path / "audio_encoder/openvino_model.xml"), "CPU", options)
+    legacy = core.compile_model(str(tmp_path / OV_AUDIO_ENCODER_MODEL_NAME), "CPU", options)
     conv = core.compile_model(str(tmp_path / "audio_conv/openvino_model.xml"), "CPU", options)
     transformer = core.compile_model(str(tmp_path / "audio_transformer/openvino_model.xml"), "CPU", options)
     adapter = core.compile_model(str(tmp_path / "audio_adapter/openvino_model.xml"), "CPU", options)
@@ -405,14 +434,46 @@ def test_audio_transformer_positions_and_padding(tmp_path, voxtral_model):
         np.testing.assert_allclose(actual[valid_queries], expected[valid_queries], rtol=1e-2, atol=1e-3)
 
 
+def test_streaming_text_decoder_paged_attention_sliding_window(tmp_path, voxtral_model):
+    model = voxtral_model
+    config = model.config.text_config
+    wrapper = VoxtralRealtimeStreamingTextDecoder(
+        model.model.language_model, model.model.time_embedding, model.lm_head
+    ).eval()
+
+    export(
+        wrapper,
+        VoxtralRealtimeStreamingTextDecoderOpenVINOConfig(config),
+        tmp_path / "openvino_model.xml",
+        stateful=True,
+        library_name="transformers",
+    )
+
+    ov_model = ov.Core().read_model(str(tmp_path / "openvino_model.xml"))
+    paged_attention_transformation(ov_model)
+    paged = [node for node in ov_model.get_ops() if node.get_type_name() == "PagedAttentionExtension"]
+
+    assert paged
+    for node in paged:
+        window = node.input_value(10).get_node()
+        while window.get_type_name() in ("Convert", "Squeeze", "Unsqueeze", "Reshape"):
+            window = window.input_value(0).get_node()
+        assert window.get_type_name() == "Constant"
+        assert int(window.get_data().flatten()[0]) == config.sliding_window
+
+
 def test_streaming_text_decoder_crosses_sliding_window(tmp_path, voxtral_model, monkeypatch):
     model = voxtral_model
     config = model.config.text_config
     wrapper = VoxtralRealtimeStreamingTextDecoder(
         model.model.language_model, model.model.time_embedding, model.lm_head
     ).eval()
-    export_voxtral_streaming_text_decoder(
-        model.model.language_model, model.model.time_embedding, model.lm_head, tmp_path
+    export(
+        wrapper,
+        VoxtralRealtimeStreamingTextDecoderOpenVINOConfig(config),
+        tmp_path / "openvino_model.xml",
+        stateful=True,
+        library_name="transformers",
     )
     request = (
         ov.Core()
@@ -495,16 +556,17 @@ def test_streaming_text_decoder_matches_transformers(voxtral_model, delay):
 @pytest.mark.parametrize("stateful", [False, True])
 def test_export_from_model_selects_text_state(tmp_path, voxtral_model, stateful):
     paths = export_from_model(voxtral_model, tmp_path, task="automatic-speech-recognition", stateful=stateful)
-    expected_names = {OV_AUDIO_ENCODER_MODEL_NAME, OV_TEXT_EMBEDDINGS_MODEL_NAME, OV_LANGUAGE_MODEL_NAME}
-    assert set(paths) == expected_names | {
+    expected_names = {
+        OV_AUDIO_ENCODER_MODEL_NAME,
+        OV_TEXT_EMBEDDINGS_MODEL_NAME,
+        OV_LANGUAGE_MODEL_NAME,
         "audio_conv/openvino_model.xml",
         "audio_transformer/openvino_model.xml",
         "audio_adapter/openvino_model.xml",
     }
-    assert {path.name for path in tmp_path.glob("*.xml")} == expected_names
-    assert {path.name for path in tmp_path.glob("*.bin")} == {
-        (tmp_path / name).with_suffix(".bin").name for name in expected_names
-    }
+    assert set(paths) == expected_names
+    assert all((tmp_path / name).is_file() for name in expected_names)
+    assert all((tmp_path / name).with_suffix(".bin").is_file() for name in expected_names)
     core = ov.Core()
     audio = core.read_model(str(tmp_path / OV_AUDIO_ENCODER_MODEL_NAME))
     text = core.read_model(str(tmp_path / OV_LANGUAGE_MODEL_NAME))

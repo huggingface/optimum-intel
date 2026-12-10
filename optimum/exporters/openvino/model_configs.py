@@ -290,7 +290,6 @@ from optimum.utils.input_generators import (
     ASTDummyAudioInputGenerator,
     BartDummyTextInputGenerator,
     BloomDummyPastKeyValuesGenerator,
-    DummyAudioInputGenerator,
     DummyDecoderTextInputGenerator,
     DummyInputGenerator,
     DummyPastKeyValuesGenerator,
@@ -1511,56 +1510,131 @@ class MistralOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
     _MODEL_PATCHER = MistralModelPatcher
 
 
+class VoxtralRealtimeConfigBehavior(str, enum.Enum):
+    AUDIO_ENCODER = "audio_encoder"
+    TEXT_EMBEDDINGS = "text_embeddings"
+    LANGUAGE = "language"
+    AUDIO_CONV = "audio_conv"
+    AUDIO_TRANSFORMER = "audio_transformer"
+    AUDIO_ADAPTER = "audio_adapter"
+
+
 @register_in_tasks_manager(
     "voxtral_realtime",
     "automatic-speech-recognition",
     library_name="transformers",
 )
-class VoxtralRealtimeOpenVINOConfig(MistralOpenVINOConfig):
-    """Top-level Voxtral Realtime export registration."""
+class VoxtralRealtimeOpenVINOConfig(OpenVINOConfig):
+    """Behavior-based export config for Voxtral Realtime components."""
 
+    SUPPORTED_BEHAVIORS = [behavior.value for behavior in VoxtralRealtimeConfigBehavior]
     MIN_TRANSFORMERS_VERSION = "5.2.0"
-    NORMALIZED_CONFIG_CLASS = NormalizedTextConfig.with_args(
-        num_key_value_heads="num_key_value_heads",
-        feature_size="num_mel_bins",
-        allow_new=True,
-    )
-    DUMMY_INPUT_GENERATOR_CLASSES = (DummyAudioInputGenerator,) + MistralOpenVINOConfig.DUMMY_INPUT_GENERATOR_CLASSES
+    NORMALIZED_CONFIG_CLASS = NormalizedConfig
 
-    def __init__(self, config: "PretrainedConfig", **kwargs):
-        audio_config = config.audio_config
-        text_config = config.text_config
-        for field in (
-            "hidden_size",
-            "intermediate_size",
-            "num_hidden_layers",
-            "num_attention_heads",
-            "num_key_value_heads",
-            "max_position_embeddings",
-            "vocab_size",
-            "head_dim",
-            "sliding_window",
-        ):
-            setattr(config, field, getattr(text_config, field))
-        config.num_mel_bins = audio_config.num_mel_bins
-        super().__init__(config=config, **kwargs)
+    def __init__(
+        self,
+        config: "PretrainedConfig",
+        task: str = "automatic-speech-recognition",
+        int_dtype: str = "int64",
+        float_dtype: str = "fp32",
+        behavior: VoxtralRealtimeConfigBehavior = VoxtralRealtimeConfigBehavior.AUDIO_ENCODER,
+        **kwargs,
+    ):
+        super().__init__(config=config, task=task, int_dtype=int_dtype, float_dtype=float_dtype)
+        self._orig_config = config
+        self._behavior = behavior
+
+    @staticmethod
+    def get_model_for_behavior(model, behavior: Union[str, VoxtralRealtimeConfigBehavior]):
+        if isinstance(behavior, str):
+            behavior = VoxtralRealtimeConfigBehavior(behavior)
+
+        from optimum.exporters.openvino.voxtral_realtime import (
+            VoxtralRealtimeStreamingEncoder,
+            VoxtralRealtimeStreamingTextDecoder,
+            _voxtral_audio_parts,
+        )
+
+        if behavior == VoxtralRealtimeConfigBehavior.AUDIO_ENCODER:
+            return VoxtralRealtimeStreamingEncoder(
+                model.model.audio_tower,
+                projector=model.model.multi_modal_projector,
+                downsample_factor=model.config.downsample_factor,
+            )
+        if behavior == VoxtralRealtimeConfigBehavior.TEXT_EMBEDDINGS:
+            embeddings = model.model.language_model.get_input_embeddings()
+            embeddings.config = model.config.text_config
+            return embeddings
+        if behavior == VoxtralRealtimeConfigBehavior.LANGUAGE:
+            return VoxtralRealtimeStreamingTextDecoder(
+                model.model.language_model,
+                model.model.time_embedding,
+                model.lm_head,
+            )
+        if behavior.value.startswith("audio_"):
+            return _voxtral_audio_parts(model)[behavior.value][0]
+        raise ValueError(f"Unsupported Voxtral Realtime behavior: {behavior}")
+
+    def with_behavior(self, behavior: Union[str, VoxtralRealtimeConfigBehavior]):
+        if isinstance(behavior, str):
+            behavior = VoxtralRealtimeConfigBehavior(behavior)
+
+        from optimum.exporters.openvino.voxtral_realtime import (
+            VoxtralRealtimeAudioAdapterOpenVINOConfig,
+            VoxtralRealtimeAudioConvOpenVINOConfig,
+            VoxtralRealtimeAudioTransformerOpenVINOConfig,
+            VoxtralRealtimeStreamingEncoderOpenVINOConfig,
+            VoxtralRealtimeStreamingTextDecoderOpenVINOConfig,
+        )
+
+        audio_config = getattr(self._orig_config, "audio_config", self._orig_config)
+        text_config = getattr(self._orig_config, "text_config", self._orig_config)
+
+        if behavior == VoxtralRealtimeConfigBehavior.AUDIO_ENCODER:
+            config = VoxtralRealtimeStreamingEncoderOpenVINOConfig(audio_config, projected=True)
+            config.export_name = "openvino_audio_encoder_model.xml"
+            config.use_past = False
+            return config
+        if behavior == VoxtralRealtimeConfigBehavior.TEXT_EMBEDDINGS:
+            config = InputEmbedOpenVINOConfig(text_config, task="feature-extraction")
+            config.export_name = "openvino_text_embeddings_model.xml"
+            config.use_past = False
+            return config
+        if behavior == VoxtralRealtimeConfigBehavior.LANGUAGE:
+            config = VoxtralRealtimeStreamingTextDecoderOpenVINOConfig(text_config)
+            config.export_name = "openvino_language_model.xml"
+            config.use_past = True
+            return config
+
+        nested_configs = {
+            VoxtralRealtimeConfigBehavior.AUDIO_CONV: (
+                VoxtralRealtimeAudioConvOpenVINOConfig(audio_config),
+                "audio_conv/openvino_model.xml",
+            ),
+            VoxtralRealtimeConfigBehavior.AUDIO_TRANSFORMER: (
+                VoxtralRealtimeAudioTransformerOpenVINOConfig(audio_config),
+                "audio_transformer/openvino_model.xml",
+            ),
+            VoxtralRealtimeConfigBehavior.AUDIO_ADAPTER: (
+                VoxtralRealtimeAudioAdapterOpenVINOConfig(
+                    audio_config,
+                    getattr(self._orig_config, "downsample_factor", 4),
+                ),
+                "audio_adapter/openvino_model.xml",
+            ),
+        }
+        config, export_name = nested_configs[behavior]
+        config.export_name = export_name
+        config.use_past = behavior == VoxtralRealtimeConfigBehavior.AUDIO_TRANSFORMER
+        return config
 
     @property
     def inputs(self) -> Dict[str, Dict[int, str]]:
-        inputs = super().inputs
-        inputs["input_features"] = {0: "batch_size", 2: "audio_sequence_length"}
-        return inputs
+        return {}
 
-    def generate_dummy_inputs(self, framework: str = "pt", **kwargs):
-        dummy_inputs = super().generate_dummy_inputs(framework=framework, **kwargs)
-        audio_tokens = dummy_inputs["input_features"].shape[-1] // (2 * self._config.downsample_factor)
-        input_ids = dummy_inputs["input_ids"]
-        dummy_inputs["input_ids"] = torch.zeros(
-            input_ids.shape[0], audio_tokens, dtype=input_ids.dtype, device=input_ids.device
-        )
-        if "attention_mask" in dummy_inputs:
-            dummy_inputs["attention_mask"] = torch.ones_like(dummy_inputs["input_ids"])
-        return dummy_inputs
+    @property
+    def outputs(self) -> Dict[str, Dict[int, str]]:
+        return {}
 
 
 @register_in_tasks_manager(

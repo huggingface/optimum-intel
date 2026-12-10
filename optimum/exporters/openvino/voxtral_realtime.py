@@ -171,23 +171,6 @@ class VoxtralRealtimeStreamingEncoderOpenVINOConfig(OpenVINOConfig):
         }
 
 
-def export_voxtral_streaming_encoder(encoder: nn.Module, output: str | Path, device: str = "cpu"):
-    """Export the Voxtral streaming audio encoder component to OpenVINO IR."""
-    from optimum.exporters.openvino.convert import export
-
-    wrapped_encoder = VoxtralRealtimeStreamingEncoder(encoder)
-    config = VoxtralRealtimeStreamingEncoderOpenVINOConfig(encoder.config)
-    return export(
-        wrapped_encoder,
-        config,
-        Path(output) / "openvino_model.xml",
-        device=device,
-        input_shapes={"sequence_length": config.chunk_frames, "past_sequence_length": config.past_frames},
-        stateful=False,
-        library_name="transformers",
-    )
-
-
 class VoxtralRealtimeStreamingTextDecoder(nn.Module):
     """Expose Voxtral's text decoder with combined embeddings and explicit KV state."""
 
@@ -204,12 +187,17 @@ class VoxtralRealtimeStreamingTextDecoder(nn.Module):
         self.config = language_model.config
 
     def forward(self, inputs_embeds, attention_mask, position_ids, num_delay_tokens, past_key_values):
+        from optimum.exporters.openvino.model_patcher import _paged_attention_masks
+
         cache = _dynamic_cache(past_key_values)
+        full_mask, sliding_mask = _paged_attention_masks(
+            attention_mask, inputs_embeds.shape[1], self.config.sliding_window, inputs_embeds.dtype
+        )
 
         t_cond = self.time_embedding(num_delay_tokens.to(dtype=inputs_embeds.dtype))[None, ...]
         result = self.language_model(
             inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
+            attention_mask=sliding_mask if sliding_mask is not None else full_mask,
             position_ids=position_ids,
             past_key_values=cache,
             use_cache=True,
@@ -444,117 +432,3 @@ def _save_voxtral_realtime_assets(model, output):
             copyfile(asset, output / name)
 
 
-def export_voxtral_streaming_text_decoder(
-    language_model: VoxtralRealtimeTextModel,
-    time_embedding: VoxtralRealtimeTimeEmbedding,
-    lm_head: nn.Module,
-    output: str | Path,
-    device: str = "cpu",
-):
-    """Export the Voxtral time-conditioned text decoder component to OpenVINO IR."""
-    from optimum.exporters.openvino.convert import export
-
-    wrapped_decoder = VoxtralRealtimeStreamingTextDecoder(language_model, time_embedding, lm_head)
-    config = VoxtralRealtimeStreamingTextDecoderOpenVINOConfig(language_model.config)
-    return export(
-        wrapped_decoder,
-        config,
-        Path(output) / "openvino_model.xml",
-        device=device,
-        input_shapes={"sequence_length": config.chunk_tokens, "past_sequence_length": config.past_tokens},
-        stateful=True,
-        library_name="transformers",
-    )
-
-
-def export_voxtral_realtime_submodels(model: nn.Module, output: str | Path, device: str = "cpu"):
-    """Export Voxtral audio, text embeddings, and text decoder as separate IRs."""
-    from optimum.exporters.openvino.convert import export
-
-    output_path = Path(output)
-    _save_voxtral_realtime_assets(model, output_path)
-    configs, get_submodels = _get_voxtral_realtime_submodels_fn_and_export_configs(model)
-    submodels = get_submodels(model)
-    audio_config = configs["audio_encoder_model"]
-    audio_result = export(
-        submodels["audio_encoder_model"],
-        audio_config,
-        output_path / "audio_encoder" / "openvino_model.xml",
-        device=device,
-        input_shapes={"sequence_length": audio_config.chunk_frames, "past_sequence_length": audio_config.past_frames},
-        stateful=False,
-        library_name="transformers",
-    )
-    audio_parts = {}
-    for name in ("audio_conv", "audio_transformer", "audio_adapter"):
-        audio_parts[name] = export(
-            submodels[name],
-            configs[name],
-            output_path / name / "openvino_model.xml",
-            device=device,
-            stateful=name == "audio_transformer",
-            library_name="transformers",
-        )
-    embedding_result = export(
-        submodels["text_embeddings_model"],
-        configs["text_embeddings_model"],
-        output_path / "text_embeddings" / "openvino_model.xml",
-        device=device,
-        stateful=False,
-        library_name="transformers",
-    )
-    text_result = export_voxtral_streaming_text_decoder(
-        model.model.language_model,
-        model.model.time_embedding,
-        model.lm_head,
-        output_path / "text_decoder",
-        device=device,
-    )
-    return {
-        "audio_encoder": audio_result,
-        **audio_parts,
-        "text_embeddings_model": embedding_result,
-        "text_decoder": text_result,
-    }
-
-
-def _get_voxtral_realtime_submodels_fn_and_export_configs(
-    model: nn.Module,
-    library_name: str = "transformers",
-    task: str | None = None,
-    preprocessors: list[Any] | None = None,
-    custom_export_configs: dict[str, OpenVINOConfig] | None = None,
-    fn_get_submodels=None,
-):
-    from optimum.exporters.openvino.model_configs import InputEmbedOpenVINOConfig
-
-    audio_encoder = VoxtralRealtimeStreamingEncoder(
-        model.model.audio_tower,
-        projector=model.model.multi_modal_projector,
-        downsample_factor=model.config.downsample_factor,
-    )
-    text_decoder = VoxtralRealtimeStreamingTextDecoder(
-        model.model.language_model, model.model.time_embedding, model.lm_head
-    )
-    text_embeddings = model.model.language_model.get_input_embeddings()
-    text_embeddings.config = model.config.text_config
-    configs = {
-        "audio_encoder_model": VoxtralRealtimeStreamingEncoderOpenVINOConfig(
-            model.model.audio_tower.config,
-            projected=True,
-        ),
-        "text_embeddings_model": InputEmbedOpenVINOConfig(model.config.text_config, task="feature-extraction"),
-        "language_model": VoxtralRealtimeStreamingTextDecoderOpenVINOConfig(model.model.language_model.config),
-    }
-    audio_parts = _voxtral_audio_parts(model)
-    configs.update({name: config for name, (_, config) in audio_parts.items()})
-
-    def get_submodels(_model):
-        return {
-            "audio_encoder_model": audio_encoder,
-            "text_embeddings_model": text_embeddings,
-            "language_model": text_decoder,
-            **{name: part for name, (part, _) in audio_parts.items()},
-        }
-
-    return configs, get_submodels
