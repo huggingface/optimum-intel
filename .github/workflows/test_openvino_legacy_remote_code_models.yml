@@ -66,4 +66,5 @@ jobs:
       - if: ${{ matrix.test-pattern == '*seq2seq*' }}
         name: Legacy remote-code models GenAI validation
         run: |
+          uv pip install "transformers==4.51.0"
           pytest tests/openvino/test_genai.py -k "VLMPipeline and phi4mm" --durations=0
