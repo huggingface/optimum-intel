@@ -19,6 +19,7 @@ from ..utils.import_utils import (
     _openvino_version,
     is_diffusers_available,
     is_nncf_available,
+    is_nncf_version,
     is_openvino_version,
     is_sentence_transformers_available,
 )
@@ -55,6 +56,13 @@ from .configuration import (
 
 
 if is_nncf_available():
+    import nncf
+
+    if is_nncf_version("<", "2.19"):
+        logger.warning(
+            "NNCF version 2.19 or higher is required to use NNCF-based quantization. "
+            f"Please upgrade your NNCF installation. The current version of NNCF is {nncf.__version__}."
+        )
     from .quantization import OVCalibrationDataset, OVQuantizer
 
 

@@ -44,6 +44,7 @@ from ..utils.import_utils import (
     _nncf_version,
     is_datasets_available,
     is_diffusers_available,
+    is_nncf_version,
     is_pillow_available,
     is_sentence_transformers_available,
 )
@@ -153,7 +154,7 @@ class InferRequestWrapper:
 
     def collect_inputs(self, inputs):
         if self.stateful:
-            if isinstance(inputs, dict):
+            if isinstance(inputs, dict) and is_nncf_version(">=", "2.20"):
                 from nncf.definitions import NNCF_DATASET_RESET_STATE_KEY
 
                 # To reflect the state resetting during NNCF calibration, we add a special key to the input dict

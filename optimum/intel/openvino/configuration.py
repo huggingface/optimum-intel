@@ -27,7 +27,10 @@ from transformers.utils.quantization_config import QuantizationConfigMixin
 
 from optimum.configuration_utils import BaseConfig
 
-from ..utils.import_utils import is_nncf_available
+from ..utils.import_utils import (
+    is_nncf_available,
+    is_nncf_version,
+)
 from .utils import (
     PREDEFINED_CAUSAL_LANGUAGE_DATASETS,
     PREDEFINED_LANGUAGE_DATASETS,
@@ -1040,6 +1043,9 @@ def _get_compression_mode(
     mode = dtype or f"int{bits}"
     if mode.startswith("int"):
         mode += "_sym" if sym else "_asym"
+    # Codebook is not supported by scopedconfig.
+    if mode == "cb4" and is_nncf_version("<=", "2.19"):
+        mode = "cb4_f8e4m3"
     if mode == "mxfp8":
         mode = "mxfp8_e4m3"
     return nncf.CompressWeightsMode(mode)

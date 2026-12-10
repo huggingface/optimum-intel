@@ -92,6 +92,7 @@ from optimum.intel.openvino.quantization import InferRequestWrapper, OVCalibrati
 from optimum.exporters.openvino import main_export
 from optimum.intel.utils.import_utils import (
     is_diffusers_version,
+    is_nncf_version,
     is_openvino_version,
     is_qwen_tts_available,
     is_transformers_version,
@@ -1268,6 +1269,7 @@ class OVWeightCompressionTest(unittest.TestCase):
             OVLTX2Pipeline,
             "ltx2.3",
             8,
+            # A per-channel config: the tuned group-wise one registered for the model does not compress the tiny model
             {
                 "quantization_configs": {
                     "transformer": {"bits": 8, "sym": False, "weight_only": True},
@@ -2838,7 +2840,7 @@ class InferRequestWrapperTest(unittest.TestCase):
         data_id_per_key = defaultdict(set)
 
         # Check that reset state flag is present and correctly set in collected inputs
-        if stateful:
+        if stateful and is_nncf_version(">", "2.19"):
             from nncf.definitions import NNCF_DATASET_RESET_STATE_KEY
 
             # All inputs should have reset state key
