@@ -671,6 +671,7 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
         "speaker_encoder": 0,
         "codec_encoder": 0,
         "codec_decoder": 0,
+        "codec_decoder_stateful": 0,
     },
     "clip": {"model": 130},
     "mamba": {"model": 324 if is_transformers_version("==", "5.0") else 322},

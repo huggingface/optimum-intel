@@ -1029,6 +1029,7 @@ class OVCLIExportTestCase(unittest.TestCase):
                     "speaker_encoder": {},
                     "codec_encoder": {},
                     "codec_decoder": {},
+                    "codec_decoder_stateful": {},
                 },
             )
         )
