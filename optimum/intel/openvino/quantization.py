@@ -1561,7 +1561,7 @@ class OVQuantizer(OptimumQuantizer):
         self.model._set_ov_config_parameters()
         if save_directory is not None:
             if immediate_save:
-                self.model._openvino_config.save_pretrained(save_directory)
+                self.model._save_openvino_config(save_directory)
             else:
                 save_directory = Path(save_directory)
                 save_directory.mkdir(parents=True, exist_ok=True)

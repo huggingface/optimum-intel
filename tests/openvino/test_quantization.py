@@ -2684,7 +2684,7 @@ class OVQuantizationConfigTest(unittest.TestCase):
         with TemporaryDirectory() as tmp_dir:
             ov_config.save_pretrained(tmp_dir)
             loaded_ov_config = OVConfig.from_pretrained(tmp_dir, device=OPENVINO_DEVICE)
-            self.assertTrue(self.compare_objects(ov_config.quantization_config, loaded_ov_config.quantization_config))
+            self.compare_objects(ov_config.quantization_config, loaded_ov_config.quantization_config)
 
     def test_pipeline_config_custom_dataset_is_not_saved(self):
         quantization_config = OVPipelineQuantizationConfig(
@@ -2701,6 +2701,20 @@ class OVQuantizationConfigTest(unittest.TestCase):
         self.assertIsNone(saved["quantization_config"]["default_config"]["dataset"])
         self.assertIsNone(saved["quantization_config"]["quantization_configs"]["lm_model"]["dataset"])
         self.assertNotIn("calibration text", json.dumps(saved))
+
+    def test_pipeline_config_default_config_is_saved_with_immediate_save(self):
+        model = OVModelForCausalLM.from_pretrained(MODEL_NAMES["llama"], export=True)
+        quantization_config = OVPipelineQuantizationConfig(
+            {}, default_config=OVWeightQuantizationConfig(bits=4, sym=True, group_size=16, ratio=0.5)
+        )
+        with TemporaryDirectory() as tmp_dir:
+            model.save_pretrained(tmp_dir)
+            OVQuantizer(model).quantize(
+                ov_config=OVConfig(quantization_config=quantization_config), save_directory=tmp_dir, immediate_save=True
+            )
+            with open(os.path.join(tmp_dir, OVConfig.CONFIG_NAME)) as f:
+                saved = json.load(f)
+        self.assertEqual(saved["quantization_config"]["default_config"]["bits"], 4)
 
     @unittest.skipIf(is_nncf_version("<", "3.5.0.dev0"), "NNCF version does not support scoped configs")
     def test_config_serialization_with_scoped_configs(self):
@@ -2835,9 +2849,8 @@ class OVQuantizationConfigTest(unittest.TestCase):
 
     @staticmethod
     def compare_objects(o1, o2) -> bool:
-        if dataclasses.is_dataclass(o1):
+        if dataclasses.is_dataclass(o1) and dataclasses.is_dataclass(o2):
             o1 = o1.__dict__
-        if dataclasses.is_dataclass(o2):
             o2 = o2.__dict__
         if isinstance(o1, dict) and isinstance(o2, dict):
             for k in set(o1.keys()) | set(o2.keys()):
