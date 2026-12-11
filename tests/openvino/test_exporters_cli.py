@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import argparse
 import json
 import shutil
 import subprocess
@@ -43,6 +44,7 @@ from utils_tests import (
     is_model_type_transformers_compatible,
 )
 
+from optimum.commands.export.openvino import parse_args_openvino, prepare_wc_config
 from optimum.exporters.openvino.__main__ import main_export
 from optimum.exporters.openvino.utils import COMPLEX_CHAT_TEMPLATES
 from optimum.intel import (  # noqa
@@ -1701,6 +1703,20 @@ class OVCLIExportTestCase(unittest.TestCase):
                 ignored_scope,
                 f"Ignored scope {ignored_scope} does not match expected {expected_ignored_scope}",
             )
+
+    def test_weight_compression_cli_ratio(self):
+        parser = argparse.ArgumentParser()
+        parse_args_openvino(parser)
+        defaults = {"ratio": 0.8, "group_size_fallback": None}
+        for weight_format, extra_args, expected in (
+            ("int4", ["--ratio", "0"], 0.0),
+            ("int4", [], defaults["ratio"]),
+            ("int4", ["--ratio", "0.25"], 0.25),
+            ("int8", [], 1.0),
+        ):
+            with self.subTest(weight_format=weight_format, extra_args=extra_args):
+                args = parser.parse_args(["-m", "local-model", "--weight-format", weight_format, *extra_args, "out"])
+                self.assertEqual(prepare_wc_config(args, defaults)["ratio"], expected)
 
     def test_exporters_cli_help(self):
         subprocess.run(
