@@ -64,7 +64,8 @@ def parse_args_openvino(parser: "ArgumentParser"):
             "you have read the code, as it will execute on your local machine arbitrary code present in the model repository."
         ),
     )
-    optional_group.add_argument(
+    precision_group = optional_group.add_mutually_exclusive_group()
+    precision_group.add_argument(
         "--weight-format",
         type=str,
         choices=["fp32", "fp16", "mxfp8", "int8", "int4", "mxfp4", "nf4", "cb4", "int3", "int2"],
@@ -74,7 +75,7 @@ def parse_args_openvino(parser: "ArgumentParser"):
             "Option 'mxfp8' uses the MX-compliant FP8 format, where E4M3 values share an E8M0 scale within groups of 32 elements."
         ),
     )
-    optional_group.add_argument(
+    precision_group.add_argument(
         "--quant-mode",
         type=str,
         choices=["int8", "f8e4m3", "f8e5m2", "cb4_f8e4m3", "int4_f8e4m3", "int4_f8e5m2"],
@@ -390,10 +391,6 @@ class OVExportCommand(BaseOptimumCLICommand):
         else:
             if not is_nncf_available():
                 raise ImportError("Applying quantization requires nncf, please install it with `pip install nncf`")
-            if self.args.weight_format is not None and self.args.quant_mode is not None:
-                raise ValueError(
-                    "Both --weight-format and --quant-mode arguments are provided. Please provide only one of them."
-                )
 
             default_quantization_config = get_default_quantization_config(
                 self.args.model, self.args.weight_format, self.args.quant_mode
