@@ -219,6 +219,7 @@ HUB_MODEL_NAMES = {
     "qwen3_5_moe_mtp_legacy_weights": "optimum-intel-internal-testing/tiny-random-qwen3.5-moe-mtp-legacy",
     "qwen3_5_moe_dflash": "optimum-intel-internal-testing/tiny-random-qwen3.5-moe-dflash",
     "qwen3_asr": "optimum-intel-internal-testing/tiny-random-qwen3-asr",
+    "voxtral_realtime": "optimum-intel-internal-testing/tiny-random-voxtral-realtime",
     "qwen3_dflash": "optimum-intel-internal-testing/tiny-random-qwen3-dflash",
     "qwen3_deepspec_dflash": "optimum-intel-internal-testing/tiny-random-qwen3-deepspec-dflash",
     "qwen3_dflash2": "optimum-intel-internal-testing/tiny-random-qwen3-dflash2",
@@ -736,6 +737,10 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
         "vision_embeddings_model": 3,
     },
     "ouro": {"model": 34},
+    "voxtral_realtime": {
+        "openvino_text_embeddings_model.xml": 1,
+        "openvino_language_model.xml": 30,
+    },
     "qwen3_asr": {
         "audio_encoder": 36,
         "text_embeddings": 2,

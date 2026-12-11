@@ -62,6 +62,7 @@ from .utils import (
     OV_ENCODER_NAME,
     OV_LANGUAGE_MODEL_NAME,
     OV_TEXT_EMBEDDINGS_MODEL_NAME,
+    OV_XML_FILE_NAME,
     TemporaryDirectory,
     classproperty,
 )
@@ -1521,6 +1522,12 @@ class OVModelForSpeechSeq2Seq(OVModelForSeq2SeqLM):
 
             config.is_encoder_decoder = True
             return _OVModelForFunAsr._from_pretrained(model_id, config, **kwargs)
+        if getattr(config, "model_type", None) == "voxtral_realtime":
+            if not _OVModelForVoxtralRealtime._is_split_export(model_id, **kwargs):
+                raise ValueError(
+                    "Voxtral Realtime exports require text embeddings and a language model."
+                )
+            return _OVModelForVoxtralRealtime._from_pretrained(model_id, config, **kwargs)
         if getattr(config, "model_type", None) == "qwen3_asr":
             if not _OVModelForQwen3ASR._is_split_export(model_id, **kwargs):
                 logger.warning(
@@ -1798,6 +1805,154 @@ class _OVModelForQwen3ASR(OVModelForSpeechSeq2Seq):
             cache_dir=cache_dir,
             filename=cls._all_ov_model_paths["language_model"],
             subfolder=subfolder,
+            local_files_only=local_files_only,
+            _raise_exceptions_for_missing_entries=False,
+        )
+        return language_model_path is not None and Path(language_model_path).is_file()
+
+    @classmethod
+    def _from_pretrained(
+        cls,
+        model_id: Union[str, Path],
+        config: PretrainedConfig,
+        **kwargs,
+    ):
+        return super(OVModelForSpeechSeq2Seq, cls)._from_pretrained(model_id, config, **kwargs)
+
+
+class _OVModelForVoxtralRealtime(OVModelForSpeechSeq2Seq):
+    _split_audio_model_names = ("audio_conv", "audio_transformer", "audio_adapter")
+
+    @classproperty
+    def _all_ov_model_paths(cls) -> Dict[str, str]:
+        return {
+            "text_embeddings": OV_TEXT_EMBEDDINGS_MODEL_NAME,
+            "language_model": OV_LANGUAGE_MODEL_NAME,
+            **{name: f"{name}/{OV_XML_FILE_NAME}" for name in cls._split_audio_model_names},
+        }
+
+    def __init__(
+        self,
+        text_embeddings: openvino.Model,
+        language_model: openvino.Model,
+        audio_conv: openvino.Model,
+        audio_transformer: openvino.Model,
+        audio_adapter: openvino.Model,
+        config: PretrainedConfig = None,
+        device: str = "CPU",
+        dynamic_shapes: bool = True,
+        ov_config: Optional[Dict[str, str]] = None,
+        model_save_dir: Optional[Union[str, Path, TemporaryDirectory]] = None,
+        quantization_config: Union[OVWeightQuantizationConfig, Dict] = None,
+        **kwargs,
+    ):
+        config.is_encoder_decoder = False
+        self.config = config
+        self.name_or_path = getattr(config, "name_or_path", None)
+        self.model_save_dir = model_save_dir
+        self._compile_only = kwargs.get("compile_only", False)
+        self._device = device.upper()
+        self.is_dynamic = dynamic_shapes
+        self.ov_config = {} if ov_config is None else {**ov_config}
+        self.preprocessors = kwargs.get("preprocessors", [])
+        self.generation_config = kwargs.get("generation_config") or GenerationConfig.from_model_config(config)
+        self._openvino_config = None
+        if quantization_config:
+            self._openvino_config = OVConfig(quantization_config=quantization_config)
+        self._set_ov_config_parameters()
+
+        enable_compilation = kwargs.get("compile", True)
+        if self._compile_only and not enable_compilation:
+            raise ValueError("`compile_only=True` requires `compile=True`.")
+
+        for name, component_model in (
+            ("audio_conv", audio_conv),
+            ("audio_transformer", audio_transformer),
+            ("audio_adapter", audio_adapter),
+        ):
+            component = OVModelPart(component_model, self, ov_config=self.ov_config, model_name=name)
+            setattr(self, name, component)
+        self.language_model = OVModelWithEmbedForCausalLM(
+            language_model,
+            text_embeddings,
+            config=config.text_config,
+            device=device,
+            dynamic_shapes=dynamic_shapes,
+            ov_config=self.ov_config,
+            model_save_dir=model_save_dir,
+            quantization_config=quantization_config,
+            compile=self._compile_only,
+            compile_only=self._compile_only,
+        )
+        self.encoder = self.audio_transformer
+        self.decoder = self.language_model
+        self.decoder_with_past = None
+        self.use_cache = True
+        self.main_input_name = "input_ids"
+
+        if enable_compilation and not self._compile_only:
+            self.compile()
+
+    @property
+    def _component_names(self) -> List[str]:
+        return ["language_model", *self._split_audio_model_names]
+
+    @property
+    def _ov_model_names(self) -> List[str]:
+        return ["text_embeddings", "language_model", *self._split_audio_model_names]
+
+    @property
+    def ov_models(self) -> Dict[str, Union[openvino.Model, CompiledModel]]:
+        return {
+            "text_embeddings": self.language_model.text_emb_model,
+            "language_model": self.language_model.model,
+            **{name: getattr(self, name).model for name in self._split_audio_model_names},
+        }
+
+    @property
+    def dtype(self) -> Optional[torch.dtype]:
+        return self.encoder.dtype or self.language_model.dtype
+
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        past_key_values=None,
+        position_ids=None,
+        inputs_embeds=None,
+        cache_position=None,
+        **kwargs,
+    ):
+        return self.language_model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            cache_position=cache_position,
+            **kwargs,
+        )
+
+    @classmethod
+    def _is_split_export(
+        cls,
+        model_id: Union[str, Path],
+        token: Optional[Union[bool, str]] = None,
+        revision: Optional[str] = None,
+        force_download: bool = False,
+        cache_dir: str = HUGGINGFACE_HUB_CACHE,
+        subfolder: str = "",
+        local_files_only: bool = False,
+        **kwargs,
+    ) -> bool:
+        language_model_path = cached_file(
+            path_or_repo_id=model_id,
+            token=token,
+            revision=revision,
+            force_download=force_download,
+            cache_dir=cache_dir,
+            filename=str(Path(subfolder) / cls._all_ov_model_paths["language_model"]),
+            subfolder="",
             local_files_only=local_files_only,
             _raise_exceptions_for_missing_entries=False,
         )

@@ -945,7 +945,17 @@ def export_from_model(
 
         save_preprocessors(preprocessors, model.config, output, trust_remote_code)
 
-        files_subpaths = ["openvino_" + model_name + ".xml" for model_name in models_and_export_configs.keys()]
+        if {"audio_transformer", "text_embeddings", "language", "audio_conv"}.issubset(
+            set(getattr(export_config, "SUPPORTED_BEHAVIORS", []))
+        ):
+            from optimum.exporters.openvino.voxtral_realtime import _save_voxtral_realtime_assets
+
+            _save_voxtral_realtime_assets(model, output)
+
+        files_subpaths = [
+            getattr(sub_export_config, "export_name", "openvino_" + model_name + ".xml")
+            for model_name, (_, sub_export_config) in models_and_export_configs.items()
+        ]
 
     else:
         # save the subcomponent configuration

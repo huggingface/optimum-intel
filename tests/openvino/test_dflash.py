@@ -47,12 +47,30 @@ from optimum.exporters.openvino.model_patcher import (
     DSparkVanillaMarkovHeadForExport,
     Qwen3DFlash2ForCausalLM,
     Qwen3DSparkForCausalLM,
+    _dflash_attention_masks,
     _dflash_block_tap_masks,
 )
 from optimum.intel.openvino import OVAssistantForCausalLM, OVConfig, OVModelForVisualCausalLM
 from optimum.intel.openvino.utils import TemporaryDirectory
 from optimum.intel.utils.import_utils import is_transformers_version
 from optimum.utils.input_generators import DummyTextInputGenerator
+
+
+def test_dflash_mask_retains_block_attention():
+    full, sliding = _dflash_attention_masks(
+        torch.tensor([[0, 1, 1, 1, 1]]),
+        torch.tensor([[0, 1, 1]]),
+        sliding_window=2,
+        dtype=torch.float32,
+    )
+    expected_full = torch.tensor(
+        [[False, True, True, False, False], [False, True, True, True, True], [False, True, True, True, True]]
+    )
+    expected_sliding = torch.tensor(
+        [[False, True, True, False, False], [False, False, True, True, True], [False, False, False, True, True]]
+    )
+    torch.testing.assert_close(full[0, 0] == 0, expected_full)
+    torch.testing.assert_close(sliding[0, 0] == 0, expected_sliding)
 
 
 def _per_row_inputs(config, context_length, block_length, committed_length):

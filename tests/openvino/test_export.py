@@ -143,6 +143,7 @@ class ExportModelTest(unittest.TestCase):
         "lfm3_omni": OVModelForVisualCausalLM,
         "minicpm5_moe": OVModelForCausalLM,
         "qwen3_asr": OVModelForSpeechSeq2Seq,
+        "voxtral_realtime": OVModelForSpeechSeq2Seq,
         "fun_asr": OVModelForSpeechSeq2Seq,
         "sense_voice": OVModelForSpeechSeq2Seq,
         "mamba": OVModelForCausalLM,
@@ -244,6 +245,12 @@ class ExportModelTest(unittest.TestCase):
             model = MODEL_TYPE_TO_CLS_MAPPING[model_type].auto_model_class.from_pretrained(
                 model_name, **loading_kwargs
             )
+        elif model_type == "voxtral_realtime":
+            from transformers.models.voxtral_realtime.modeling_voxtral_realtime import (
+                VoxtralRealtimeForConditionalGeneration,
+            )
+
+            model = VoxtralRealtimeForConditionalGeneration.from_pretrained(model_name, **loading_kwargs)
         elif model_type == "qwen3_asr":
             from qwen_asr.core.transformers_backend.modeling_qwen3_asr import Qwen3ASRForConditionalGeneration
 

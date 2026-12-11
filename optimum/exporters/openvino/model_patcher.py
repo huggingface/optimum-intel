@@ -10154,43 +10154,72 @@ class LlamaEagle3ForCausalLM(LlamaPreTrainedModel, GenerationMixin):
         )
 
 
+def _build_attention_masks(
+    masked: torch.Tensor, sliding_window: Optional[int], dtype: torch.dtype
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Build additive [batch, 1, query_len, kv_len] masks from a boolean mask."""
+    _, query_len, kv_len = masked.shape
+    device = masked.device
+    min_value = torch.tensor(torch.finfo(dtype).min, dtype=dtype, device=device)
+    zero = torch.tensor(0.0, dtype=dtype, device=device)
+    full_mask = torch.where(masked[:, None, :, :], min_value, zero)
+    if sliding_window is None:
+        return full_mask, None
+
+    key_positions = torch.arange(kv_len, device=device)
+    query_positions = torch.arange(kv_len - query_len, kv_len, device=device)
+    outside_window = (query_positions[:, None] - key_positions[None, :]) >= sliding_window
+    window_mask = torch.where(outside_window[None, None, :, :], min_value, zero)
+    return full_mask, torch.where(masked[:, None, :, :], min_value, window_mask)
+
+
+def _paged_attention_masks(
+    attention_mask: torch.Tensor,
+    query_length: int,
+    sliding_window: Optional[int],
+    dtype: torch.dtype,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Build causal additive masks for regular paged attention."""
+    _, kv_len = attention_mask.shape
+    past_len = kv_len - query_length
+    device = attention_mask.device
+    key_positions = torch.arange(kv_len, device=device)
+    query_positions = torch.arange(past_len, kv_len, device=device)
+    future = key_positions[None, :] > query_positions[:, None]
+    padding = attention_mask[:, None, :] == 0
+    masked = future[None, :, :] | padding
+    return _build_attention_masks(masked, sliding_window, dtype)
+
+
 def _dflash_attention_masks(
     attention_mask: torch.Tensor,
     token_type_ids: torch.Tensor,
     sliding_window: Optional[int],
     dtype: torch.dtype,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Additive [batch, 1, query_len, kv_len] masks for the full and the sliding-window layers.
+    """Additive [batch, 1, query_len, kv_len] masks for the full and sliding-window layers.
 
     Queries are the new rows [context; block] and keys are [past; context; block]. Attention is causal,
     except that block rows (token_type_ids == 1) also see the later block rows, which makes the block
     bidirectional. These are the PagedAttentionExtension token_type_ids semantics: SDPAToPagedAttention
-    forwards token_type_ids because the masks depend on it, and it recognizes the sliding mask form
+    forwards token_type_ids because the masks depend on it, and recognizes the sliding mask form
     Select(.., Select(Unsqueeze(Unsqueeze(distance >= window)))) as the PagedAttentionExtension sliding_window.
     """
     batch_size, kv_len = attention_mask.shape
     query_len = token_type_ids.shape[1]
     past_len = kv_len - query_len
     device = attention_mask.device
-    min_value = torch.tensor(torch.finfo(dtype).min, dtype=dtype, device=device)
-    zero = torch.tensor(0.0, dtype=dtype, device=device)
 
     key_positions = torch.arange(kv_len, device=device)
     query_positions = torch.arange(past_len, kv_len, device=device)
-    # cached keys are committed context, never block rows
+    future = key_positions[None, :] > query_positions[:, None]
+    padding = attention_mask[:, None, :] == 0
+    # Cached keys are committed context, never block rows.
     past_token_types = torch.zeros((batch_size, past_len), dtype=token_type_ids.dtype, device=device)
     key_token_types = torch.cat([past_token_types, token_type_ids], dim=1)
     bidirectional = (token_type_ids[:, :, None] == 1) & (key_token_types[:, None, :] == 1)
-    future = key_positions[None, :] > query_positions[:, None]
-    padding = attention_mask[:, None, :] == 0
-    masked = ((future[None, :, :] & ~bidirectional) | padding)[:, None, :, :]
-
-    full_mask = torch.where(masked, min_value, zero)
-    if sliding_window is None:
-        return full_mask, None
-    outside_window = (query_positions[:, None] - key_positions[None, :]) >= sliding_window
-    window_mask = torch.where(outside_window.unsqueeze(0).unsqueeze(0), min_value, zero)
-    return full_mask, torch.where(masked, min_value, window_mask)
+    masked = (future[None, :, :] & ~bidirectional) | padding
+    return _build_attention_masks(masked, sliding_window, dtype)
 
 
 def _dflash_block_tap_masks(
