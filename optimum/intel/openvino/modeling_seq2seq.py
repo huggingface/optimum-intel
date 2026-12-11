@@ -49,7 +49,6 @@ from ..utils import is_transformers_version
 from .configuration import OVQuantizationConfigBase, OVWeightQuantizationConfig
 from .modeling_base import OVBaseModel, OVModelPart
 from .modeling_visual_language import (
-    OVAudioEncoder,
     OVModelWithEmbedForCausalLM,
     OVQwen3AudioEncoder,
 )
@@ -63,6 +62,7 @@ from .utils import (
     OV_ENCODER_NAME,
     OV_LANGUAGE_MODEL_NAME,
     OV_TEXT_EMBEDDINGS_MODEL_NAME,
+    OV_XML_FILE_NAME,
     TemporaryDirectory,
     classproperty,
 )
@@ -1525,7 +1525,7 @@ class OVModelForSpeechSeq2Seq(OVModelForSeq2SeqLM):
         if getattr(config, "model_type", None) == "voxtral_realtime":
             if not _OVModelForVoxtralRealtime._is_split_export(model_id, **kwargs):
                 raise ValueError(
-                    "Voxtral Realtime exports require the split audio_encoder, text_embeddings, and text_decoder components."
+                    "Voxtral Realtime exports require text embeddings and a language model."
                 )
             return _OVModelForVoxtralRealtime._from_pretrained(model_id, config, **kwargs)
         if getattr(config, "model_type", None) == "qwen3_asr":
@@ -1821,19 +1821,23 @@ class _OVModelForQwen3ASR(OVModelForSpeechSeq2Seq):
 
 
 class _OVModelForVoxtralRealtime(OVModelForSpeechSeq2Seq):
+    _split_audio_model_names = ("audio_conv", "audio_transformer", "audio_adapter")
+
     @classproperty
     def _all_ov_model_paths(cls) -> Dict[str, str]:
         return {
-            "audio_encoder": OV_AUDIO_ENCODER_MODEL_NAME,
             "text_embeddings": OV_TEXT_EMBEDDINGS_MODEL_NAME,
             "language_model": OV_LANGUAGE_MODEL_NAME,
+            **{name: f"{name}/{OV_XML_FILE_NAME}" for name in cls._split_audio_model_names},
         }
 
     def __init__(
         self,
-        audio_encoder: openvino.Model,
         text_embeddings: openvino.Model,
         language_model: openvino.Model,
+        audio_conv: openvino.Model,
+        audio_transformer: openvino.Model,
+        audio_adapter: openvino.Model,
         config: PretrainedConfig = None,
         device: str = "CPU",
         dynamic_shapes: bool = True,
@@ -1861,12 +1865,13 @@ class _OVModelForVoxtralRealtime(OVModelForSpeechSeq2Seq):
         if self._compile_only and not enable_compilation:
             raise ValueError("`compile_only=True` requires `compile=True`.")
 
-        self.audio_encoder = OVAudioEncoder(
-            audio_encoder,
-            self,
-            ov_config=self.ov_config,
-            model_name="audio_encoder",
-        )
+        for name, component_model in (
+            ("audio_conv", audio_conv),
+            ("audio_transformer", audio_transformer),
+            ("audio_adapter", audio_adapter),
+        ):
+            component = OVModelPart(component_model, self, ov_config=self.ov_config, model_name=name)
+            setattr(self, name, component)
         self.language_model = OVModelWithEmbedForCausalLM(
             language_model,
             text_embeddings,
@@ -1879,7 +1884,7 @@ class _OVModelForVoxtralRealtime(OVModelForSpeechSeq2Seq):
             compile=self._compile_only,
             compile_only=self._compile_only,
         )
-        self.encoder = self.audio_encoder
+        self.encoder = self.audio_transformer
         self.decoder = self.language_model
         self.decoder_with_past = None
         self.use_cache = True
@@ -1890,23 +1895,23 @@ class _OVModelForVoxtralRealtime(OVModelForSpeechSeq2Seq):
 
     @property
     def _component_names(self) -> List[str]:
-        return ["audio_encoder", "language_model"]
+        return ["language_model", *self._split_audio_model_names]
 
     @property
     def _ov_model_names(self) -> List[str]:
-        return ["audio_encoder", "text_embeddings", "language_model"]
+        return ["text_embeddings", "language_model", *self._split_audio_model_names]
 
     @property
     def ov_models(self) -> Dict[str, Union[openvino.Model, CompiledModel]]:
         return {
-            "audio_encoder": self.audio_encoder.model,
             "text_embeddings": self.language_model.text_emb_model,
             "language_model": self.language_model.model,
+            **{name: getattr(self, name).model for name in self._split_audio_model_names},
         }
 
     @property
     def dtype(self) -> Optional[torch.dtype]:
-        return self.audio_encoder.dtype or self.language_model.dtype
+        return self.encoder.dtype or self.language_model.dtype
 
     def forward(
         self,

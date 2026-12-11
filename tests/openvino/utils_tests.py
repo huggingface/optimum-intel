@@ -814,7 +814,6 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
     },
     "ouro": {"model": 34},
     "voxtral_realtime": {
-        "openvino_audio_encoder_model.xml": 18,
         "openvino_text_embeddings_model.xml": 1,
         "openvino_language_model.xml": 30,
     },

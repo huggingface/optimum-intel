@@ -1511,7 +1511,6 @@ class MistralOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
 
 
 class VoxtralRealtimeConfigBehavior(str, enum.Enum):
-    AUDIO_ENCODER = "audio_encoder"
     TEXT_EMBEDDINGS = "text_embeddings"
     LANGUAGE = "language"
     AUDIO_CONV = "audio_conv"
@@ -1537,7 +1536,7 @@ class VoxtralRealtimeOpenVINOConfig(OpenVINOConfig):
         task: str = "automatic-speech-recognition",
         int_dtype: str = "int64",
         float_dtype: str = "fp32",
-        behavior: VoxtralRealtimeConfigBehavior = VoxtralRealtimeConfigBehavior.AUDIO_ENCODER,
+        behavior: VoxtralRealtimeConfigBehavior = VoxtralRealtimeConfigBehavior.AUDIO_CONV,
         **kwargs,
     ):
         super().__init__(config=config, task=task, int_dtype=int_dtype, float_dtype=float_dtype)
@@ -1550,17 +1549,10 @@ class VoxtralRealtimeOpenVINOConfig(OpenVINOConfig):
             behavior = VoxtralRealtimeConfigBehavior(behavior)
 
         from optimum.exporters.openvino.voxtral_realtime import (
-            VoxtralRealtimeStreamingEncoder,
             VoxtralRealtimeStreamingTextDecoder,
             _voxtral_audio_parts,
         )
 
-        if behavior == VoxtralRealtimeConfigBehavior.AUDIO_ENCODER:
-            return VoxtralRealtimeStreamingEncoder(
-                model.model.audio_tower,
-                projector=model.model.multi_modal_projector,
-                downsample_factor=model.config.downsample_factor,
-            )
         if behavior == VoxtralRealtimeConfigBehavior.TEXT_EMBEDDINGS:
             embeddings = model.model.language_model.get_input_embeddings()
             embeddings.config = model.config.text_config
@@ -1583,18 +1575,12 @@ class VoxtralRealtimeOpenVINOConfig(OpenVINOConfig):
             VoxtralRealtimeAudioAdapterOpenVINOConfig,
             VoxtralRealtimeAudioConvOpenVINOConfig,
             VoxtralRealtimeAudioTransformerOpenVINOConfig,
-            VoxtralRealtimeStreamingEncoderOpenVINOConfig,
             VoxtralRealtimeStreamingTextDecoderOpenVINOConfig,
         )
 
         audio_config = getattr(self._orig_config, "audio_config", self._orig_config)
         text_config = getattr(self._orig_config, "text_config", self._orig_config)
 
-        if behavior == VoxtralRealtimeConfigBehavior.AUDIO_ENCODER:
-            config = VoxtralRealtimeStreamingEncoderOpenVINOConfig(audio_config, projected=True)
-            config.export_name = "openvino_audio_encoder_model.xml"
-            config.use_past = False
-            return config
         if behavior == VoxtralRealtimeConfigBehavior.TEXT_EMBEDDINGS:
             config = InputEmbedOpenVINOConfig(text_config, task="feature-extraction")
             config.export_name = "openvino_text_embeddings_model.xml"

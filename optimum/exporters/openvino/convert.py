@@ -928,7 +928,7 @@ def export_from_model(
 
         save_preprocessors(preprocessors, model.config, output, trust_remote_code)
 
-        if {"audio_encoder", "text_embeddings", "language", "audio_conv"}.issubset(
+        if {"audio_transformer", "text_embeddings", "language", "audio_conv"}.issubset(
             set(getattr(export_config, "SUPPORTED_BEHAVIORS", []))
         ):
             from optimum.exporters.openvino.voxtral_realtime import _save_voxtral_realtime_assets
