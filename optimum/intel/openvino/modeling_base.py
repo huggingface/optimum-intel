@@ -11,6 +11,7 @@
 #  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
+import copy
 import logging
 import os
 from pathlib import Path
@@ -498,7 +499,13 @@ class OVBaseModel(OptimizedModel, OVModelHostMixin):
                 if config is not None and not isinstance(config.dataset, (str, type(None))):
                     config.dataset = None
 
-            self._openvino_config.save_pretrained(save_directory)
+            openvino_config = self._openvino_config
+            default_config = getattr(quantization_config, "default_config", None)
+            if default_config is not None:
+                # `to_dict` of a pipeline config only keeps the type of its default config, so convert it here
+                openvino_config = copy.deepcopy(openvino_config)
+                openvino_config.quantization_config.default_config = default_config.to_dict()
+            openvino_config.save_pretrained(save_directory)
 
     @classmethod
     def _from_pretrained(

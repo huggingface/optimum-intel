@@ -2449,8 +2449,7 @@ class OVQuantizationConfigTest(unittest.TestCase):
                         weight_quantization_config=OVWeightQuantizationConfig(bits=4, dtype="cb4"),
                         full_quantization_config=OVQuantizationConfig(dtype="f8e4m3", dataset="wikitext2"),
                     ),
-                },
-                default_config=OVWeightQuantizationConfig(bits=4, sym=True, group_size=16, ratio=0.5),
+                }
             ),
         ),
         (
@@ -2698,6 +2697,7 @@ class OVQuantizationConfigTest(unittest.TestCase):
             model._save_openvino_config(tmp_dir)
             with open(os.path.join(tmp_dir, OVConfig.CONFIG_NAME)) as f:
                 saved = json.load(f)
+        self.assertEqual(saved["quantization_config"]["default_config"]["bits"], 4)
         self.assertIsNone(saved["quantization_config"]["default_config"]["dataset"])
         self.assertIsNone(saved["quantization_config"]["quantization_configs"]["lm_model"]["dataset"])
         self.assertNotIn("calibration text", json.dumps(saved))
