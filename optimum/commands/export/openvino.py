@@ -533,7 +533,7 @@ def prepare_wc_config(args, default_configs):
 
     return {
         "bits": weight_format_to_bits.get(args.weight_format, 4),
-        "ratio": 1.0 if is_int8 else (args.ratio or default_configs["ratio"]),
+        "ratio": 1.0 if is_int8 else (default_configs["ratio"] if args.ratio is None else args.ratio),
         "sym": True if is_int2_or_int3 else (args.sym or False),
         "group_size": -1 if is_int8 and args.group_size is None else args.group_size,
         "all_layers": None if is_int8 else args.all_layers,
