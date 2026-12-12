@@ -80,6 +80,7 @@ from optimum.intel.openvino.configuration import (
     _DEFAULT_4BIT_WQ_CONFIG,
     _DEFAULT_8BIT_WQ_CONFIGS,
     _DEFAULT_8BIT_WQ_CONFIGS_FOR_OLDER_NNCF,
+    _apply_default_ignored_scope_config,
     _get_missing_nncf_version,
     _quantization_config_from_dict,
     get_default_quantization_config,
@@ -2742,6 +2743,21 @@ class OVQuantizationConfigTest(unittest.TestCase):
     def test_missing_nncf_version(self, nncf_version, quantization_config, expected_version):
         with unittest.mock.patch("optimum.intel.utils.import_utils._nncf_version", nncf_version):
             self.assertEqual(expected_version, _get_missing_nncf_version(quantization_config))
+
+    def test_default_ignored_scope_validation(self):
+        model_id = "Qwen/Qwen3-Embedding-0.6B"
+        for supplied, expected in [({}, False), ({"validate": True}, True)]:
+            with self.subTest(supplied=supplied):
+                scope = {"names": ["custom_node"], **supplied}
+                config = OVPipelineQuantizationConfig(
+                    quantization_configs={"model": OVQuantizationConfig(ignored_scope=scope)}
+                )
+                merged = _apply_default_ignored_scope_config(model_id, config)
+                result = merged.quantization_configs["model"].get_ignored_scope_instance()
+                self.assertIs(result.validate, expected)
+                self.assertIn("custom_node", result.names)
+                self.assertGreater(len(result.names), 1)
+                self.assertEqual(config.quantization_configs["model"].ignored_scope, scope)
 
     def test_for_no_short_id_duplicates(self):
         short_ids = set()
