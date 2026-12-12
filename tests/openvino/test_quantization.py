@@ -2681,6 +2681,16 @@ class OVQuantizationConfigTest(unittest.TestCase):
 
     DEFAULT_CONFIGURATIONS = get_default_configurations()
 
+    def test_zero_smooth_quant_alpha_overrides_matmul(self):
+        advanced = nncf.AdvancedQuantizationParameters(
+            smooth_quant_alphas=nncf.AdvancedSmoothQuantParameters(matmul=0.7, convolution=0.6),
+        )
+        config = OVQuantizationConfig(smooth_quant_alpha=0.0, advanced_parameters=advanced)
+        alphas = config.to_nncf_dict()["advanced_parameters"].smooth_quant_alphas
+        self.assertEqual(alphas.matmul, 0.0)
+        self.assertEqual(alphas.convolution, 0.6)
+        self.assertEqual(advanced.smooth_quant_alphas.matmul, 0.7)
+
     @parameterized.expand(QUANTIZATION_CONFIGS)
     def test_config_serialization(self, quantization_config: OVQuantizationConfigBase):
         ov_config = OVConfig(quantization_config=quantization_config)

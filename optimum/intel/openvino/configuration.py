@@ -1795,7 +1795,7 @@ class OVQuantizationConfig(OVQuantizationConfigBase):
         kwargs_copy = copy.deepcopy(self.kwargs)
         advanced_parameters = kwargs_copy.pop("advanced_parameters", nncf.AdvancedQuantizationParameters())
         advanced_parameters.overflow_fix = nncf.OverflowFix(self.overflow_fix)
-        if self.smooth_quant_alpha:
+        if self.smooth_quant_alpha is not None:
             advanced_parameters.smooth_quant_alphas.matmul = self.smooth_quant_alpha
 
         mode_map = {"f8e4m3": "fp8_e4m3", "f8e5m2": "fp8_e5m2"}
