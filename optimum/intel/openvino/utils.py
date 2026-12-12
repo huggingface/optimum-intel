@@ -19,6 +19,7 @@ import os
 import stat
 import warnings
 import weakref
+from copy import deepcopy
 from glob import glob
 from pathlib import Path
 from tempfile import TemporaryDirectory as OrigTemporaryDirectory
@@ -315,7 +316,9 @@ def np_to_pt_generators(np_object, device):
     if isinstance(np_object, np.random.RandomState):
         return torch.Generator(device=device).manual_seed(int(np_object.get_state()[1][0]))
     elif isinstance(np_object, np.random.Generator):
-        return torch.Generator(device=device).manual_seed(int(np_object.bit_generator.state[1][0]))
+        # BitGenerator state layouts vary. Draw a seed from a copy so the caller's RNG is unchanged.
+        seed = deepcopy(np_object).integers(0, 2**63, dtype=np.uint64)
+        return torch.Generator(device=device).manual_seed(int(seed))
     elif isinstance(np_object, list) and isinstance(np_object[0], (np.random.RandomState, np.random.Generator)):
         return [np_to_pt_generators(a, device) for a in np_object]
     elif isinstance(np_object, dict) and isinstance(
