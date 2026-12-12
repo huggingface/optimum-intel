@@ -1044,11 +1044,11 @@ def _get_missing_nncf_version(quantization_config: Optional[Dict[str, Any]]) -> 
 
 
 def _merge_ignored_scopes(
-    ignored_scope_1: Union[Dict[str, List[str]], None], ignored_scope_2: Union[Dict[str, List[str]], None]
-) -> Dict[str, List[str]]:
+    ignored_scope_1: Optional[Dict[str, Any]], ignored_scope_2: Optional[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
     """
     Merges two ignored scopes represented as dictionaries. If a key exists in both dictionaries, the corresponding lists
-    are merged and duplicates are removed.
+    are merged and duplicates are removed. An explicit validate flag in the first scope takes precedence.
     Args:
         ignored_scope_1 (`dict` or `None`):
             The first ignored scope dictionary.
@@ -1063,6 +1063,9 @@ def _merge_ignored_scopes(
         return copy.deepcopy(ignored_scope_1)
     merged_ignored_scope = {}
     for key in set(ignored_scope_1) | set(ignored_scope_2):
+        if key == "validate":
+            merged_ignored_scope[key] = ignored_scope_1.get(key, ignored_scope_2.get(key))
+            continue
         merged_ignored_scope[key] = list(set(ignored_scope_1.get(key, []) + ignored_scope_2.get(key, [])))
     return merged_ignored_scope
 
