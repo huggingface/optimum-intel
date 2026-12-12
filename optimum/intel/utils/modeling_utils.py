@@ -233,7 +233,7 @@ def _infer_library_from_model_name_or_path(
 
 
 def _infer_library_from_model_or_model_class(
-    model: Union["PreTrainedModel", "ModelMixin", "DiffusionPipeline"],
+    model: Union["PreTrainedModel", "ModelMixin", "DiffusionPipeline", Type],
     library_name: Optional[str] = None,
 ):
     if library_name is not None:
@@ -251,7 +251,10 @@ def _infer_library_from_model_or_model_class(
         library_name = TasksManager._infer_library_from_model_or_model_class(model=model.model)
     else:
         try:
-            library_name = TasksManager._infer_library_from_model_or_model_class(model=model)
+            if isinstance(model, type):
+                library_name = TasksManager._infer_library_from_model_or_model_class(model_class=model)
+            else:
+                library_name = TasksManager._infer_library_from_model_or_model_class(model=model)
         except ValueError:
             # Custom trust_remote_code models (e.g. qwen_asr) have modules outside
             # of transformers/diffusers but still inherit from PreTrainedModel.
@@ -281,8 +284,6 @@ def infer_library_from_model(
             cache_dir=cache_dir,
             token=token,
         )
-    elif type(model) is type:
-        library_name = _infer_library_from_model_or_model_class(model_class=model)
     else:
         library_name = _infer_library_from_model_or_model_class(model=model)
 
