@@ -340,11 +340,6 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
                 "dataset": "textvqa",
                 "quant_method": OVQuantizationMethod.AWQ,
                 "scale_estimation": True,
-                "ignored_scope": {
-                    "patterns": [
-                        "__module\\.model\\.layers\\.\\d+\\.(mlp\\.(gate_up_proj|down_proj)|self_attn\\.(qkv_proj|o_proj))\\.lora_B\\.speech/ov_ext::linear/MatMul",
-                    ]
-                },
             },
             "text_embeddings_model": {"bits": 8, "sym": True, "weight_only": True},
             "audio_encoder_model": {"bits": 8, "sym": True, "weight_only": True},
