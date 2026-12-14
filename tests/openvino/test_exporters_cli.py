@@ -21,6 +21,7 @@ from unittest.mock import Mock, patch
 
 from parameterized import parameterized
 from transformers import (
+    AutoConfig,
     AutoModelForCausalLM,
     AutoModelForTextToSpectrogram,
     AutoModelForZeroShotImageClassification,
@@ -43,7 +44,7 @@ from utils_tests import (
     is_model_type_transformers_compatible,
 )
 
-from optimum.exporters.openvino.__main__ import main_export
+from optimum.exporters.openvino.__main__ import infer_task, main_export
 from optimum.exporters.openvino.utils import COMPLEX_CHAT_TEMPLATES
 from optimum.intel import (  # noqa
     OVFlux2KleinPipeline,
@@ -1879,3 +1880,44 @@ class OVCLIExportTestCase(unittest.TestCase):
                     )
                     self.assertTrue((Path(tmpdir) / "openvino_markov_head_model.xml").exists())
                     self.assertEqual(sorted(path.name for path in Path(tmpdir).glob("*tokenizer*")), [])
+
+    def test_infer_task_from_local_dir(self):
+        for architecture, model_type, expected_task in (
+            ("Qwen2ForCausalLM", "qwen2", "text-generation-with-past"),
+            ("BertModel", "bert", "feature-extraction"),
+            ("BertForSequenceClassification", "bert", "text-classification"),
+            ("WhisperForConditionalGeneration", "whisper", "automatic-speech-recognition-with-past"),
+        ):
+            with self.subTest(architecture=architecture), TemporaryDirectory() as tmpdir:
+                (Path(tmpdir) / "config.json").write_text(
+                    json.dumps({"architectures": [architecture], "model_type": model_type})
+                )
+                self.assertEqual(infer_task("auto", tmpdir, library_name="transformers"), expected_task)
+
+        with TemporaryDirectory() as tmpdir:
+            (Path(tmpdir) / "config.json").write_text(
+                json.dumps({"architectures": ["BertForPreTraining"], "model_type": "bert"})
+            )
+            with self.assertRaises(KeyError):
+                infer_task("auto", tmpdir, library_name="transformers")
+
+    def test_exporters_cli_local_dir_without_task(self):
+        config = AutoConfig.for_model(
+            "qwen2",
+            vocab_size=100,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+        )
+        with TemporaryDirectory() as model_dir, TemporaryDirectory() as output_dir:
+            AutoModelForCausalLM.from_config(config).save_pretrained(model_dir)
+            subprocess.run(
+                ["optimum-cli", "export", "openvino", "--model", model_dir, "--disable-convert-tokenizer", output_dir],
+                check=True,
+            )
+            self.assertTrue((Path(output_dir) / "openvino_model.xml").exists())
+            # the task defaults to text-generation-with-past, so the exported model keeps its KV cache in states
+            ov_model = OVModelForCausalLM.from_pretrained(output_dir)
+            self.assertTrue(ov_model.stateful)
