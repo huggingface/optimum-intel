@@ -54,7 +54,7 @@ ASSISTANT_INPUT_NAMES = (
     "sliding_attention_key",
     "sliding_attention_value",
 )
-ASSISTANT_OUTPUT_NAMES = ("logits", "last_hidden_state")
+ASSISTANT_OUTPUT_NAMES = ("last_hidden_state", "logits")
 GEMMA4_ASSISTANT_MODEL_TYPE = "gemma4_assistant"
 
 

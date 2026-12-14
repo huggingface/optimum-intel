@@ -19,6 +19,7 @@ import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 import openvino
@@ -48,6 +49,7 @@ from transformers.testing_utils import slow
 from transformers.utils import http_user_agent
 from utils_tests import (
     F32_CONFIG,
+    GEMMA4_MTP_MODELS,
     MODEL_NAMES,
     OPENVINO_DEVICE,
     REMOTE_CODE_MODELS,
@@ -60,16 +62,23 @@ from utils_tests import (
     is_model_type_transformers_compatible,
 )
 
+from optimum.exporters.openvino import main_export
 from optimum.exporters.openvino.stateful import model_has_state
 from optimum.exporters.openvino.utils import ONNX_SUPPORTED_ARCHITECTURES
 from optimum.exporters.tasks import TasksManager
 from optimum.intel import (
+    OVAssistantForCausalLM,
+    OVConfig,
     OVModelForImageTextToText,
     OVModelForMultimodalLM,
     OVModelForSeq2SeqLM,
     OVModelForSpeechSeq2Seq,
     OVModelForVisualCausalLM,
     OVModelForVisualSequenceClassification,
+)
+from optimum.intel.openvino.modeling_gemma4_mtp import (
+    OVGemma4AssistantForCausalLM,
+    get_shared_kv_source_layers_indices,
 )
 from optimum.intel.openvino.modeling_seq2seq import OVDecoder, OVEncoder
 from optimum.intel.openvino.modeling_visual_language import (
@@ -1369,6 +1378,95 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
                 device=OPENVINO_DEVICE,
             )
             self.assertIsInstance(ov_restored_model, type(ov_model))
+
+
+@unittest.skipIf(is_transformers_version("<", "5.8"), "Gemma4 assistants need transformers >= 5.8")
+class OVGemma4MTPIntegrationTest(unittest.TestCase):
+    """The Gemma4 target with an assistant: shared key/value states and lossless speculative decoding."""
+
+    ASSISTANT_ARCH, TARGET_ARCH = GEMMA4_MTP_MODELS["gemma4_assistant"]
+
+    def test_shared_kv_source_layers(self):
+        text_config = AutoConfig.from_pretrained(MODEL_NAMES[self.TARGET_ARCH]).get_text_config()
+        # tiny gemma4: [sliding, full, full] with the last layer sharing the cache of an earlier one
+        self.assertEqual(
+            text_config.layer_types[: -text_config.num_kv_shared_layers], ["sliding_attention", "full_attention"]
+        )
+        self.assertEqual(
+            get_shared_kv_source_layers_indices(text_config), {"full_attention": 1, "sliding_attention": 0}
+        )
+
+        text_config.layer_types = [
+            "sliding_attention",
+            "sliding_attention",
+            "full_attention",
+            "sliding_attention",
+            "full_attention",
+        ]
+        text_config.num_kv_shared_layers = 2
+        self.assertEqual(
+            get_shared_kv_source_layers_indices(text_config), {"full_attention": 2, "sliding_attention": 1}
+        )
+
+        # a target whose layers with their own cache have no full-attention layer cannot feed the assistant
+        text_config.layer_types = ["sliding_attention", "sliding_attention", "full_attention", "full_attention"]
+        with self.assertRaises(ValueError):
+            get_shared_kv_source_layers_indices(text_config)
+
+    def test_speculative_decoding_is_lossless(self):
+        with TemporaryDirectory() as tmpdirname:
+            tmpdirname = Path(tmpdirname)
+            target_dir, assistant_dir = tmpdirname / "target", tmpdirname / "assistant"
+            # Export uncompressed: the fixtures are randomly initialized, so their logits sit very close to each
+            # other and compression would let a numeric difference flip an argmax tie.
+            fp32 = OVConfig(dtype="fp32")
+            main_export(MODEL_NAMES[self.TARGET_ARCH], output=target_dir, task="image-text-to-text", ov_config=fp32)
+            main_export(
+                MODEL_NAMES[self.ASSISTANT_ARCH], output=assistant_dir, task="text-generation", ov_config=fp32
+            )
+
+            model = OVModelForVisualCausalLM.from_pretrained(target_dir, ov_config=F32_CONFIG)
+            assistant = OVAssistantForCausalLM.from_pretrained(assistant_dir, ov_config=F32_CONFIG)
+            self.assertIsInstance(assistant, OVGemma4AssistantForCausalLM)
+
+            generator = torch.Generator().manual_seed(SEED)
+            input_ids = torch.randint(10, 1000, (1, 12), generator=generator)
+            inputs = {"input_ids": input_ids, "attention_mask": torch.ones_like(input_ids)}
+
+            baseline = model.generate(**inputs, max_new_tokens=16, do_sample=False)
+            with patch.object(
+                OVGemma4AssistantForCausalLM,
+                "forward",
+                autospec=True,
+                side_effect=OVGemma4AssistantForCausalLM.forward,
+            ) as assistant_forward:
+                speculative = model.generate(**inputs, max_new_tokens=16, do_sample=False, assistant_model=assistant)
+
+            # the assistant did draft tokens, and greedy speculative decoding reproduces the target's own continuation
+            self.assertGreater(assistant_forward.call_count, 0)
+            self.assertEqual(baseline.shape, speculative.shape)
+            self.assertTrue(torch.equal(baseline, speculative))
+
+            # the target generates as before once it has been set up for MTP
+            self.assertTrue(torch.equal(baseline, model.generate(**inputs, max_new_tokens=16, do_sample=False)))
+
+    def test_generation_without_assistant_is_unchanged(self):
+        with TemporaryDirectory() as tmpdirname:
+            main_export(
+                MODEL_NAMES[self.TARGET_ARCH],
+                output=tmpdirname,
+                task="image-text-to-text",
+                ov_config=OVConfig(dtype="fp32"),
+            )
+            model = OVModelForVisualCausalLM.from_pretrained(tmpdirname, ov_config=F32_CONFIG)
+            self.assertIsNone(getattr(model.language_model, "_mtp_hidden_state_name", None))
+            input_ids = torch.randint(10, 1000, (1, 8), generator=torch.Generator().manual_seed(SEED))
+            model.generate(input_ids=input_ids, attention_mask=torch.ones_like(input_ids), max_new_tokens=4)
+            # nothing is added to the graph unless an assistant is passed
+            self.assertIsNone(getattr(model.language_model, "_mtp_hidden_state_name", None))
+            self.assertNotIn(
+                "hidden_state", " ".join(name for port in model.language_model.model.outputs for name in port.names)
+            )
 
 
 class OVModelForVisualSequenceClassificationIntegrationTest(unittest.TestCase):

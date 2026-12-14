@@ -638,10 +638,7 @@ class Gemma4AssistantDummyInputGenerator(DummyInputGenerator):
         "inputs_embeds",
         "position_ids",
         "attention_mask",
-        "full_attention_key",
-        "full_attention_value",
-        "sliding_attention_key",
-        "sliding_attention_value",
+        "shared_kv_states",
     )
 
     def __init__(
@@ -691,12 +688,22 @@ class Gemma4AssistantDummyInputGenerator(DummyInputGenerator):
         if input_name == "attention_mask":
             shape = (self.batch_size, self.kv_sequence_length)
             return self.random_int_tensor(shape, max_value=2, framework=framework, dtype=int_dtype)
-        if input_name in ("full_attention_key", "full_attention_value"):
-            shape = (self.batch_size, self.num_global_key_value_heads, self.kv_sequence_length, self.global_head_dim)
-            return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
-        if input_name in ("sliding_attention_key", "sliding_attention_value"):
-            shape = (self.batch_size, self.num_key_value_heads, self.sliding_kv_sequence_length, self.head_dim)
-            return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
+        if input_name == "shared_kv_states":
+            full_shape = (
+                self.batch_size,
+                self.num_global_key_value_heads,
+                self.kv_sequence_length,
+                self.global_head_dim,
+            )
+            sliding_shape = (self.batch_size, self.num_key_value_heads, self.sliding_kv_sequence_length, self.head_dim)
+            return {
+                "full_attention": tuple(
+                    self.random_float_tensor(full_shape, framework=framework, dtype=float_dtype) for _ in range(2)
+                ),
+                "sliding_attention": tuple(
+                    self.random_float_tensor(sliding_shape, framework=framework, dtype=float_dtype) for _ in range(2)
+                ),
+            }
         raise ValueError(f"Unsupported input name for Gemma4AssistantDummyInputGenerator: {input_name}")
 
 

@@ -1708,21 +1708,40 @@ class Gemma4AssistantOpenVINOConfig(OpenVINOConfig):
 
     @property
     def inputs(self) -> dict[str, dict[int, str]]:
+        # `shared_kv_states` is a dict of (key, value) tuples by layer type, flattened in the order of its entries
         return {
             "inputs_embeds": {0: "batch_size", 1: "sequence_length"},
             "position_ids": {0: "batch_size", 1: "sequence_length"},
             "attention_mask": {0: "batch_size", 1: "kv_sequence_length"},
-            "full_attention_key": {0: "batch_size", 2: "kv_sequence_length"},
-            "full_attention_value": {0: "batch_size", 2: "kv_sequence_length"},
-            "sliding_attention_key": {0: "batch_size", 2: "sliding_kv_sequence_length"},
-            "sliding_attention_value": {0: "batch_size", 2: "sliding_kv_sequence_length"},
+            "shared_kv_states.full_attention.key": {0: "batch_size", 2: "kv_sequence_length"},
+            "shared_kv_states.full_attention.value": {0: "batch_size", 2: "kv_sequence_length"},
+            "shared_kv_states.sliding_attention.key": {0: "batch_size", 2: "sliding_kv_sequence_length"},
+            "shared_kv_states.sliding_attention.value": {0: "batch_size", 2: "sliding_kv_sequence_length"},
+        }
+
+    @property
+    def torch_to_ov_input_map(self) -> dict[str, str]:
+        return {
+            "shared_kv_states.full_attention.key": "full_attention_key",
+            "shared_kv_states.full_attention.value": "full_attention_value",
+            "shared_kv_states.sliding_attention.key": "sliding_attention_key",
+            "shared_kv_states.sliding_attention.value": "sliding_attention_value",
+        }
+
+    def generate_dummy_inputs(self, framework: str = "pt", **kwargs):
+        dummy_input_generator = self._create_dummy_input_generator_classes(**kwargs)[0]
+        return {
+            name: dummy_input_generator.generate(
+                name, framework=framework, int_dtype=self.int_dtype, float_dtype=self.float_dtype
+            )
+            for name in Gemma4AssistantDummyInputGenerator.SUPPORTED_INPUT_NAMES
         }
 
     @property
     def outputs(self) -> dict[str, dict[int, str]]:
         return {
-            "logits": {0: "batch_size", 1: "sequence_length"},
             "last_hidden_state": {0: "batch_size", 1: "sequence_length"},
+            "logits": {0: "batch_size", 1: "sequence_length"},
         }
 
 

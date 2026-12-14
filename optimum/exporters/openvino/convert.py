@@ -122,7 +122,12 @@ def _add_mtp_tensor_names(model, config: "OpenVINOConfig" = None, source_model=N
     Returns:
         Model: The updated OpenVINO model with MTP tensor names added to its runtime info.
     """
-    if source_model.config.model_type == "gemma4" and config.stateful and "input_ids" in config.inputs:
+    if (
+        source_model.config.model_type == "gemma4"
+        and config.stateful
+        and "input_ids" in config.inputs
+        and model.get_sinks()
+    ):
         from optimum.intel.openvino.modeling_dflash import add_hidden_state_outputs
         from optimum.intel.openvino.modeling_gemma4_mtp import get_shared_kv_source_layers_indices
 
