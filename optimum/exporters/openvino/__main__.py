@@ -1092,29 +1092,14 @@ def _get_better_quality_config(model_name_or_path: str, skip_auto_compression: b
     Returns the config to compress the large submodels with when no weight format is given, instead of the generic
     int8_asym one, which costs too much quality for the models excluded from the automatic int8 compression (LTX-2).
     Only such models can have it: it is the int8 config registered for the model in `_DEFAULT_8BIT_WQ_CONFIGS`, which
-    is tuned to keep the quality. If the installed NNCF version does not support it, the model is not compressed and a
-    warning to install the latest NNCF version is printed.
+    is tuned to keep the quality.
     """
     if not skip_auto_compression:
         return None
 
-    from optimum.intel.openvino.configuration import (
-        _DEFAULT_8BIT_WQ_CONFIGS,
-        _find_model_config,
-        _get_missing_nncf_version,
-    )
+    from optimum.intel.openvino.configuration import _DEFAULT_8BIT_WQ_CONFIGS, _find_model_config
 
-    better_quality_config = _find_model_config(model_name_or_path, _DEFAULT_8BIT_WQ_CONFIGS)
-    missing_nncf_version = _get_missing_nncf_version(better_quality_config)
-    if missing_nncf_version is not None:
-        logger.warning(
-            "The model weights are not compressed, since the int8 config tuned to keep the quality of this model "
-            f"needs nncf>={missing_nncf_version}. With it, the large submodels of the model are compressed to int8 by "
-            "default, which roughly halves their size. Please install the latest nncf version, e.g. with "
-            "`pip install -U nncf`."
-        )
-        return None
-    return better_quality_config
+    return _find_model_config(model_name_or_path, _DEFAULT_8BIT_WQ_CONFIGS)
 
 
 def _apply_model_size_based_quantization(
