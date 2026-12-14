@@ -53,8 +53,9 @@ class OVQuantizationMethod(str, Enum):
     AWQ = "awq"
 
 
-# The parts of the LTX-2.5 configs below. They are tuned for the video quality with scoped configs: a scoped config
-# gives the layers it matches its own precision, and when several match a layer, the last one wins.
+# The parts of the LTX-2.5 configs below, used for LTX-2.3 too, whose layers have the same names. They are tuned for the
+# video quality with scoped configs: a scoped config gives the layers it matches its own precision, and when several
+# match a layer, the last one wins.
 _LTX2_5_BLOCK = r"__module\.model\.transformer_blocks\.\d+\."
 _LTX2_5_INT8 = {"bits": 8, "sym": False, "group_size": -1}
 # The small layers of the transformer that every block depends on, 1.3% of its weights: the timestep and prompt
@@ -126,6 +127,36 @@ _LTX2_5_INT8_CONFIGS = {
     },
     "connectors": {"bits": 8, "sym": False, "group_size": 128, "weight_only": True},
     "text_encoder": {"bits": 8, "sym": False, "group_size": 128, "weight_only": True},
+}
+
+# The LTX-2.3 int8 config: the transformer and connectors as in the LTX-2.5 one, and the text encoder at per-channel
+# int8_asym. 32.87 GiB instead of 34.29 GiB for the previous config (int8_sym with group size 32, with the small layers
+# and the text input projection of the connectors in BF16), with videos at least as close to the uncompressed model's:
+# on 10 prompts, a wwb similarity of 0.949 instead of 0.932, an SSIM of 0.903 instead of 0.880 and an LPIPS of 0.080
+# instead of 0.099 against the videos of the PyTorch float32 model. With this transformer, the per-channel text encoder
+# gives videos closer to the uncompressed model's than group size 128, group size 32 or even BF16 do (a wwb similarity
+# of 0.928 instead of 0.857, 0.844 and 0.848 on the 5 prompts that tell them apart), although their outputs are closer
+# to the BF16 text encoder's. The text input projection of the connectors in BF16 makes no difference, for 1.12 GiB.
+_LTX2_3_INT8_CONFIGS = {
+    "transformer": {
+        "bits": 8,
+        "sym": False,
+        "group_size": 128,
+        "weight_only": True,
+        "scoped_configs": [
+            # The video self-attention and feed-forward at group size 32
+            {
+                "patterns": [_LTX2_5_BLOCK + r"attn1\.to_(q|k|v|out\.0)/", _LTX2_5_BLOCK + r"ff\.net\.(0\.proj|2)/"],
+                "bits": 8,
+                "sym": True,
+                "group_size": 32,
+            },
+        ],
+        # The small layers keep their original precision
+        "ignored_scope": {"patterns": _LTX2_5_SMALL_LAYERS},
+    },
+    "connectors": {"bits": 8, "sym": False, "group_size": 128, "weight_only": True},
+    "text_encoder": {"bits": 8, "sym": False, "group_size": -1, "weight_only": True},
 }
 
 # The prompt enhancer of LTX-2.5, used only with `enable_prompt_enhancement=True`: a Gemma 4 E2B model whose OpenVINO
@@ -816,33 +847,7 @@ _DEFAULT_4BIT_WQ_CONFIGS_FOR_OLDER_NNCF = {
 
 _DEFAULT_8BIT_WQ_CONFIGS = {
     "Qwen/Qwen2.5-Coder-3B-Instruct": {"bits": 8, "sym": False, "dq_group_size": 128},
-    "diffusers/LTX-2.3-Diffusers": {
-        "quantization_configs": {
-            "transformer": {
-                "bits": 8,
-                "sym": True,
-                "group_size": 32,
-                "weight_only": True,
-                "ignored_scope": {
-                    "patterns": [
-                        r".*proj_in.*",  # patchify_proj, audio_patchify_proj
-                        r".*proj_out.*",  # proj_out, audio_proj_out
-                        r".*time_embed.*",  # adaln_single, audio_adaln_single
-                        r".*av_cross_attn_.*",  # av_ca_*_adaln_single
-                        r".*prompt_adaln.*",  # prompt_adaln_single, audio_prompt_adaln_single
-                    ],
-                },
-            },
-            "connectors": {
-                "bits": 8,
-                "sym": True,
-                "group_size": 32,
-                "weight_only": True,
-                "ignored_scope": {"patterns": [r".*text_proj_in"]},
-            },
-            "text_encoder": {"bits": 8, "sym": False, "weight_only": True},
-        },
-    },
+    "diffusers/LTX-2.3-Diffusers": {"quantization_configs": _LTX2_3_INT8_CONFIGS},
     "Lightricks/LTX-2.5-Diffusers": {
         "quantization_configs": {**_LTX2_5_INT8_CONFIGS, "prompt_enhancer": _LTX2_5_PROMPT_ENHANCER_CONFIG},
     },
