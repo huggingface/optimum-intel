@@ -67,9 +67,10 @@ _LTX2_5_SMALL_LAYERS = [
 ]
 
 # The transformer, connectors and text encoder at int4_asym with group size 128, except for the layers that cost the
-# most video quality at it: 18.37 GiB instead of 17.00 GiB, and a wwb similarity of 0.891 instead of 0.831 for the plain
-# int4_asym config (0.857 for int4_sym with group size 32, at 17.89 GiB). NNCF keeps the embeddings and the last layer
-# of each submodel at int8.
+# most video quality at it: 17.92 GiB, about the size of the previous config (int4_sym with group size 32, 17.89 GiB),
+# with videos closer to the uncompressed model's: on 30 prompts with all frames scored, a wwb SSIM of 0.674 instead of
+# 0.642 and an LPIPS of 0.283 instead of 0.317 against the videos of the PyTorch float32 model. NNCF keeps the
+# embeddings and the last layer of each submodel at int8.
 _LTX2_5_INT4_CONFIGS = {
     "transformer": {
         "bits": 4,
@@ -78,10 +79,10 @@ _LTX2_5_INT4_CONFIGS = {
         "ratio": 1.0,
         "weight_only": True,
         "scoped_configs": [
-            # The video self-attention, the most sensitive layers per weight at int4 (at half the size of the video
-            # feed-forward, nearly as much error): the query and key at group size 32, the value and output at int8
-            {"patterns": [_LTX2_5_BLOCK + r"attn1\.to_(q|k)/"], "bits": 4, "sym": False, "group_size": 32},
-            {"patterns": [_LTX2_5_BLOCK + r"attn1\.to_(v|out\.0)/"], **_LTX2_5_INT8},
+            # The output projection of the video self-attention, the most sensitive layers per weight at int4, at
+            # int8. The query, key and value stay at group size 128: group size 32 for the query and key and int8 for
+            # the value would add 0.45 GiB for videos only slightly closer (a wwb LPIPS of 0.274 instead of 0.283)
+            {"patterns": [_LTX2_5_BLOCK + r"attn1\.to_out\.0/"], **_LTX2_5_INT8},
             # The video feed-forward at group size 32
             {"patterns": [_LTX2_5_BLOCK + r"ff\.net\.(0\.proj|2)/"], "bits": 4, "sym": False, "group_size": 32},
             # The small layers at int8
