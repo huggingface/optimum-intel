@@ -86,6 +86,7 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
         "quant_method": OVQuantizationMethod.AWQ,
     },
     "meta-llama/Llama-2-13b-chat-hf": {"bits": 4, "sym": True, "group_size": 64, "ratio": 0.8},
+    "codellama/CodeLlama-34b-hf": {"bits": 4, "sym": True, "dq_group_size": 128},
     "stabilityai/stablelm-3b-4e1t": {
         "bits": 4,
         "sym": True,
