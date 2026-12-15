@@ -661,8 +661,6 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
             "RoPEFusionGPTNEOX",
             "RoPEFusionPreprocess",
             "RoPEFusion",
-            "MultiplyFusions",
-            "ConvertSoftMax8ToSoftMax1",
             "ConvertBroadcast3",
             "ConvertMatMulToFC",
             "ConvertToPowerStatic",
