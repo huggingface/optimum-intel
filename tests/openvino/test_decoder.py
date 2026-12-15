@@ -38,7 +38,7 @@ from optimum.exporters.openvino.model_patcher import patch_update_causal_mask
 from optimum.exporters.openvino.utils import ONNX_SUPPORTED_ARCHITECTURES
 from optimum.exporters.tasks import TasksManager
 from optimum.intel import OVAssistantForCausalLM, OVConfig, OVModelForCausalLM, OVModelForSequenceClassification
-from optimum.intel.openvino.modeling_gemma4_mtp import (
+from optimum.intel.openvino.modeling_mtp_assistant import (
     ASSISTANT_INPUT_NAMES,
     ASSISTANT_OUTPUT_NAMES,
     OVGemma4AssistantForCausalLM,

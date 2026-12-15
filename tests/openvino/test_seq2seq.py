@@ -76,7 +76,7 @@ from optimum.intel import (
     OVModelForVisualCausalLM,
     OVModelForVisualSequenceClassification,
 )
-from optimum.intel.openvino.modeling_gemma4_mtp import (
+from optimum.intel.openvino.modeling_mtp_assistant import (
     OVGemma4AssistantForCausalLM,
     get_shared_kv_source_layers_indices,
 )

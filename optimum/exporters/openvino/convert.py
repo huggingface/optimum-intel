@@ -129,7 +129,7 @@ def _add_mtp_tensor_names(model, config: "OpenVINOConfig" = None, source_model=N
         and model.get_sinks()
     ):
         from optimum.intel.openvino.modeling_dflash import add_hidden_state_outputs
-        from optimum.intel.openvino.modeling_gemma4_mtp import get_shared_kv_source_layers_indices
+        from optimum.intel.openvino.modeling_mtp_assistant import get_shared_kv_source_layers_indices
 
         text_config = source_model.config.get_text_config()
         hidden_state = add_hidden_state_outputs(model, [text_config.num_hidden_layers - 1])[0]

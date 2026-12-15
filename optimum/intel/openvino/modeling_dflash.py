@@ -236,7 +236,7 @@ class OVAssistantForCausalLM(OVBaseModel):
     def from_pretrained(cls, model_id, *args, **kwargs):
         # This is the single entry point for draft models: a Gemma4 MTP assistant is loaded, or exported,
         # as an `OVGemma4AssistantForCausalLM`, which is what the `generate()` of the target expects.
-        from .modeling_gemma4_mtp import OVGemma4AssistantForCausalLM, is_gemma4_assistant
+        from .modeling_mtp_assistant import OVGemma4AssistantForCausalLM, is_gemma4_assistant
 
         if cls is OVAssistantForCausalLM and is_gemma4_assistant(model_id, **kwargs):
             return OVGemma4AssistantForCausalLM.from_pretrained(model_id, *args, **kwargs)

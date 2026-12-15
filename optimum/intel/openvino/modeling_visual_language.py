@@ -68,7 +68,7 @@ from optimum.intel.openvino.modeling_decoder import (
     _pop_generation_cache,
 )
 from optimum.intel.openvino.modeling_dflash import OVDFlashTargetMixin, OVStatefulCacheProxy
-from optimum.intel.openvino.modeling_gemma4_mtp import OVGemma4MTPTargetMixin, collect_mtp_outputs
+from optimum.intel.openvino.modeling_mtp_assistant import OVGemma4MTPTargetMixin, collect_mtp_outputs
 from optimum.intel.openvino.utils import (
     OV_LANGUAGE_MODEL_NAME,
     OV_TEXT_EMBEDDINGS_MODEL_NAME,
