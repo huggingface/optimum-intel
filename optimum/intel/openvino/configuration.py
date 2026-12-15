@@ -1138,9 +1138,10 @@ def _get_scoped_config_instances(scoped_configs: Optional[List[dict]]) -> Option
     instances = []
     for scoped_config in scoped_configs:
         scoped_config = dict(scoped_config)
-        bits = scoped_config.pop("bits", 8)
+        dtype = scoped_config.pop("dtype", None)
+        bits = scoped_config.pop("bits", None if dtype is not None else 8)
         sym = scoped_config.pop("sym", False)
-        mode = _get_compression_mode(sym, bits=bits)
+        mode = _get_compression_mode(sym, bits=bits, dtype=dtype)
         instances.append(nncf.ScopedConfig(**scoped_config, mode=mode))
     return instances
 
