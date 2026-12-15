@@ -3082,7 +3082,9 @@ class TestDatasetParsing(unittest.TestCase):
         config = OVWeightQuantizationConfig(bits=8, dtype="mxfp8")
         self.assertEqual(config.dtype, "mxfp8")
         self.assertEqual(config.bits, 8)
-        self.assertEqual(_get_compression_mode(sym=False, bits=8, dtype="mxfp8"), nncf.CompressWeightsMode("mxfp8_e4m3"))
+        self.assertEqual(
+            _get_compression_mode(sym=False, bits=8, dtype="mxfp8"), nncf.CompressWeightsMode("mxfp8_e4m3")
+        )
 
         with self.assertRaises(ValueError):
             OVWeightQuantizationConfig(bits=4, dtype="mxfp8")
