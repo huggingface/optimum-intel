@@ -67,10 +67,11 @@ def parse_args_openvino(parser: "ArgumentParser"):
     optional_group.add_argument(
         "--weight-format",
         type=str,
-        choices=["fp32", "fp16", "int8", "int4", "mxfp4", "nf4", "cb4", "int3", "int2"],
+        choices=["fp32", "fp16", "mxfp8", "int8", "int4", "mxfp4", "nf4", "cb4", "int3", "int2"],
         default=None,
         help=(
-            "The weight format of the exported model. Option 'cb4' represents a codebook with 16 fixed fp8 values in E4M3 format."
+            "The weight format of the exported model. Option 'cb4' represents a codebook with 16 fixed fp8 values in E4M3 format. "
+            "Option 'mxfp8' uses the MX-compliant FP8 format, where E4M3 values share an E8M0 scale within groups of 32 elements."
         ),
     )
     optional_group.add_argument(
@@ -527,6 +528,7 @@ def prepare_wc_config(args, default_configs):
         "int3": 3,
         "int4": 4,
         "int8": 8,
+        "mxfp8": 8,
     }
 
     return {

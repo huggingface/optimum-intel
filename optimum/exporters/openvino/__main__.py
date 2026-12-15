@@ -253,13 +253,19 @@ _NATIVE_DRAFT_MODEL_CLASSES = {
 }
 
 
-def load_native_draft_model(architecture: str, model_name_or_path: str, **kwargs):
+def load_native_draft_model(architecture: str, model_name_or_path: str, config=None, **kwargs):
     from optimum.exporters.openvino import model_patcher
 
     model_class = getattr(model_patcher, _NATIVE_DRAFT_MODEL_CLASSES[architecture])
     # The MuseGlimmer drafter class is built lazily because it needs transformers >= 5.15.
     if not isinstance(model_class, type):
         model_class = model_class()
+    # Drafts saved by transformers >= 5 keep rope_theta only in rope_parameters, which transformers < 5
+    # ignores, so their rotary embedding would silently fall back to the default theta.
+    rope_parameters = getattr(config, "rope_parameters", None)
+    if is_transformers_version("<", "5") and isinstance(rope_parameters, dict) and "rope_theta" in rope_parameters:
+        config.rope_theta = rope_parameters["rope_theta"]
+        kwargs["config"] = config
     return model_class.from_pretrained(model_name_or_path, **kwargs)
 
 
@@ -695,6 +701,7 @@ def main_export(
             model = load_native_draft_model(
                 architecture,
                 model_name_or_path,
+                config=config,
                 subfolder=subfolder,
                 revision=revision,
                 cache_dir=cache_dir,
@@ -1085,29 +1092,14 @@ def _get_better_quality_config(model_name_or_path: str, skip_auto_compression: b
     Returns the config to compress the large submodels with when no weight format is given, instead of the generic
     int8_asym one, which costs too much quality for the models excluded from the automatic int8 compression (LTX-2).
     Only such models can have it: it is the int8 config registered for the model in `_DEFAULT_8BIT_WQ_CONFIGS`, which
-    is tuned to keep the quality. If the installed NNCF version does not support it, the model is not compressed and a
-    warning to install the latest NNCF version is printed.
+    is tuned to keep the quality.
     """
     if not skip_auto_compression:
         return None
 
-    from optimum.intel.openvino.configuration import (
-        _DEFAULT_8BIT_WQ_CONFIGS,
-        _find_model_config,
-        _get_missing_nncf_version,
-    )
+    from optimum.intel.openvino.configuration import _DEFAULT_8BIT_WQ_CONFIGS, _find_model_config
 
-    better_quality_config = _find_model_config(model_name_or_path, _DEFAULT_8BIT_WQ_CONFIGS)
-    missing_nncf_version = _get_missing_nncf_version(better_quality_config)
-    if missing_nncf_version is not None:
-        logger.warning(
-            "The model weights are not compressed, since the int8 config tuned to keep the quality of this model "
-            f"needs nncf>={missing_nncf_version}. With it, the large submodels of the model are compressed to int8 by "
-            "default, which roughly halves their size. Please install the latest nncf version, e.g. with "
-            "`pip install -U nncf`."
-        )
-        return None
-    return better_quality_config
+    return _find_model_config(model_name_or_path, _DEFAULT_8BIT_WQ_CONFIGS)
 
 
 def _apply_model_size_based_quantization(
@@ -1186,13 +1178,19 @@ def _apply_model_size_based_quantization(
             raise ImportError("Quantization of the weights requires nncf, please install it with `pip install nncf`")
 
         from optimum.intel.openvino.configuration import _GPTOSSQuantizationConfig
-        from optimum.intel.openvino.quantization import _weight_only_quantization
+        from optimum.intel.openvino.quantization import (
+            _int8_embedding_table_quantization,
+            _weight_only_quantization,
+        )
 
         if isinstance(quantization_config, _GPTOSSQuantizationConfig):
             # A workaround for GPT-OSS model is required to run quantization twice, this way it is possible to
             # selectively quantize some weights to 4 bits and some to 8 bits.
             _weight_only_quantization(submodel, quantization_config.quantization_config1)
             _weight_only_quantization(submodel, quantization_config.quantization_config2, verify_not_optimized=False)
+        elif "ngram_embeddings" in submodel_path.name:
+            # the n-gram table of qwen4 is too large for NNCF
+            _int8_embedding_table_quantization(submodel)
         else:
             _weight_only_quantization(submodel, quantization_config)
         compressed_submodel_path = submodel_path.parent / f"{submodel_path.stem}_compressed.xml"

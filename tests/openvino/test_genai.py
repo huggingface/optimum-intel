@@ -24,7 +24,10 @@ import openvino as ov
 import pytest
 import requests
 import torch
+from huggingface_hub import hf_hub_download
 from openvino_genai import (
+    Adapter,
+    AdapterConfig,
     ASRPipeline,
     LLMPipeline,
     SchedulerConfig,
@@ -362,12 +365,19 @@ _GENAI_VLM_UNSUPPORTED_ARCHITECTURES = (
     "muse_glimmer",
 )
 
+if is_openvino_version("<", "2026.5"):
+    # MinicPM v4.6 is supported starting from OpenVINO 2026.5
+    _GENAI_VLM_UNSUPPORTED_ARCHITECTURES += ("minicpmv4_6",)
+
 # Gemma 4 version requirements for OpenVINO GenaAI are documented at:
 # https://openvinotoolkit.github.io/openvino.genai/docs/supported-models/#vision-language-models-vlms
 if not (is_transformers_version(">=", "5.5") and is_transformers_version("<", "5.6")):
     _GENAI_VLM_UNSUPPORTED_ARCHITECTURES += ("gemma4", "gemma4_moe")
 if not (is_transformers_version(">=", "5.10") and is_transformers_version("<", "5.11")):
     _GENAI_VLM_UNSUPPORTED_ARCHITECTURES += ("gemma4_unified",)
+
+# TODO: remove once the model types are supported in OpenVINO GenAI nightly
+_GENAI_VLM_SKIPPED_MODEL_TYPES = ("qwen4", "qwen4_moe")
 
 
 class VLMPipelineTestCase(unittest.TestCase):
@@ -404,6 +414,10 @@ class VLMPipelineTestCase(unittest.TestCase):
             from transformers import LlavaNextVideoForConditionalGeneration
 
             return LlavaNextVideoForConditionalGeneration
+        elif model_arch == "phi4mm":
+            from transformers import AutoModelForCausalLM
+
+            return AutoModelForCausalLM
         elif model_arch in REMOTE_CODE_MODELS:
             from transformers import AutoModel
 
@@ -416,6 +430,8 @@ class VLMPipelineTestCase(unittest.TestCase):
     @parameterized.expand(SUPPORTED_ARCHITECTURES, skip_on_empty=True)
     def test_compare_outputs(self, model_arch):
         logger.info("Testing %s on device=%s", model_arch, OPENVINO_DEVICE)
+        if model_arch in _GENAI_VLM_SKIPPED_MODEL_TYPES:
+            self.skipTest(f"{model_arch} is not supported in OpenVINO GenAI yet")
         model_id = MODEL_NAMES[model_arch]
         trust_remote_code = model_arch in REMOTE_CODE_MODELS
 
@@ -450,6 +466,10 @@ class VLMPipelineTestCase(unittest.TestCase):
                 config._name_or_path = model_id
             tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=trust_remote_code)
             processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=trust_remote_code)
+            genai_kwargs = dict(self.GEN_KWARGS)
+            if model_arch == "minicpmv4_6":
+                # The older Transformers vision merger cannot reshape crops with unequal patch counts.
+                processor.image_processor.max_slice_nums = genai_kwargs["max_slice_nums"] = 1
             # On NPU, the optimum models cannot be loaded, so we use the preprocess_inputs method
             # from the model class directly
             model_cls = MODEL_TYPE_TO_CLS_MAPPING[config.model_type]
@@ -492,7 +512,7 @@ class VLMPipelineTestCase(unittest.TestCase):
                 images=[ov.Tensor(np.array(image))],
                 ignore_eos=True,
                 apply_chat_template=apply_chat_template,
-                **self.GEN_KWARGS,
+                **genai_kwargs,
             ).texts[0]
         finally:
             # Release on failure too: a failing test's traceback keeps its frame locals alive for the
@@ -507,6 +527,76 @@ class VLMPipelineTestCase(unittest.TestCase):
         # GenAI VLM only returns text; compare decoded outputs
         if transformers_output != genai_output:
             # Tokenize both to find divergence point and check against top-K
+            genai_ids = tokenizer.encode(genai_output, add_special_tokens=False)
+            _assert_tokens_match(
+                self, transformers_ids, transformers_top_k, genai_ids, "Transformers", "OpenVINO GenAI"
+            )
+
+    @unittest.skipIf("phi4mm" not in SUPPORTED_ARCHITECTURES, reason="phi4mm is not supported")
+    def test_phi4mm_vision_lora(self):
+        # The language model is exported without LoRA, the vision LoRA is applied by GenAI as an adapter
+        model_id = MODEL_NAMES["phi4mm_lora"]
+        prompt = "A photo of a cat sitting on a"
+        image = self.IMAGE
+
+        transformers_model = genai_model = None
+        try:
+            transformers_model = AutoModelForCausalLM.from_pretrained(model_id, trust_remote_code=True).eval()
+            config = transformers_model.config
+            tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+            processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+            inputs = MODEL_TYPE_TO_CLS_MAPPING["phi4mm"].preprocess_inputs(
+                text=prompt, image=image, tokenizer=tokenizer, processor=processor, config=config
+            )
+            input_len = inputs["input_ids"].shape[-1]
+            with torch.no_grad():
+                # The vision LoRA is enabled by the model itself for image inputs
+                output = transformers_model.generate(
+                    **inputs, output_scores=True, return_dict_in_generate=True, **self.GEN_KWARGS
+                )
+                transformers_ids = output.sequences.squeeze()[input_len:].tolist()
+                transformers_top_k = [s.squeeze(0).topk(TOP_K_TOLERANCE).indices.tolist() for s in output.scores]
+
+                # Make sure the LoRA weights affect the outputs
+                transformers_model.set_lora_adapter = lambda _name: transformers_model.unset_lora_adapter()
+                no_lora_ids = transformers_model.generate(**inputs, **self.GEN_KWARGS).squeeze()[input_len:].tolist()
+            self.assertNotEqual(transformers_ids[0], no_lora_ids[0])
+            transformers_output = tokenizer.decode(transformers_ids, skip_special_tokens=True).strip()
+            transformers_model = None
+
+            main_export(
+                model_name_or_path=model_id,
+                trust_remote_code=True,
+                task="image-text-to-text",
+                convert_tokenizer=True,
+                output=self.temp_dir,
+            )
+            lora_config = config.vision_lora
+            adapter_file = "vision-lora/adapter_model.safetensors"
+            if os.path.isdir(model_id):
+                adapter_path = os.path.join(model_id, adapter_file)
+            else:
+                adapter_path = hf_hub_download(model_id, adapter_file)
+            adapter = Adapter(adapter_path)
+            genai_model = VLMPipeline(
+                self.temp_dir,
+                device=OPENVINO_DEVICE,
+                adapters=AdapterConfig(adapter, lora_config["lora_alpha"] / lora_config["r"]),
+                **TEST_CONFIG,
+            )
+            genai_output = genai_model.generate(
+                prompt,
+                images=[ov.Tensor(np.array(image))],
+                ignore_eos=True,
+                apply_chat_template=True,
+                **self.GEN_KWARGS,
+            ).texts[0]
+        finally:
+            transformers_model = genai_model = None
+            gc.collect()
+
+        self.assertTrue(genai_output)
+        if transformers_output != genai_output:
             genai_ids = tokenizer.encode(genai_output, add_special_tokens=False)
             _assert_tokens_match(
                 self, transformers_ids, transformers_top_k, genai_ids, "Transformers", "OpenVINO GenAI"
@@ -785,6 +875,8 @@ class LLMPipelineWithSpeculativeDecodingTestCase(unittest.TestCase):
         logger.info("Testing %s VLM %s on device=%s", speculative_decoding_type, model_arch, OPENVINO_DEVICE)
         if is_openvino_version("<", min_openvino_version):
             self.skipTest(f"{speculative_decoding_type} VLM requires openvino-genai >= {min_openvino_version}")
+        if model_arch in _GENAI_VLM_SKIPPED_MODEL_TYPES:
+            self.skipTest(f"{model_arch} is not supported in OpenVINO GenAI yet")
 
         draft_model_name, target_model_name = model_pair
         draft_model_id, target_model_id = MODEL_NAMES[draft_model_name], MODEL_NAMES[target_model_name]

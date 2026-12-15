@@ -616,12 +616,16 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         "qwen3_5_mtp",
         "qwen3_5_moe",
         "qwen3_5_moe_mtp",
+        "qwen4_exp",
+        "qwen4",
+        "qwen4_moe",
         "qwen3_5_moe_mtp_legacy_weights",
         "qwen3_omni_moe",
         "mistral3",
         "ministral3",
         "muse_glimmer",
         "deepseek_ocr2",
+        "minicpmv4_6",
         "minicpmv4_7",
         "minicpm_ocr",
         "lfm3_vl",
@@ -698,10 +702,14 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
             "qwen3_5_mtp",
             "qwen3_5_moe",
             "qwen3_5_moe_mtp",
+            "qwen4_exp",
+            "qwen4",
+            "qwen4_moe",
             "qwen3_5_moe_mtp_legacy_weights",
             "gemma4_unified",
             "gemma4_unified-it",
             "muse_glimmer",
+            "minicpmv4_6",
             "minicpmv4_7",
             "minicpm_ocr",
             "lfm3_vl",
@@ -742,7 +750,7 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         for component_name, component in ov_model.components.items():
             if component_name == "language_model":
                 request_check_fn(component.text_emb_request is None)
-            self.assertEqual(component._device, expected_device)
+            self.assertEqual(component._device, getattr(component, "_device_override", None) or expected_device)
             request_check_fn(component.request is None)
 
     def _check_openvino_model_attributes(self, openvino_model, use_cache: bool = True, stateful: bool = True):
@@ -833,7 +841,12 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         self._check_openvino_model_attributes(ov_model, use_cache=True, stateful=True)
 
         image = self.IMAGE.resize((600, 600))
+        if model_arch == "minicpmv4_6":
+            # The Transformers reference vision merger cannot reshape unequal-sized crops.
+            preprocessors["processor"].image_processor.max_slice_nums = 1
         inputs = ov_model.preprocess_inputs(**preprocessors, text=prompt, image=image)
+        if model_arch == "minicpmv4_6":
+            self.assertEqual(inputs["target_sizes"].shape[0], 1)
         if model_arch in ["gemma3", "gemma3n", "mistral3"]:
             # validate that preprocessed input ids contain exactly one bos token
             bos_token = preprocessors["processor"].tokenizer.bos_token_id

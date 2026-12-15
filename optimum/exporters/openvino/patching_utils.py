@@ -251,8 +251,9 @@ def eager_mask_without_vmap(**kwargs):
 
 
 def patched_dynamic_layer_update(
-    self, key_states: torch.Tensor, value_states: torch.Tensor, cache_kwargs: dict[str, Any] | None = None
+    self, key_states: torch.Tensor, value_states: torch.Tensor, *args, **kwargs
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    # the extra arguments: `cache_kwargs` up to transformers 5.23, `kwargs` since 5.24 (unused)
     if self.keys is None:
         self.keys = key_states
         self.values = value_states
