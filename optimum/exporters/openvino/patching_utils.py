@@ -345,6 +345,11 @@ class ModelPatcher:
 
             outputs = self.orig_forward(*args, **kwargs)
 
+            # Remote-code models (e.g. Qwen3Guard-Stream) may return a plain dataclass instead of a ModelOutput,
+            # convert it to a dict so its outputs can be matched by name below.
+            if dataclasses.is_dataclass(outputs) and not isinstance(outputs, dict):
+                outputs = {field.name: getattr(outputs, field.name) for field in dataclasses.fields(outputs)}
+
             # This code block handles different cases of the filtered_outputs input to align it with the expected
             # format of outputs. It is common for the output type of a model to vary, such as tensor, list,
             # tuple, etc. For Transformers models, the output is encapsulated in a ModelOutput object that

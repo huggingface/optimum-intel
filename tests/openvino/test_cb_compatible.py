@@ -20,7 +20,13 @@ import openvino as ov
 from openvino._offline_transformations import paged_attention_transformation
 from parameterized import parameterized
 from transformers import AutoConfig
-from utils_tests import MODEL_NAMES, OPENVINO_DEVICE, REMOTE_CODE_MODELS, get_supported_model_for_library
+from utils_tests import (
+    MODEL_NAMES,
+    OPENVINO_DEVICE,
+    REMOTE_CODE_MODELS,
+    TEST_NAME_TO_MODEL_TYPE,
+    get_supported_model_for_library,
+)
 
 from optimum.exporters.openvino import main_export
 from optimum.intel.openvino.utils import TemporaryDirectory
@@ -112,6 +118,11 @@ ARCH_TO_CB_COMPATIBLE_SUBMODELS = {
         "paged_causal_conv1d": True,
         "sliding_window": True,
     },
+    # streaming token classifier: keeps a KV cache like a decoder
+    "qwen3_guard": {
+        "task": "token-classification-with-past",
+        "submodels": ("model",),
+    },
 }
 
 # Architectures exported through an out-of-tree library are not part of the transformers set, so
@@ -121,7 +132,12 @@ _NON_TRANSFORMERS_ARCHS = {"qwen3_tts": is_qwen_tts_available()}
 ARCH_TO_CB_COMPATIBLE_SUBMODELS = {
     arch: expected
     for arch, expected in ARCH_TO_CB_COMPATIBLE_SUBMODELS.items()
-    if arch in get_supported_model_for_library("transformers") or _NON_TRANSFORMERS_ARCHS.get(arch, False)
+    if (
+        TEST_NAME_TO_MODEL_TYPE.get(arch, arch) in get_supported_model_for_library("transformers")
+        # the Qwen3Guard-Stream remote code does not run on transformers 5
+        and (arch != "qwen3_guard" or is_transformers_version("<", "5"))
+    )
+    or _NON_TRANSFORMERS_ARCHS.get(arch, False)
 }
 
 # DFlash and DSpark drafts have the model type of their backbone decoder (qwen3), so they are added after the

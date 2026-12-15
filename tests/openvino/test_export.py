@@ -22,7 +22,7 @@ import openvino as ov
 import torch
 from parameterized import parameterized
 from sentence_transformers import SentenceTransformer, models
-from transformers import AutoConfig, AutoTokenizer, GenerationConfig
+from transformers import AutoConfig, AutoModel, AutoTokenizer, GenerationConfig
 from utils_tests import (
     F32_CONFIG,
     MODEL_NAMES,
@@ -130,6 +130,7 @@ class ExportModelTest(unittest.TestCase):
         "smollm3": OVModelForCausalLM,
         "hunyuan_v1_dense": OVModelForCausalLM,
         "qwen3": OVModelForFeatureExtraction,
+        "qwen3_guard": OVModelForTokenClassification,
         "zamba2": OVModelForCausalLM,
         "exaone4": OVModelForCausalLM,
         "ouro": OVModelForCausalLM,
@@ -193,6 +194,8 @@ class ExportModelTest(unittest.TestCase):
             model_type != "ltx2.5"
             or (is_transformers_version(">=", "5.10.0") and is_diffusers_version(">=", "0.40.0"))
         )
+        # the Qwen3Guard-Stream remote code does not run on transformers 5
+        and (model_type != "qwen3_guard" or is_transformers_version("<", "5"))
     }
 
     EXPECTED_DIFFUSERS_SCALE_FACTORS = {
@@ -222,6 +225,9 @@ class ExportModelTest(unittest.TestCase):
     ):
         auto_model = self.SUPPORTED_ARCHITECTURES[model_type]
         task = auto_model.export_feature
+        if model_type == "qwen3_guard":
+            # multi-head token classifiers are only exported with a KV cache
+            task += "-with-past"
         model_name = MODEL_NAMES[model_type]
         if model_type in ("fun_asr", "sense_voice"):
             library_name = "funasr"
@@ -256,6 +262,8 @@ class ExportModelTest(unittest.TestCase):
             from optimum.intel.openvino.modeling_funasr import _SenseVoiceForCTC
 
             model = _SenseVoiceForCTC.from_pretrained(model_name)
+        elif model_type == "qwen3_guard":
+            model = AutoModel.from_pretrained(model_name, **loading_kwargs)
         elif model_type == "kokoro":
             model = TasksManager.get_model_from_task(
                 task=task,

@@ -739,6 +739,29 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
     if arch in get_supported_model_for_library("transformers") or _NON_TRANSFORMERS_ARCHS.get(arch, False)
 }
 
+# A streaming token classifier exported with a KV cache gets the same decoder fusions as a causal LM.
+# Its remote code does not run on transformers 5.
+if is_transformers_version("<", "5"):
+    ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen3_guard"] = {
+        "model_class": "OVModelForTokenClassification",
+        "convert": [
+            "SDPAFusion",
+            "MakeStateful",
+        ],
+        "compile": [
+            "StatefulSDPAFusion",
+            "SDPASubgraphFusion",
+            "CommonDecompositions",
+            "RoPEFusionGPTNEOX",
+            "RoPEFusionPreprocess",
+            "RoPEFusion",
+            "CausalMaskPreprocessFusion",
+            "ConvertBroadcast3",
+            "ConvertMatMulToFC",
+            "ConvertToSwishCPU",
+        ],
+    }
+
 
 # DFlash and DSpark drafts have the model type of their backbone decoder (qwen3), so they are added after the
 # transformers filter above. They load through OVModelForCausalLM, as in test_exporters_cli.

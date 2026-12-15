@@ -291,6 +291,7 @@ from optimum.exporters.openvino.utils import (
     GRANITEMOEHYBRID_ATTENTION_LAYER_TYPE,
     GRANITEMOEHYBRID_MAMBA_LAYER_TYPE,
     LTX2_ROPE_INPUTS,
+    get_multi_head_token_classification_spec,
     has_ltx2_extended_guidance_inputs,
 )
 from optimum.exporters.tasks import TasksManager
@@ -518,6 +519,7 @@ class Qwen2MoEOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
         "feature-extraction",
         "feature-extraction-with-past",
         "text-classification",
+        "token-classification-with-past",
     ],
     library_name="transformers",
 )
@@ -546,6 +548,15 @@ class Qwen3OpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
             use_past_in_inputs=use_past_in_inputs,
             preprocessors=preprocessors,
         )
+        self.multi_head_spec = None
+        if self.task.startswith("token-classification"):
+            self.multi_head_spec = get_multi_head_token_classification_spec(config)
+            # Only multi-head streaming classifiers (Qwen3Guard-Stream) are made stateful: they score each new token
+            # incrementally, reusing the KV cache across calls. Regular single-head token classifiers are excluded:
+            # they score the whole sequence in one pass and have no use for a KV cache.
+            if self.multi_head_spec is not None and use_past:
+                self.use_past_in_inputs = True
+                self.stateful = True
         self.dflash = config_architecture(config) in DFLASH_ARCHITECTURES
         self.dflash2 = False
         self.markov_head = None
@@ -580,6 +591,12 @@ class Qwen3OpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
                 mask_length = "sequence_length"
             common_inputs["attention_mask"] = {0: "batch_size", 1: mask_length}
             return common_inputs
+        if self.multi_head_spec is not None:
+            # TextDecoderWithPositionIdsOpenVINOConfig only adds position_ids for generative tasks,
+            # but a streaming token classifier decodes incrementally and needs them just the same.
+            common_inputs = TextDecoderOpenVINOConfig.inputs.fget(self)
+            common_inputs["position_ids"] = {0: "batch_size", 1: "sequence_length"}
+            return common_inputs
         if self.task in ["feature-extraction"]:
             common_inputs = {
                 "input_ids": {0: "batch_size", 1: "sequence_length"},
@@ -598,6 +615,13 @@ class Qwen3OpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
                 "last_hidden_state": {0: "batch_size", 1: "sequence_length"},
                 **common_outputs,
             }
+        if self.multi_head_spec is not None:
+            common_outputs = OrderedDict(
+                (name, {0: "batch_size", 1: "sequence_length"}) for name in self.multi_head_spec.head_names
+            )
+            if self.use_past:
+                self.add_past_key_values(common_outputs, direction="outputs")
+            return common_outputs
         return super().outputs
 
     def with_behavior(self, behavior: str):

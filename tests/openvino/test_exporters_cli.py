@@ -125,6 +125,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         ("text-classification", "albert"),
         ("question-answering", "distilbert"),
         ("token-classification", "roberta"),
+        ("token-classification-with-past", "qwen3_guard"),
         ("image-classification", "vit"),
         ("audio-classification", "wav2vec2"),
         ("fill-mask", "bert"),
@@ -202,6 +203,8 @@ class OVCLIExportTestCase(unittest.TestCase):
         )
         # DSpark drafts describe their RoPE in the rope_parameters of transformers 5, which earlier versions misread.
         and (model_type != "minicpmv4_7_dspark" or is_transformers_version(">=", "5"))
+        # the Qwen3Guard-Stream remote code does not run on transformers 5
+        and (model_type != "qwen3_guard" or is_transformers_version("<", "5"))
     ]
 
     # Add custom model types
