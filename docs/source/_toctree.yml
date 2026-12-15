@@ -19,6 +19,8 @@
         title: Notebooks
       - local: openvino/tutorials/diffusers
         title: Generate images with Diffusion models
+      - local: openvino/tutorials/guard
+        title: Moderate content with guard models
       title: Tutorials
       isExpanded: false
     title: OpenVINO

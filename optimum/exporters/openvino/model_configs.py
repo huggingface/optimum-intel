@@ -519,7 +519,6 @@ class Qwen2MoEOpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
         "feature-extraction",
         "feature-extraction-with-past",
         "text-classification",
-        "token-classification",
         "token-classification-with-past",
     ],
     library_name="transformers",
@@ -552,6 +551,9 @@ class Qwen3OpenVINOConfig(TextDecoderWithPositionIdsOpenVINOConfig):
         self.multi_head_spec = None
         if self.task.startswith("token-classification"):
             self.multi_head_spec = get_multi_head_token_classification_spec(config)
+            # Only multi-head streaming classifiers (Qwen3Guard-Stream) are made stateful: they score each new token
+            # incrementally, reusing the KV cache across calls. Regular single-head token classifiers are excluded:
+            # they score the whole sequence in one pass and have no use for a KV cache.
             if self.multi_head_spec is not None and use_past:
                 self.use_past_in_inputs = True
                 self.stateful = True

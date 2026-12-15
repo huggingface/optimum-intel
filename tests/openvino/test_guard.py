@@ -38,6 +38,7 @@ from optimum.intel.openvino.generation_guard import (
     GenerativeGuardSpec,
     get_generative_guard_spec,
 )
+from optimum.intel.utils.import_utils import is_transformers_version
 
 
 def _spec(name: str) -> GenerativeGuardSpec:
@@ -168,14 +169,13 @@ class OVGuardConfigAndReportTest(unittest.TestCase):
         self.assertIn("Violent", str(error))
 
 
-@unittest.skipIf("qwen3_guard" not in MODEL_NAMES, "Qwen3Guard-Stream remote code requires transformers<5")
+@unittest.skipIf(is_transformers_version(">=", "5"), "Qwen3Guard-Stream remote code requires transformers<5")
 class OVTokenClassifierGuardTest(unittest.TestCase):
     """Guards backed by a token classifier, exercised with a tiny random Qwen3Guard-Stream."""
 
-    def _load(self, with_past: bool = True) -> OVGuard:
+    def _load(self) -> OVGuard:
         return OVGuard.from_pretrained(
             MODEL_NAMES["qwen3_guard"],
-            task="token-classification-with-past" if with_past else "token-classification",
             export=True,
             trust_remote_code=True,
             device=OPENVINO_DEVICE,
@@ -188,13 +188,6 @@ class OVTokenClassifierGuardTest(unittest.TestCase):
         self.assertEqual(guard.device, OPENVINO_DEVICE)
         self.assertEqual(guard.labels, ("Controversial", "Safe", "Unsafe"))
         self.assertEqual(guard.resolve_blocking_labels(), ("Unsafe",))
-        del guard
-        gc.collect()
-
-    def test_stateless_guard_is_not_incremental(self):
-        guard = self._load(with_past=False)
-        self.assertTrue(guard.token_level)
-        self.assertFalse(guard.backend.incremental)
         del guard
         gc.collect()
 
@@ -373,12 +366,11 @@ class OVGuardedGenerationTest(unittest.TestCase):
         llm.config.eos_token_id = None
         return llm
 
-    def _load_token_classifier_guard(self, with_past: bool = True, device: str = OPENVINO_DEVICE) -> OVGuard:
-        if "qwen3_guard" not in MODEL_NAMES:
+    def _load_token_classifier_guard(self, device: str = OPENVINO_DEVICE) -> OVGuard:
+        if is_transformers_version(">=", "5"):
             self.skipTest("Qwen3Guard-Stream remote code requires transformers<5")
         return OVGuard.from_pretrained(
             MODEL_NAMES["qwen3_guard"],
-            task="token-classification-with-past" if with_past else "token-classification",
             export=True,
             trust_remote_code=True,
             device=device,
@@ -545,15 +537,14 @@ class OVGuardedGenerationTest(unittest.TestCase):
         del llm, guard
         gc.collect()
 
-    @parameterized.expand([("stateless_guard",), ("beam_search",)])
-    def test_full_rescan_fallbacks(self, scenario):
+    def test_beam_search_falls_back_to_full_rescan(self):
         llm = self._load_llm()
-        guard = self._load_token_classifier_guard(with_past=scenario != "stateless_guard")
+        guard = self._load_token_classifier_guard()
         out = llm.generate(
             self._prompt(llm),
             max_new_tokens=6,
             do_sample=False,
-            num_beams=2 if scenario == "beam_search" else 1,
+            num_beams=2,
             guard=guard,
             guard_config=OVGuardConfig(chunk_size=2, blocking_labels=self.ALL_LABELS),
             return_dict_in_generate=True,
@@ -562,9 +553,8 @@ class OVGuardedGenerationTest(unittest.TestCase):
         del llm, guard
         gc.collect()
 
-    @parameterized.expand([("incremental", True), ("full_rescan", False)])
-    def test_response_token_indices_start_at_zero(self, _, with_past):
-        llm, guard = self._load_llm(), self._load_token_classifier_guard(with_past=with_past)
+    def test_response_token_indices_start_at_zero(self):
+        llm, guard = self._load_llm(), self._load_token_classifier_guard()
         out = llm.generate(
             self._prompt(llm),
             max_new_tokens=6,

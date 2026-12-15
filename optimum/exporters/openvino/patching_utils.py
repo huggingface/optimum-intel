@@ -345,6 +345,8 @@ class ModelPatcher:
 
             outputs = self.orig_forward(*args, **kwargs)
 
+            # Remote-code models (e.g. Qwen3Guard-Stream) may return a plain dataclass instead of a ModelOutput,
+            # convert it to a dict so its outputs can be matched by name below.
             if dataclasses.is_dataclass(outputs) and not isinstance(outputs, dict):
                 outputs = {field.name: getattr(outputs, field.name) for field in dataclasses.fields(outputs)}
 

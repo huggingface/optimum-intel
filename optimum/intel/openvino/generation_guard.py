@@ -698,14 +698,12 @@ class OVGuard:
         if tokenizer is None:
             tokenizer = _load_tokenizer(model_id, trust_remote_code)
 
-        if get_token_classifier_guard_spec(config) is not None:
-            model = OVModelForTokenClassification.from_pretrained(
-                model_id, task=task or "token-classification-with-past", **kwargs
-            )
-            return cls(OVTokenClassifierGuard(model, tokenizer))
-
         if task is not None:
             kwargs["task"] = task
+        if get_token_classifier_guard_spec(config) is not None:
+            model = OVModelForTokenClassification.from_pretrained(model_id, **kwargs)
+            return cls(OVTokenClassifierGuard(model, tokenizer))
+
         model = OVModelForCausalLM.from_pretrained(model_id, **kwargs)
         return cls(OVGenerativeGuard(model, tokenizer, guard_spec, categories, chat_template_kwargs))
 

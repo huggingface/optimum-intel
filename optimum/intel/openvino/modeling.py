@@ -333,6 +333,13 @@ class OVModelForTokenClassification(OVModel):
         """Names of the per-token classification heads, or `None` for a regular token classifier."""
         return None if self._head_spec is None else self._head_spec.head_names
 
+    @classmethod
+    def _export(cls, model_id, config, task=None, **kwargs):
+        # Multi-head token classifiers are only exported with a KV cache.
+        if task is None and get_multi_head_token_classification_spec(config) is not None:
+            task = "token-classification-with-past"
+        return super()._export(model_id, config, task=task, **kwargs)
+
     def compile(self):
         if not self.stateful:
             return super().compile()

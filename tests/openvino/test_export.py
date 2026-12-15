@@ -130,6 +130,7 @@ class ExportModelTest(unittest.TestCase):
         "smollm3": OVModelForCausalLM,
         "hunyuan_v1_dense": OVModelForCausalLM,
         "qwen3": OVModelForFeatureExtraction,
+        "qwen3_guard": OVModelForTokenClassification,
         "zamba2": OVModelForCausalLM,
         "exaone4": OVModelForCausalLM,
         "ouro": OVModelForCausalLM,
@@ -193,6 +194,8 @@ class ExportModelTest(unittest.TestCase):
             model_type != "ltx2.5"
             or (is_transformers_version(">=", "5.10.0") and is_diffusers_version(">=", "0.40.0"))
         )
+        # the Qwen3Guard-Stream remote code does not run on transformers 5
+        and (model_type != "qwen3_guard" or is_transformers_version("<", "5"))
     }
 
     EXPECTED_DIFFUSERS_SCALE_FACTORS = {
@@ -222,6 +225,9 @@ class ExportModelTest(unittest.TestCase):
     ):
         auto_model = self.SUPPORTED_ARCHITECTURES[model_type]
         task = auto_model.export_feature
+        if model_type == "qwen3_guard":
+            # multi-head token classifiers are only exported with a KV cache
+            task += "-with-past"
         model_name = MODEL_NAMES[model_type]
         if model_type in ("fun_asr", "sense_voice"):
             library_name = "funasr"
@@ -256,6 +262,8 @@ class ExportModelTest(unittest.TestCase):
             from optimum.intel.openvino.modeling_funasr import _SenseVoiceForCTC
 
             model = _SenseVoiceForCTC.from_pretrained(model_name)
+        elif model_type == "qwen3_guard":
+            model = AutoModel.from_pretrained(model_name, **loading_kwargs)
         elif model_type == "kokoro":
             model = TasksManager.get_model_from_task(
                 task=task,
@@ -768,24 +776,3 @@ class CustomExportModelTest(unittest.TestCase):
         ov_outputs = ov_model(**tokens)
         self.assertTrue(torch.allclose(ov_outputs.token_embeddings, model_outputs.token_embeddings, atol=1e-4))
         self.assertTrue(torch.allclose(ov_outputs.sentence_embedding, model_outputs.sentence_embedding, atol=1e-4))
-
-    @parameterized.expand([("token-classification",), ("token-classification-with-past",)])
-    @unittest.skipIf("qwen3_guard" not in MODEL_NAMES, "Qwen3Guard-Stream remote code requires transformers<5")
-    def test_export_multi_head_token_classifier(self, task):
-        model_id = MODEL_NAMES["qwen3_guard"]
-        model = AutoModel.from_pretrained(model_id, trust_remote_code=True).eval()
-        input_ids = torch.randint(0, model.config.vocab_size, (2, 6))
-        attention_mask = torch.ones_like(input_ids)
-        with torch.no_grad():
-            pt_outputs = model(input_ids=input_ids, attention_mask=attention_mask)
-
-        with TemporaryDirectory() as tmpdirname:
-            export_from_model(model, output=tmpdirname, task=task)
-            ov_model = OVModelForTokenClassification.from_pretrained(
-                tmpdirname, trust_remote_code=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
-            )
-
-        self.assertEqual(ov_model.stateful, task.endswith("-with-past"))
-        ov_outputs = ov_model(input_ids, attention_mask=attention_mask)
-        for name in ov_model.head_names:
-            torch.testing.assert_close(ov_outputs[name], getattr(pt_outputs, name), atol=1e-4, rtol=1e-4)
