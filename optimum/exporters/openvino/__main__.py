@@ -53,6 +53,7 @@ from optimum.intel.utils.modeling_utils import (
 
 from .utils import (
     _MAX_UNCOMPRESSED_SIZE,
+    BAGEL_CHAT_TEMPLATE,
     MULTI_MODAL_TEXT_GENERATION_MODELS,
     check_transformers_version_compatibility,
     clear_class_registry,
@@ -1052,6 +1053,12 @@ def maybe_convert_tokenizers(library_name: str, output: Path, model=None, prepro
                 for processor in preprocessors:
                     if isinstance(processor, ProcessorMixin) and hasattr(processor, "chat_template"):
                         processor_chat_template = processor.chat_template
+            # BAGELs own chat template assumes structured (list-of-dict) message content, as HF multimodal
+            # chat rendering builds it; GenAI templates a plain string per message (the image placeholders
+            # already expanded inline), so it needs a template written for that instead (BagelLanguageModelPatcher
+            # / InputsEmbedderBagel build the actual per-segment wrapping around it, see its docstring).
+            if model is not None and getattr(getattr(model, "config", None), "model_type", None) == "bagel":
+                processor_chat_template = BAGEL_CHAT_TEMPLATE
             if tokenizer:
                 try:
                     export_tokenizer(

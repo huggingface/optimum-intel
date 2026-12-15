@@ -647,6 +647,31 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
             "ConvertToSwishCPU",
         ],
     },
+    # the language model is stateful, the transformer keeps its KV cache as a model input
+    "bagel": {
+        "model_class": "OVModelForVisualCausalLM",
+        # no TransposeMatMul: SDPAFusion consumes the attention transposes first
+        "convert": [
+            "MakeStateful",
+            "SDPAFusion",
+            "CommonFusions",
+            "DecompressionHandling",
+        ],
+        "compile": [
+            "SDPASubgraphFusion",
+            "CommonDecompositions",
+            "RoPEFusionGPTNEOX",
+            "RoPEFusion",
+            "CausalMaskPreprocessFusion",
+            "RMSFusion",
+            "MultiplyFusions",
+            "ConvertSoftMax8ToSoftMax1",
+            "ConvertBroadcast3",
+            "ConvertMatMulToFC",
+            "ConvertToPowerStatic",
+            "ConvertToSwishCPU",
+        ],
+    },
     "qwen4_exp": {
         # Gated DeltaNet + QSA language model with MoE
         "model_class": "OVModelForVisualCausalLM",

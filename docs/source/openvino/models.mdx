@@ -21,6 +21,7 @@ Here is the list of the supported architectures :
 - Arcee
 - Arctic
 - Audio Spectrogram Transformer
+- BAGEL
 - Baichuan 2
 - BART
 - BEiT
@@ -260,3 +261,32 @@ Here is the list of the supported architectures :
 - Ouro-1.4B-Thinking
 - Ouro-2.6B
 - Ouro-2.6B-Thinking
+
+## [BAGEL](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT)
+- BAGEL-7B-MoT
+
+> [!WARNING]
+> BAGEL support is **experimental**. It needs a transformers version with the BAGEL port (both the understanding and the
+> generation expert), which no transformers release has yet, and its NPU path needs an OpenVINO build with
+> openvinotoolkit/openvino#39661. The export raises an error if the installed transformers lacks the generation expert.
+> The commit of the only available port that the tests of this repository use is pinned in
+> `.github/workflows/test_openvino_preview_models.yml`; it is unreviewed and not maintained by Hugging Face.
+
+The original checkpoint is converted to the Transformers format first, then exported with an explicit INT4 recipe:
+
+```bash
+python -m transformers.models.bagel.convert_bagel_weights_to_hf --input_dir BAGEL-7B-MoT --output_dir bagel-hf
+optimum-cli export openvino -m bagel-hf --task image-text-to-text --weight-format int4 --sym --group-size 128 \
+  --ratio 1.0 --backup-precision int8_sym --group-size-fallback adjust --model-kwargs '{"num_frames": 3}' BAGEL-int4
+```
+
+The understanding expert is part of both the `language` model (text generation) and the `transformer` model (image
+generation, both experts), so the export stores it twice: about 7B + 14B parameters, 14 GB on disk for the INT4 export.
+The `transformer` and the VAE models compile on the first image generation, so using text generation and image generation
+in the same process holds both copies in memory.
+
+`num_frames` adds the N-frame vision and VAE models used by `generate_frames`, and `reference_weights` reproduces the
+weights of the original OpenVINO BAGEL demo export, without the f16 rescale of the understanding stream. The model
+answers questions about images (`generate`), generates and edits images (`generation_mode="image"`) and predicts the
+next frames of a video (`generation_mode="frames"`). On NPU, BAGEL compiles through `NPUW_BAGEL`, which needs an OpenVINO build with
+openvinotoolkit/openvino#39661.

@@ -1479,6 +1479,14 @@ class OVQuantizer(OptimumQuantizer):
         **kwargs,
     ):
         quantization_config = ov_config.quantization_config
+        if getattr(self.model, "_COMPRESS_WITH_LANGUAGE_MODEL", None) and (
+            calibration_dataset is not None or quantization_config.dataset is not None
+        ):
+            raise ValueError(
+                f"{type(self.model).__name__} does not support data-aware weight compression, since no calibration "
+                "data is collected for it. Remove the dataset and the data-aware options (awq, scale_estimation, gptq, "
+                "lora_correction)."
+            )
         dataset_was_built_from_config = False
         if calibration_dataset is None and quantization_config.dataset is not None:
             dataset_was_built_from_config = True
@@ -1667,7 +1675,10 @@ class OVQuantizer(OptimumQuantizer):
                     # instead of the int8 default used for small vision/projection parts.
                     if "mtp_model" in self.model._ov_model_names:
                         quantization_configs["mtp_model"] = quantization_config
-                    default_config = OVWeightQuantizationConfig(bits=8, sym=True)
+                    for name in getattr(self.model, "_COMPRESS_WITH_LANGUAGE_MODEL", []):
+                        quantization_configs[name] = quantization_config
+                    if not getattr(self.model, "_COMPRESS_LANGUAGE_MODEL_ONLY", False):
+                        default_config = OVWeightQuantizationConfig(bits=8, sym=True)
                 else:
                     default_config = quantization_config
             elif not isinstance(quantization_config, OVPipelineQuantizationConfig):
