@@ -2682,7 +2682,9 @@ class OVQuantizationConfigTest(unittest.TestCase):
         with TemporaryDirectory() as tmp_dir:
             model.save_pretrained(tmp_dir)
             OVQuantizer(model).quantize(
-                ov_config=OVConfig(quantization_config=quantization_config), save_directory=tmp_dir, immediate_save=True
+                ov_config=OVConfig(quantization_config=quantization_config),
+                save_directory=tmp_dir,
+                immediate_save=True,
             )
             with open(os.path.join(tmp_dir, OVConfig.CONFIG_NAME)) as f:
                 saved = json.load(f)
