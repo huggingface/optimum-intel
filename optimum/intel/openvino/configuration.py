@@ -340,11 +340,6 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
                 "dataset": "textvqa",
                 "quant_method": OVQuantizationMethod.AWQ,
                 "scale_estimation": True,
-                "ignored_scope": {
-                    "patterns": [
-                        "__module\\.model\\.layers\\.\\d+\\.(mlp\\.(gate_up_proj|down_proj)|self_attn\\.(qkv_proj|o_proj))\\.lora_B\\.speech/ov_ext::linear/MatMul",
-                    ]
-                },
             },
             "text_embeddings_model": {"bits": 8, "sym": True, "weight_only": True},
             "audio_encoder_model": {"bits": 8, "sym": True, "weight_only": True},
@@ -478,7 +473,6 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
         "sym": False,
         "group_size": 128,
         "ratio": 1.0,
-        "group_size_fallback": "ignore",
         "dq_group_size": 128,
     },
     "google/gemma-4-E4B-it": {
@@ -604,6 +598,32 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
             "vision_embeddings_model": {"bits": 8, "sym": True, "weight_only": True},
         },
     },
+    "Qwen/Qwen4-35B-A3B": {
+        "quantization_configs": {
+            "lm_model": {
+                "config_class": "qwen4",
+                "first_stage": {
+                    "bits": 8,
+                    "sym": False,
+                    "weight_only": True,
+                    "ignored_scope": {"patterns": [".*mlp\\.experts.*"]},
+                },
+                "second_stage": {"bits": 4, "sym": False, "group_size": 64, "ratio": 1.0, "all_layers": True},
+            },
+            "mtp_model": {
+                "config_class": "qwen4",
+                "first_stage": {
+                    "bits": 8,
+                    "sym": False,
+                    "weight_only": True,
+                    "ignored_scope": {"patterns": [".*mlp\\.experts.*"]},
+                },
+                "second_stage": {"bits": 4, "sym": True, "group_size": 128, "ratio": 1.0, "all_layers": True},
+            },
+            "ngram_embeddings_model": {"bits": 4, "sym": True, "group_size": -1, "ratio": 1.0, "all_layers": True},
+        },
+        "default_config": {"bits": 8, "sym": False, "weight_only": True},
+    },
     "openbmb/MiniCPM5-2B": {
         "bits": 4,
         "sym": False,
@@ -611,6 +631,36 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
         "ratio": 1.0,
         "dataset": "gsm8k",
         "scale_estimation": True,
+    },
+    "openbmb/MiniCPM5-15B-A2.5B": {
+        "quantization_configs": {
+            "model": {
+                "config_class": "minicpm_ocr",
+                # int8: all but routed experts, embeddings, router and rotary
+                "first_stage": {
+                    "bits": 8,
+                    "sym": False,
+                    "weight_only": True,
+                    "ignored_scope": {
+                        "patterns": [
+                            ".*\\.mlp\\.experts/.*",
+                            ".*embed_tokens.*",
+                            ".*\\.mlp\\.gate/.*",
+                            ".*rotary_emb.*",
+                        ]
+                    },
+                },
+                # int4: routed experts, embeddings; router and rotary stay uncompressed
+                "second_stage": {
+                    "bits": 4,
+                    "sym": False,
+                    "group_size": 128,
+                    "ratio": 1.0,
+                    "all_layers": True,
+                    "ignored_scope": {"patterns": [".*\\.mlp\\.gate/.*", ".*rotary_emb.*"]},
+                },
+            },
+        },
     },
     "LiquidAI/LFM3-Omni-2B": {"bits": 4, "sym": False, "group_size": 64},
     "LiquidAI/LFM3-1.7B": {"bits": 4, "sym": False, "group_size": 64},
@@ -697,22 +747,6 @@ _DEFAULT_8BIT_WQ_CONFIGS = {
                 "weight_only": True,
                 "ignored_scope": {"patterns": [r".*text_proj_in"]},
             },
-            "text_encoder": {"bits": 8, "sym": False, "weight_only": True},
-        },
-    },
-}
-
-# The int8 configs used instead of the ones above that need a newer NNCF version than the installed one
-_DEFAULT_8BIT_WQ_CONFIGS_FOR_OLDER_NNCF = {
-    "diffusers/LTX-2.3-Diffusers": {
-        "quantization_configs": {
-            "transformer": {"bits": 8, "sym": False, "weight_only": True},
-            "text_encoder": {"bits": 8, "sym": False, "weight_only": True},
-        },
-    },
-    "Lightricks/LTX-2.5-Diffusers": {
-        "quantization_configs": {
-            "transformer": {"bits": 8, "sym": False, "weight_only": True},
             "text_encoder": {"bits": 8, "sym": False, "weight_only": True},
         },
     },
@@ -910,14 +944,12 @@ def get_default_quantization_config(
         quant_mode (`str`, *optional*):
             The quantization mode. Currently only "int8" value is supported.
     Returns:
-        Default quantization config for the given model if found and `None` otherwise. If the installed NNCF version
-        does not support the default config, the one registered for older NNCF versions is returned instead, if any.
+        Default quantization config for the given model if found and `None` otherwise.
     """
 
     if weight_format is None and quant_mode is None:
         raise ValueError("Either `weight_format` or `quant_mode` must be provided.")
 
-    configs_for_older_nncf = {}
     if weight_format == "int2":
         default_configs_dict = _DEFAULT_2BIT_WQ_CONFIGS
     elif weight_format == "int3":
@@ -926,23 +958,12 @@ def get_default_quantization_config(
         default_configs_dict = _DEFAULT_4BIT_WQ_CONFIGS
     elif weight_format == "int8":
         default_configs_dict = _DEFAULT_8BIT_WQ_CONFIGS
-        configs_for_older_nncf = _DEFAULT_8BIT_WQ_CONFIGS_FOR_OLDER_NNCF
     elif quant_mode == "int8":
         default_configs_dict = _DEFAULT_INT8_FQ_CONFIGS
     else:
         return None
 
-    config = _find_model_config(model_id_or_path, default_configs_dict)
-    missing_nncf_version = _get_missing_nncf_version(config)
-    if missing_nncf_version is not None:
-        logger.warning(
-            f"The default {weight_format or quant_mode} config of {model_id_or_path} needs "
-            f"nncf>={missing_nncf_version}, so it is replaced with one that the installed nncf version supports, "
-            "which may keep less of the model quality. Please install the latest nncf version, e.g. with "
-            "`pip install -U nncf`."
-        )
-        config = _find_model_config(model_id_or_path, configs_for_older_nncf)
-    return config
+    return _find_model_config(model_id_or_path, default_configs_dict)
 
 
 def _find_model_config(model_id_or_path: str, default_configs_dict: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -962,29 +983,6 @@ def _find_model_config(model_id_or_path: str, default_configs_dict: Dict[str, An
         if model_path.name == short_id:
             return config
 
-    return None
-
-
-def _get_missing_nncf_version(quantization_config: Optional[Dict[str, Any]]) -> Optional[str]:
-    """
-    Returns the NNCF version that the given quantization config needs if the installed NNCF version is older, and
-    `None` otherwise. So far, only group-wise int8 weight compression needs a newer NNCF version: NNCF supports it
-    since 3.5.0.
-    """
-    if quantization_config is None:
-        return None
-
-    if "quantization_configs" in quantization_config:  # a config per submodel
-        configs = quantization_config["quantization_configs"].values()
-    else:
-        configs = [quantization_config]
-    for config in configs:
-        # The data type of the weights is given either by `dtype` or by `bits`, which is 8 by default
-        is_int8 = (config.get("dtype") or f"int{config.get('bits', 8)}") == "int8"
-        # Only the release counts: a development build of NNCF 3.5.0 (3.5.0.dev0+<commit>) supports group-wise int8
-        # weight compression only if it includes the commit that added it, which its version does not tell
-        if is_int8 and config.get("group_size") not in (None, -1) and not is_nncf_version(">=", "3.5.0"):
-            return "3.5.0"
     return None
 
 
@@ -1069,6 +1067,8 @@ def _get_compression_mode(
     # Codebook is not supported by scopedconfig.
     if mode == "cb4" and is_nncf_version("<=", "2.19"):
         mode = "cb4_f8e4m3"
+    if mode == "mxfp8":
+        mode = "mxfp8_e4m3"
     return nncf.CompressWeightsMode(mode)
 
 
@@ -1296,8 +1296,9 @@ class OVWeightQuantizationConfig(OVQuantizationConfigBase):
             Indicates whether to apply a scale estimation algorithm that minimizes the L2 error between the original and
             compressed layers. Providing a dataset is required to run scale estimation.
         dtype (`str`, *optional*):
-            Data type weights are compressed to. Possible values: ['int2', 'int3', 'int4', 'int8', 'mxfp4', 'nf4', 'cb4'].
-            Option 'cb4' represents a codebook with 16 fixed fp8 values in E4M3 format.
+            Data type weights are compressed to. Possible values: ['int2', 'int3', 'int4', 'int8', 'mxfp4', 'nf4', 'cb4', 'mxfp8'].
+            Option 'cb4' represents a codebook with 16 fixed fp8 values in E4M3 format. Option 'mxfp8' uses the MX-compliant FP8 format,
+            where E4M3 values share an E8M0 scale within groups of 32 elements.
         qptq (`bool`, *optional*):
             Whether to apply GPTQ algorithm. GPTQ optimizes compressed weights in a layer-wise fashion to minimize the
             difference between activations of a compressed and original layer. Dataset is required to run GPTQ.
@@ -1371,7 +1372,7 @@ class OVWeightQuantizationConfig(OVQuantizationConfigBase):
         lora_correction: bool = None,
         backup_precision: Optional[str] = None,
         statistics_path: Optional[str] = None,
-        group_size_fallback: Optional[str] = None,
+        group_size_fallback: Optional[str] = "ignore",
         dq_group_size: Optional[int] = None,
         scoped_configs: Optional[List[dict]] = None,
         **kwargs,
@@ -1516,11 +1517,17 @@ class OVWeightQuantizationConfig(OVQuantizationConfigBase):
         if self.dtype is None:
             self.dtype = {2: "int2", 3: "int3", 4: "int4", 8: "int8"}[self.bits]
 
-        if self.dtype not in ["int2", "int3", "int4", "int8", "mxfp4", "nf4", "cb4"]:
+        if self.dtype not in ["int2", "int3", "int4", "int8", "mxfp4", "nf4", "cb4", "mxfp8"]:
             raise ValueError(
                 "Weights quantization data type must be one of the following: "
-                f"['int2', 'int3', 'int4', 'int8', 'mxfp4', 'nf4', 'cb4'], but found: {self.dtype}."
+                f"['int2', 'int3', 'int4', 'int8', 'mxfp4', 'nf4', 'cb4', 'mxfp8'], but found: {self.dtype}."
             )
+
+        if self.dtype == "mxfp8" and self.bits != 8:
+            raise ValueError(
+                f"When applying weight compression with '{self.dtype}' data type, the `bits` parameter must be set to 8, but found {self.bits}"
+            )
+
         if self.dtype in ["mxfp4", "nf4", "cb4"]:
             if self.bits != 4:
                 raise ValueError(
@@ -1817,7 +1824,7 @@ class OVConfig(BaseConfig):
             dtype = "_".join(dtypes)
         elif isinstance(quantization_config, _GPTOSSQuantizationConfig):
             dtype = "int4"
-        elif isinstance(quantization_config, _MiniCPMOCRQuantizationConfig):
+        elif isinstance(quantization_config, _TwoStageQuantizationConfig):
             dtype = quantization_config.first_stage.dtype
         else:
             raise ValueError(f"Unsupported type of quantization config: {type(quantization_config)}")
@@ -2068,22 +2075,9 @@ class _GPTOSSQuantizationConfig(QuantizationConfigMixin):
         return result
 
 
-class _MiniCPMOCRQuantizationConfig(OVQuantizationConfigBase):
-    CONFIG_CLASS = "minicpm_ocr"
-
-    # Settings of the two compression passes for the language model of openbmb/MiniCPM-OCR-1.0
-    DEFAULT_FIRST_STAGE = {
-        "bits": 4,
-        "sym": False,
-        "group_size": 64,
-        "ratio": 1.0,
-        "dataset": "textvqa",
-        "num_samples": 32,
-        "quant_method": OVQuantizationMethod.AWQ,
-        "scale_estimation": True,
-        # MLP weights are kept in original precision at the first stage and quantized to int8 at the second
-        "ignored_scope": {"patterns": [".*mlp\\.(gate_proj|up_proj|down_proj)/.*"]},
-    }
+class _TwoStageQuantizationConfig(OVQuantizationConfigBase):
+    CONFIG_CLASS = None
+    DEFAULT_FIRST_STAGE = None
     DEFAULT_SECOND_STAGE = {"bits": 8, "sym": False, "weight_only": True}
 
     def __init__(
@@ -2092,7 +2086,6 @@ class _MiniCPMOCRQuantizationConfig(OVQuantizationConfigBase):
         second_stage: Optional[Union[Dict, OVWeightQuantizationConfig]] = None,
         **kwargs,
     ):
-        """Two-pass weight compression config for the language model of openbmb/MiniCPM-OCR-1.0."""
         kwargs.pop("config_class", None)
         first_stage = self.DEFAULT_FIRST_STAGE if first_stage is None else first_stage
         second_stage = self.DEFAULT_SECOND_STAGE if second_stage is None else second_stage
@@ -2114,6 +2107,28 @@ class _MiniCPMOCRQuantizationConfig(OVQuantizationConfigBase):
         return result
 
 
+class _MiniCPMOCRQuantizationConfig(_TwoStageQuantizationConfig):
+    CONFIG_CLASS = "minicpm_ocr"
+
+    # Settings of the two compression passes for the language model of openbmb/MiniCPM-OCR-1.0
+    DEFAULT_FIRST_STAGE = {
+        "bits": 4,
+        "sym": False,
+        "group_size": 64,
+        "ratio": 1.0,
+        "dataset": "textvqa",
+        "num_samples": 32,
+        "quant_method": OVQuantizationMethod.AWQ,
+        "scale_estimation": True,
+        # MLP weights are kept in original precision at the first stage and quantized to int8 at the second
+        "ignored_scope": {"patterns": [".*mlp\\.(gate_proj|up_proj|down_proj)/.*"]},
+    }
+
+
+class _Qwen4QuantizationConfig(_TwoStageQuantizationConfig):
+    CONFIG_CLASS = "qwen4"
+
+
 def _quantization_config_from_dict(config_dict: Dict[str, Any]) -> OVQuantizationConfigBase:
     """
     Helper function to create a quantization config from a dictionary.
@@ -2127,9 +2142,9 @@ def _quantization_config_from_dict(config_dict: Dict[str, Any]) -> OVQuantizatio
     if "quantization_configs" in config_dict:
         return OVPipelineQuantizationConfig.from_dict(config_dict)
 
-    # Check for MiniCPM-OCR quantization config
-    if config_dict.get("config_class") == _MiniCPMOCRQuantizationConfig.CONFIG_CLASS:
-        return _MiniCPMOCRQuantizationConfig.from_dict(config_dict)
+    for config_cls in _TwoStageQuantizationConfig.__subclasses__():
+        if config_dict.get("config_class") == config_cls.CONFIG_CLASS:
+            return config_cls.from_dict(config_dict)
 
     # Check for GPT-OSS quantization config
     if "quantization_config1" in config_dict and "quantization_config2" in config_dict:

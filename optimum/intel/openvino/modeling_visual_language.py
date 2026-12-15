@@ -62,7 +62,11 @@ from optimum.exporters.openvino.stateful import ensure_stateful_is_available, mo
 from optimum.exporters.openvino.utils import save_config
 from optimum.intel.openvino.configuration import OVConfig, OVQuantizationConfigBase, OVWeightQuantizationConfig
 from optimum.intel.openvino.modeling_base import OVBaseModel, OVModelPart
-from optimum.intel.openvino.modeling_decoder import CausalLMOutputWithPast, OVModelForCausalLM
+from optimum.intel.openvino.modeling_decoder import (
+    CausalLMOutputWithPast,
+    OVModelForCausalLM,
+    _pop_generation_cache,
+)
 from optimum.intel.openvino.modeling_dflash import OVDFlashTargetMixin, OVStatefulCacheProxy
 from optimum.intel.openvino.utils import (
     OV_LANGUAGE_MODEL_NAME,
@@ -97,6 +101,11 @@ if is_transformers_version(">=", "5.2"):
 if is_transformers_version(">=", "5.18"):
     from transformers.models.minicpmv4_7.modeling_minicpmv4_7 import MiniCPMV4_7Model
     from transformers.vision_utils import get_vision_nearest_position_ids, get_vision_window_index
+
+
+if is_transformers_version(">=", "5.26.0"):
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpModel
+    from transformers.vision_utils import get_vision_interpolation_indices_and_weights, get_vision_position_ids
 
 
 if TYPE_CHECKING:
@@ -236,7 +245,10 @@ class OVModelWithEmbedForCausalLM(OVModelForCausalLM):
             if past_len:
                 position_ids = position_ids[..., -inputs_embeds.shape[1] :]
 
-            if self.config.model_type in ["qwen3_5", "qwen3_5_moe"] and position_ids.ndim != 3:
+            if (
+                self.config.model_type in ["qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe", "qwen4"]
+                and position_ids.ndim != 3
+            ):
                 position_ids = np.repeat(np.expand_dims(position_ids, 0), 4, axis=0)
             elif (
                 self.config.model_type in ["qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_asr"]
@@ -287,6 +299,12 @@ class OVModelWithEmbedForCausalLM(OVModelForCausalLM):
             if per_layer_inputs is None:
                 raise ValueError("Expected 'per_layer_inputs', but it was not passed")
             inputs["per_layer_inputs"] = torch.Tensor(per_layer_inputs)
+
+        if "ngram_embeddings" in self.input_names:
+            ngram_embeddings = kwargs.pop("ngram_embeddings", None)
+            if ngram_embeddings is None:
+                raise ValueError("Expected 'ngram_embeddings', but it was not passed")
+            inputs["ngram_embeddings"] = ngram_embeddings
 
         return inputs
 
@@ -448,6 +466,27 @@ class OVMTPModel(OVModelPart):
         return self.request(inputs)
 
 
+class OVNGramEmbeddings(OVModelPart):
+    """Hashed n-gram embeddings of the PLE layers."""
+
+    _model_name = "ngram_embeddings"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # only the CPU plugin computes the int64 hash right
+        self._device_override = "CPU"
+
+    def compile(self):
+        if "cpu" not in self.parent_model._device.lower():
+            self.ov_config = {}  # the options of the main device
+        super().compile()
+
+    def forward(self, input_ids, ngram_history):
+        self.compile()
+        result = self.request({"input_ids": input_ids, "ngram_history": ngram_history})
+        return result[0], result[1]
+
+
 class OVAudioEmbeddings(OVModelPart):
     _model_name = "audio_embeddings"
 
@@ -496,15 +535,35 @@ class OVQwen3AudioEncoder(OVAudioEncoder):
         chunk_lengths[tail_chunk_index] = feature_lens % (n_window * 2)
         chunk_lengths[chunk_lengths == 0] = n_window * 2
 
-        chunk_list = audio_flat.T.split(chunk_lengths.tolist(), dim=0)
-        padded_feature = torch.nn.utils.rnn.pad_sequence(chunk_list, batch_first=True).transpose(1, 2)
-        chunk_output_lens = _get_feat_extract_output_lengths(chunk_lengths)
+        R = n_window_infer // (n_window * 2)
+        chunk_list = list(audio_flat.T.split(chunk_lengths.tolist(), dim=0))
+        real_output_lens = _get_feat_extract_output_lengths(chunk_lengths).tolist()
+        pad_chunk_frames = int(chunk_lengths.max())
+        num_mels = audio_flat.shape[0]
+
+        # Pad every audio's chunk count up to a multiple of R = n_window_infer // (n_window * 2),
+        # by appending empty (fully masked) conv chunks. The appended chunks carry no valid tokens
+        # and are dropped again by `_compact_features`, so they do not change the output.
+        padded_chunk_list = []
+        padded_chunk_output_lens = []
+        cursor = 0
+        for audio_chunk_count in chunk_num.tolist():
+            for _ in range(audio_chunk_count):
+                padded_chunk_list.append(chunk_list[cursor])
+                padded_chunk_output_lens.append(real_output_lens[cursor])
+                cursor += 1
+            for _ in range((-audio_chunk_count) % R):
+                padded_chunk_list.append(audio_flat.new_zeros(pad_chunk_frames, num_mels))
+                padded_chunk_output_lens.append(0)
+
+        padded_feature = torch.nn.utils.rnn.pad_sequence(padded_chunk_list, batch_first=True).transpose(1, 2)
+        chunk_output_lens = torch.tensor(padded_chunk_output_lens, dtype=torch.long)
         padded_mask_after_cnn = torch.nn.utils.rnn.pad_sequence(
-            [torch.ones(length, dtype=torch.bool) for length in chunk_output_lens],
+            [torch.ones(length, dtype=torch.bool) for length in padded_chunk_output_lens],
             batch_first=True,
         )
 
-        window_aftercnn = padded_mask_after_cnn.shape[-1] * (n_window_infer // (n_window * 2))
+        window_aftercnn = padded_mask_after_cnn.shape[-1] * R
         cu_chunk_lens = [0]
         for cnn_len in aftercnn_lens:
             cnn_len_val = cnn_len.item()
@@ -867,6 +926,7 @@ MODEL_PARTS_CLS_MAPPING = {
     "code_predictor": OVCodePredictorDecoder,
     "code2wav": OVCode2Wav,
     "mtp": OVMTPModel,
+    "ngram_embeddings": OVNGramEmbeddings,
 }
 
 
@@ -1338,6 +1398,9 @@ class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, GenerationMixin
             and extra_outputs
         ):
             additional_kwargs["per_layer_inputs"] = extra_outputs[0]
+
+        if self.config.model_type in ("qwen4_exp", "qwen4_moe", "qwen4") and extra_outputs:
+            additional_kwargs["ngram_embeddings"] = extra_outputs[0]
 
         return self.language_model.forward(
             input_ids=None,
@@ -2948,6 +3011,154 @@ class _OVMiniCPMOForCausalLM(_OVMiniCPMVForCausalLM):
         prompt = processor.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = processor([prompt], [image], return_tensors="pt")
         inputs.pop("image_sizes", None)
+        return inputs
+
+
+class _OVMiniCPMV4_6ForCausalLM(OVModelForVisualCausalLM):
+    @staticmethod
+    def _position_ids(h, w, num_patches_per_side):
+        # Interpolated position ids for the vision embeddings (bucketize), see
+        # MiniCPMV4_6VisionEmbeddings.forward.
+        boundaries = torch.arange(1 / num_patches_per_side, 1.0, 1 / num_patches_per_side)
+        fractional_h = torch.arange(0, 1 - 1e-6, 1 / h)
+        fractional_w = torch.arange(0, 1 - 1e-6, 1 / w)
+        bucket_h = torch.bucketize(fractional_h, boundaries, right=True)
+        bucket_w = torch.bucketize(fractional_w, boundaries, right=True)
+        pos_ids = (bucket_h[:, None] * num_patches_per_side + bucket_w).flatten()
+        return pos_ids.unsqueeze(0)
+
+    @staticmethod
+    def _grouping_index(h, w, kernel_h, kernel_w):
+        # Permutation that groups a ``h x w`` patch grid into row-major
+        # ``kernel_h x kernel_w`` blocks. Shared by both the intermediate
+        # window-attention merger (window_index) and the final downsample
+        # merger (merge_index) since they use the same spatial grouping.
+        index = torch.arange(h * w).reshape(h, w)
+        index = index.reshape(h // kernel_h, kernel_h, w // kernel_w, kernel_w)
+        index = index.permute(0, 2, 1, 3).reshape(-1)
+        return index
+
+    def get_vision_embeddings(self, pixel_values, input_ids=None, **kwargs):
+        if input_ids is not None and input_ids.shape[1] == 1:
+            return None
+        target_sizes = kwargs.get("target_sizes")
+        if target_sizes is None or pixel_values is None:
+            return None
+        if not isinstance(target_sizes, torch.Tensor):
+            target_sizes = torch.as_tensor(target_sizes)
+        target_sizes = target_sizes.reshape(-1, 2)
+
+        vision_config = self.config.vision_config
+        patch_size = vision_config.patch_size
+        num_patches_per_side = vision_config.image_size // patch_size
+        window_h, window_w = vision_config.window_kernel_size
+        merge_h, merge_w = self.config.merge_kernel_size
+
+        features = []
+        column = 0
+        for image_index in range(target_sizes.shape[0]):
+            grid_h = int(target_sizes[image_index, 0])
+            grid_w = int(target_sizes[image_index, 1])
+            num_patches = grid_h * grid_w
+            single_pixel_values = pixel_values[:, :, :, column : column + patch_size * num_patches]
+            column += patch_size * num_patches
+            position_ids = self._position_ids(grid_h, grid_w, num_patches_per_side)
+            window_index = self._grouping_index(grid_h, grid_w, window_h, window_w)
+            # the final merger operates on the window-downsampled grid
+            merge_index = self._grouping_index(grid_h // window_h, grid_w // window_w, merge_h, merge_w)
+            output = self.vision_embeddings(
+                pixel_values=single_pixel_values,
+                position_ids=position_ids,
+                window_index=window_index,
+                merge_index=merge_index,
+            ).last_hidden_state
+            features.append(torch.from_numpy(output))
+        return features
+
+    def merge_vision_text_embeddings(
+        self, vision_embeds, inputs_embeds, input_ids=None, attention_mask=None, position_ids=None, **kwargs
+    ):
+        image_features = torch.cat(vision_embeds, dim=0) if isinstance(vision_embeds, (list, tuple)) else vision_embeds
+        if isinstance(inputs_embeds, np.ndarray):
+            inputs_embeds = torch.from_numpy(inputs_embeds)
+        image_features = image_features.to(inputs_embeds.dtype)
+        image_mask = (input_ids == self.config.image_token_id).unsqueeze(-1).expand_as(inputs_embeds)
+        inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_features)
+        return inputs_embeds, attention_mask, position_ids
+
+    def forward(
+        self,
+        input_ids,
+        pixel_values=None,
+        past_key_values=None,
+        inputs_embeds=None,
+        attention_mask=None,
+        position_ids=None,
+        target_sizes=None,
+        **kwargs,
+    ):
+        # ``target_sizes`` carries the per-image NaViT patch grid required by the
+        # vision submodel. It is declared explicitly so that transformers'
+        # ``_validate_model_kwargs`` accepts it; the base ``forward`` forwards it
+        # to ``get_multimodal_embeddings`` through ``**kwargs``.
+        return super().forward(
+            input_ids,
+            pixel_values=pixel_values,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            target_sizes=target_sizes,
+            **kwargs,
+        )
+
+    def prepare_inputs_for_generation(
+        self,
+        input_ids,
+        past_key_values=None,
+        inputs_embeds=None,
+        pixel_values=None,
+        attention_mask=None,
+        **kwargs,
+    ):
+        model_inputs = super().prepare_inputs_for_generation(
+            input_ids=input_ids,
+            past_key_values=past_key_values,
+            inputs_embeds=inputs_embeds,
+            pixel_values=pixel_values,
+            attention_mask=attention_mask,
+            **kwargs,
+        )
+        model_inputs["target_sizes"] = kwargs.get("target_sizes")
+        return model_inputs
+
+    @staticmethod
+    def preprocess_inputs(
+        text: str,
+        image: Optional["Image"] = None,
+        processor: Optional[AutoImageProcessor] = None,
+        tokenizer: Optional[PreTrainedTokenizer] = None,
+        config: Optional[PretrainedConfig] = None,
+        video: Optional["VideoInput"] = None,
+        audio: Optional[np.ndarray] = None,
+    ):
+        if processor is None:
+            raise ValueError("Processor is required.")
+        if audio is not None:
+            raise ValueError("Audio input is not supported")
+        if video is not None:
+            raise ValueError("Video input is not supported")
+        content = [{"type": "text", "text": text}]
+        if image is not None:
+            content = [{"type": "image", "image": image}] + content
+        messages = [{"role": "user", "content": content}]
+        inputs = processor.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=True,
+            return_dict=True,
+            return_tensors="pt",
+        )
         return inputs
 
 
@@ -8200,6 +8411,242 @@ if is_transformers_version(">=", "5.15"):
     _OVQwen3_5ForCausalLM.get_vision_position_ids = Qwen3_5Model.get_vision_position_ids
 
 
+class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
+    """Qwen3.8-Flash-Next, Qwen4-MoE and Qwen4. `ngram_history` is kept between the generation steps."""
+
+    # `ngram_embeddings` and `mtp` are optional
+    additional_parts = ["vision_embeddings_merger", "vision_embeddings_pos", "ngram_embeddings", "mtp"]
+
+    def __init__(
+        self,
+        language_model: ov.Model,
+        text_embeddings: ov.Model,
+        vision_embeddings: ov.Model,
+        config: PretrainedConfig = None,
+        device: str = "CPU",
+        dynamic_shapes: bool = None,
+        ov_config: Optional[Dict[str, str]] = None,
+        model_save_dir: Optional[Union[str, Path, TemporaryDirectory]] = None,
+        quantization_config: Union[OVWeightQuantizationConfig, Dict] = None,
+        **kwargs,
+    ):
+        if is_transformers_version("<", "5.26.0"):
+            raise Exception(
+                "Qwen4 and Qwen3.8-Flash-Next require transformers >= 5.26.0; earlier versions are not supported."
+            )
+
+        OVModelForVisualCausalLM.__init__(
+            self,
+            language_model=language_model,
+            text_embeddings=text_embeddings,
+            vision_embeddings=vision_embeddings,
+            config=config,
+            device=device,
+            dynamic_shapes=dynamic_shapes,
+            ov_config=ov_config,
+            model_save_dir=model_save_dir,
+            quantization_config=quantization_config,
+            **kwargs,
+        )
+        self.rope_deltas = None  # cache rope_deltas here
+        self.ngram_history = None  # previous ngram_size - 1 tokens of every sequence
+
+        vision_config = config.vision_config
+        self.num_grid_per_side = int(vision_config.num_position_embeddings**0.5)
+        self.spatial_merge_size = vision_config.spatial_merge_size
+        # see Qwen4ExpVisionRotaryEmbedding:
+        # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L1805
+        spatial_dim = vision_config.hidden_size // vision_config.num_heads // 2
+        theta = vision_config.rope_parameters["rope_theta"]
+        self.vision_inv_freq = 1.0 / (theta ** (torch.arange(0, spatial_dim, 2, dtype=torch.float) / spatial_dim))
+
+        text_config = config.text_config
+        eos_token_id = text_config.eos_token_id
+        self.ngram_eos_token_id = eos_token_id[0] if isinstance(eos_token_id, list) else eos_token_id
+        # `qwen4` has no n-gram parameters
+        self.ngram_context_length = getattr(text_config, "ngram_size", 1) - 1
+
+    def rot_pos_emb(self, grid_thw):
+        # Qwen4ExpVisionRotaryEmbedding.forward without cos / sin, that are in the merger model:
+        # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L1846
+        position_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size)
+        return (position_ids[..., None].float() * self.vision_inv_freq).flatten(1)
+
+    def fast_pos_embed_interpolate(self, grid_thw):
+        # see Qwen4ExpVisionModel.forward, `pos_embed` is a separate model:
+        # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L2081
+        indices, weights = get_vision_interpolation_indices_and_weights(
+            grid_thw,
+            num_grid_per_side=self.num_grid_per_side,
+            mode="bilinear",
+            align_corners=True,
+            spatial_merge_size=self.spatial_merge_size,
+        )
+        pos_embeds = torch.from_numpy(self.vision_embeddings_pos(indices.T.contiguous()))  # [taps, patches, C]
+        return (pos_embeds * weights.T[:, :, None]).sum(0)
+
+    def get_mm_token_type_ids(self, input_ids):
+        # text (0), image (1), video (2)
+        mm_token_type_ids = torch.zeros_like(input_ids, dtype=torch.int32)
+        mm_token_type_ids[input_ids == self.config.image_token_id] = 1
+        mm_token_type_ids[input_ids == self.config.video_token_id] = 2
+        return mm_token_type_ids
+
+    def get_rope_index(
+        self,
+        input_ids,
+        mm_token_type_ids=None,
+        image_grid_thw=None,
+        video_grid_thw=None,
+        attention_mask=None,
+        **kwargs,
+    ):
+        if mm_token_type_ids is None or mm_token_type_ids.shape != input_ids.shape:
+            mm_token_type_ids = self.get_mm_token_type_ids(input_ids)
+        return Qwen4ExpModel.get_rope_index(
+            self,
+            input_ids,
+            mm_token_type_ids,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            attention_mask=attention_mask,
+        )
+
+    def get_ngram_embeddings(self, input_ids, attention_mask=None, past_key_values=None):
+        if self.ngram_embeddings is None:
+            # no PLE layers
+            return None
+        batch_size, seq_len = input_ids.shape
+        if past_key_values is None or self.ngram_history is None or self.ngram_history.shape[0] != batch_size:
+            self.ngram_history = np.full(
+                (batch_size, self.ngram_context_length), self.ngram_eos_token_id, dtype=np.int64
+            )
+        if attention_mask is not None and seq_len > 1:
+            # padding is replaced by EOS, see Qwen4ExpTextNGramEmbedding.forward:
+            # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L1249
+            input_ids = torch.where(attention_mask[:, -seq_len:].bool(), input_ids, self.ngram_eos_token_id)
+        ngram_embeddings, self.ngram_history = self.ngram_embeddings(input_ids, self.ngram_history)
+        return ngram_embeddings
+
+    def get_multimodal_embeddings(
+        self,
+        input_ids,
+        pixel_values=None,
+        attention_mask=None,
+        position_ids=None,
+        pixel_values_videos=None,
+        image_grid_thw=None,
+        video_grid_thw=None,
+        cache_position=None,
+        **kwargs,
+    ):
+        if cache_position is None:
+            # positions of the current tokens
+            past_length = self.language_model._past_length if kwargs.get("past_key_values") is not None else 0
+            cache_position = torch.arange(past_length, past_length + input_ids.shape[1])
+        inputs_embeds, attention_mask, position_ids = super().get_multimodal_embeddings(
+            input_ids,
+            pixel_values=pixel_values,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            pixel_values_videos=pixel_values_videos,
+            image_grid_thw=image_grid_thw,
+            video_grid_thw=video_grid_thw,
+            cache_position=cache_position,
+            **kwargs,
+        )
+        ngram_embeddings = self.get_ngram_embeddings(input_ids, attention_mask, kwargs.get("past_key_values"))
+        return inputs_embeds, attention_mask, position_ids, ngram_embeddings
+
+    def prepare_inputs_for_generation(
+        self,
+        input_ids,
+        past_key_values=None,
+        attention_mask=None,
+        inputs_embeds=None,
+        position_ids=None,
+        use_cache=True,
+        pixel_values=None,
+        pixel_values_videos=None,
+        image_grid_thw=None,
+        video_grid_thw=None,
+        mm_token_type_ids=None,
+        next_sequence_length=None,
+        **kwargs,
+    ):
+        # `position_ids` are 4D and extended by `generate`
+        past_key_values = _pop_generation_cache(past_key_values, kwargs)
+        if inputs_embeds is not None:
+            raise ValueError("Qwen3.8-Flash-Next generation needs `input_ids` to compute the n-gram embeddings.")
+        if past_key_values is not None:
+            input_ids = input_ids[:, -(next_sequence_length or 1) :]
+            pixel_values = None
+            pixel_values_videos = None
+        if position_ids is not None:
+            position_ids = position_ids[..., -input_ids.shape[1] :]
+        return {
+            "input_ids": input_ids,
+            "inputs_embeds": None,
+            "position_ids": position_ids,
+            "past_key_values": past_key_values,
+            "use_cache": use_cache,
+            "attention_mask": attention_mask,
+            "pixel_values": pixel_values,
+            "pixel_values_videos": pixel_values_videos,
+            "image_grid_thw": image_grid_thw,
+            "video_grid_thw": video_grid_thw,
+        }
+
+    def _update_model_kwargs_for_generation(self, outputs, model_kwargs, *args, **kwargs):
+        model_kwargs = super()._update_model_kwargs_for_generation(outputs, model_kwargs, *args, **kwargs)
+        # see `_pop_generation_cache`
+        model_kwargs["cache"] = outputs.past_key_values
+        return model_kwargs
+
+    def _reorder_cache(self, past_key_values, beam_idx):
+        if self.ngram_history is not None:
+            self.ngram_history = self.ngram_history[np.asarray(beam_idx)]
+        return super()._reorder_cache(past_key_values, beam_idx)
+
+    def _expand_inputs_for_generation(self, expand_size=1, is_encoder_decoder=False, input_ids=None, **model_kwargs):
+        # Analogue of GenerationMixin._expand_multimodal_outputs:
+        # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/generation/utils.py#L1147
+        # Why: transformers expands the encoded images and videos, here they are encoded in `forward`.
+        vision_inputs = {}
+        if expand_size > 1:
+            merge_size = self.config.vision_config.spatial_merge_size
+            for pixels_name, grid_name, token_id in (
+                ("pixel_values", "image_grid_thw", self.config.image_token_id),
+                ("pixel_values_videos", "video_grid_thw", self.config.video_token_id),
+            ):
+                pixels, grid = model_kwargs.pop(pixels_name, None), model_kwargs.pop(grid_name, None)
+                if pixels is None or grid is None:
+                    continue
+                # number of images / videos per prompt
+                num_tokens = (grid.prod(dim=-1) // merge_size**2).cumsum(0)
+                ends = torch.searchsorted(num_tokens, (input_ids == token_id).sum(dim=-1).cumsum(0))
+                # no placeholders: an empty group
+                ends = torch.where((input_ids == token_id).any(dim=-1), ends + 1, -1).cummax(0).values.clamp(min=0)
+                counts = torch.diff(ends, prepend=ends.new_zeros(1)).tolist()
+                grids = torch.split(grid, counts)
+                patches = torch.split(pixels, [int(g.prod(dim=-1).sum()) for g in grids])
+                vision_inputs[pixels_name] = torch.cat([p.repeat(expand_size, 1) for p in patches])
+                vision_inputs[grid_name] = torch.cat([g.repeat(expand_size, 1) for g in grids])
+        input_ids, model_kwargs = super()._expand_inputs_for_generation(
+            expand_size=expand_size, is_encoder_decoder=is_encoder_decoder, input_ids=input_ids, **model_kwargs
+        )
+        return input_ids, {**model_kwargs, **vision_inputs}
+
+    def generate(self, *args, **kwargs):
+        self.ngram_history = None
+        return super().generate(*args, **kwargs)
+
+
+if is_transformers_version(">=", "5.26.0"):
+    _OVQwen4ExpForCausalLM.get_placeholder_mask = Qwen4ExpModel.get_placeholder_mask
+    _OVQwen4ExpForCausalLM.get_vision_position_ids = Qwen4ExpModel.get_vision_position_ids
+
+
 class _OVMuseGlimmerForCausalLM(OVModelForVisualCausalLM):
     """OpenVINO runtime for the native MuseGlimmer VLM.
 
@@ -9150,6 +9597,7 @@ MODEL_TYPE_TO_CLS_MAPPING = {
     "llava_next_video": _OVLlavaNextVideoForCausalLM,
     "mistral3": _OVMistral3ForCausalLM,
     "minicpmv": _OVMiniCPMVForCausalLM,
+    "minicpmv4_6": _OVMiniCPMV4_6ForCausalLM,
     "minicpmv4_7": _OVMiniCPMV4_7ForCausalLM,
     "minicpm_ocr": _OVMiniCPMOcrForCausalLM,
     "llava-qwen2": _OVNanoLlavaForCausalLM,
@@ -9175,6 +9623,9 @@ MODEL_TYPE_TO_CLS_MAPPING = {
     "qwen3_5_text": _OVQwen3_5ForCausalLM,
     "qwen3_5_moe": _OVQwen3_5ForCausalLM,
     "qwen3_5_moe_text": _OVQwen3_5ForCausalLM,
+    "qwen4_exp": _OVQwen4ExpForCausalLM,
+    "qwen4_moe": _OVQwen4ExpForCausalLM,
+    "qwen4": _OVQwen4ExpForCausalLM,
     "qwen3_omni_moe": _OVQwen3OmniMoeForCausalLM,
     "minicpmo": _OVMiniCPMOForCausalLM,
     "videochat_flash_qwen": _OVVideoChatFlashQwenForCausalLM,

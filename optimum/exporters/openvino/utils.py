@@ -14,6 +14,7 @@
 
 import inspect
 import logging
+import os
 import re
 from collections import namedtuple
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from packaging.version import Version
-from transformers import AutoImageProcessor, PretrainedConfig
+from transformers import AutoImageProcessor, PretrainedConfig, ProcessorMixin
 from transformers.utils import is_torch_available
 
 from openvino import Dimension, PartialShape, Symbol
@@ -126,20 +127,20 @@ def is_auto_compression_disabled(model: Any) -> bool:
     model in `_DEFAULT_8BIT_WQ_CONFIGS` (e.g. LTX-2.3, LTX-2.5), which is tuned to keep the quality,
     if the installed NNCF version supports it.
 
-    Both supported pipelines are listed explicitly: `LTX2ImageToVideoPipeline` does not subclass
-    `LTX2Pipeline`, and they are the only two LTX-2 classes this exporter registers (see
-    `_DIFFUSERS_TASKS_TO_MODEL_MAPPINGS` in `model_configs.py`).
+    Every LTX-2 pipeline this exporter registers (see `_DIFFUSERS_TASKS_TO_MODEL_MAPPINGS` in
+    `model_configs.py`) is listed explicitly: `LTX2ImageToVideoPipeline` and `LTX2ConditionPipeline`
+    do not subclass `LTX2Pipeline`.
     """
     if not is_diffusers_available():
         return False
 
     try:
-        from diffusers import LTX2ImageToVideoPipeline, LTX2Pipeline
+        from diffusers import LTX2ConditionPipeline, LTX2ImageToVideoPipeline, LTX2Pipeline
     except ImportError:
         # LTX-2 was added in diffusers 0.38.0.
         return False
 
-    return isinstance(model, (LTX2Pipeline, LTX2ImageToVideoPipeline))
+    return isinstance(model, (LTX2Pipeline, LTX2ImageToVideoPipeline, LTX2ConditionPipeline))
 
 
 def has_ltx2_extended_guidance_inputs(config: Any) -> bool:
@@ -638,6 +639,7 @@ MULTI_MODAL_TEXT_GENERATION_MODELS = [
     "internvl_chat",
     "maira2",
     "minicpmv",
+    "minicpmv4_6",
     "minicpmv4_7",
     "minicpm_ocr",
     "phi3_v",
@@ -662,6 +664,9 @@ MULTI_MODAL_TEXT_GENERATION_MODELS = [
     "qwen3_omni_moe",
     "qwen3_asr",
     "muse_glimmer",
+    "qwen4_exp",
+    "qwen4_moe",
+    "qwen4",
     "lfm3_vl",
     "lfm3_omni",
 ]
@@ -679,6 +684,10 @@ SSM_MODELS = [
     "qwen3_next",
     "qwen3_5_text",
     "qwen3_5_moe_text",
+    "qwen4_exp_text",
+    "qwen4_moe_text",
+    "qwen4_text",
+    "qwen4_exp_mtp",
 ]
 
 
@@ -1035,7 +1044,32 @@ def load_preprocessors(
             preprocessors.append(load_minicpmv4_7_processor(src_name_or_path, subfolder=subfolder))
         except Exception as ex:
             logger.warning(f"MiniCPM-V 4.7 processor could not be loaded from {src_name_or_path}: {ex}")
+    if model_type == "qwen4_moe" and not any(isinstance(p, ProcessorMixin) for p in preprocessors):
+        # the root tokenizer and processor need remote code
+        try:
+            tokenizer, processor = load_qwen4_moe_processor(src_name_or_path, subfolder=subfolder)
+            # the root tokenizer has no chat template
+            preprocessors = [tokenizer, processor, processor.image_processor, processor.video_processor]
+        except Exception as ex:
+            logger.warning(f"Qwen4-MoE processor could not be loaded from {src_name_or_path}: {ex}")
     return preprocessors
+
+
+def load_qwen4_moe_processor(model_name_or_path: Union[str, Path], subfolder: str = ""):
+    from transformers import AutoTokenizer, Qwen3VLProcessor
+
+    # Why: the configs in the root refer to remote code, and the tokenizer there (tiktoken) has no chat template.
+    # `tokenizer-compat` of the checkpoint has the tokenizer and the chat template for transformers.
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_name_or_path, subfolder=os.path.join(subfolder, "tokenizer-compat"), trust_remote_code=False
+    )
+    processor = Qwen3VLProcessor.from_pretrained(model_name_or_path, subfolder=subfolder, tokenizer=tokenizer)
+    processor.chat_template = tokenizer.chat_template
+    for component in (tokenizer, processor, processor.image_processor, processor.video_processor):
+        # do not save references to remote code
+        if hasattr(component, "auto_map"):
+            del component.auto_map
+    return tokenizer, processor
 
 
 # TODO: remove load_minicpmv4_7_processor once official 4.7 checkpoints are published

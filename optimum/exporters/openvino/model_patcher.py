@@ -14,6 +14,7 @@
 
 import copy
 import functools
+import importlib
 import inspect
 import json
 import logging
@@ -57,7 +58,12 @@ from transformers.utils import ModelOutput
 
 from optimum.exporters.openvino._ov_ops import convert_recurrent_attention_cell, convert_recurrent_selective_ssm_cell
 from optimum.exporters.openvino.base import OpenVINOConfig
-from optimum.exporters.openvino.dflash_utils import parse_and_validate_dspark_config
+from optimum.exporters.openvino.dflash_utils import (
+    DFLASH_ARCHITECTURES,
+    config_architecture,
+    parse_and_validate_dflash_config,
+    parse_and_validate_dspark_config,
+)
 from optimum.exporters.openvino.patching_utils import (
     ModelPatcher,
     eager_mask_without_vmap,
@@ -3738,12 +3744,19 @@ def _qwenimage21_apply_rotary_emb(x, cos, sin):
 # several passes over data-dependent segments, neither of which traces. This single-pass version takes the real
 # (cos, sin) table and a dense additive block-causal mask, and fuses to `ScaledDotProductAttention`.
 # Original code: https://github.com/huggingface/diffusers/blob/344d6e7300716ff245d5941bc1fe3e95ad8cd1c3/src/diffusers/models/transformers/transformer_qwenimage21.py#L474-L548 (QwenImage21AttnProcessor) and https://github.com/huggingface/diffusers/blob/344d6e7300716ff245d5941bc1fe3e95ad8cd1c3/src/diffusers/models/transformers/transformer_qwenimage21.py#L392-L459
+# The prefix KV cache is threaded through the blocks' `layer_cache` argument: the processor appends the current tokens'
+# prefix rows (all of the prefix on the prefill call, none on the cached calls) to the past prefix keys/values, hands
+# that back as the present cache and attends over it followed by the current target rows. The prefix tokens lead the
+# processed sequence, so these keys are in the same order as the cached prefix followed by all current tokens. The
+# present cache being `cat([past, new])` that also feeds the attention is the decoder KV cache layout, which the
+# existing stateful transformation turns into state and the plugins update in place.
 def _qwenimage21_attn_processor_call(
     self,
     attn,
     hidden_states,
     attention_mask=None,
     rotary_emb=None,
+    layer_cache=None,
     **kwargs,
 ):
     query = attn.to_q(hidden_states).unflatten(-1, (attn.heads, -1))
@@ -3760,6 +3773,21 @@ def _qwenimage21_attn_processor_call(
     query = query.transpose(1, 2)
     key = key.transpose(1, 2)
     value = value.transpose(1, 2)
+    if layer_cache is not None:
+        # The present cache keeps the type of the past one, since the state that replaces them has a single type.
+        past_key, past_value = layer_cache.past_key, layer_cache.past_value
+        layer_cache.present_key = torch.cat(
+            [past_key, torch.index_select(key, 2, layer_cache.prefix_idx).to(past_key.dtype)], dim=2
+        )
+        layer_cache.present_value = torch.cat(
+            [past_value, torch.index_select(value, 2, layer_cache.prefix_idx).to(past_value.dtype)], dim=2
+        )
+        key = torch.cat(
+            [layer_cache.present_key.to(key.dtype), torch.index_select(key, 2, layer_cache.target_idx)], dim=2
+        )
+        value = torch.cat(
+            [layer_cache.present_value.to(value.dtype), torch.index_select(value, 2, layer_cache.target_idx)], dim=2
+        )
     hidden_states = F.scaled_dot_product_attention(query, key, value, attn_mask=attention_mask)
     hidden_states = hidden_states.transpose(1, 2).flatten(2, 3).type_as(query)
 
@@ -3767,13 +3795,28 @@ def _qwenimage21_attn_processor_call(
     return attn.to_out[1](hidden_states)
 
 
+class _QwenImage21TracedLayerCache:
+    def __init__(self, past_key, past_value, prefix_idx, target_idx):
+        self.past_key = past_key
+        self.past_value = past_value
+        self.prefix_idx = prefix_idx
+        self.target_idx = target_idx
+        self.present_key = None
+        self.present_value = None
+
+
 # The original forward assembles the joint text/image sequence with a boolean-mask scatter and Python loops over
 # `img_shapes`, builds a complex rotary table and drives a KV cache, none of which traces. Every data-dependent tensor
 # is computed on the host (OVModelQwenImage21Transformer) and passed in as a graph input:
-#   - `gather_idx` builds the joint sequence from cat([txt, img]) with one index_select;
+#   - `gather_idx` builds the processed tokens from cat([txt, img]) with one index_select;
 #   - `cos`/`sin` are the real-valued rotary table;
-#   - `attn_mask` is the dense additive block-causal mask;
+#   - `attn_mask` is the dense additive mask of the processed tokens over cat([past, processed]) keys;
 #   - `modulation_mask` is `target_token_mask`, which picks each token's modulation row.
+# The text and condition-image keys/values do not depend on the timestep or the latents (`causal_condition`), so they
+# are the prefix KV cache: `past_key_values` holds them for every block (empty on the prefill call) and `present`
+# returns it with the processed tokens' prefix rows (the ones with `modulation_mask == False`) appended. These are the
+# decoder KV cache inputs/outputs, which the stateful export turns into OpenVINO state, so the cached calls process only
+# the target tokens.
 # Original code: https://github.com/huggingface/diffusers/blob/344d6e7300716ff245d5941bc1fe3e95ad8cd1c3/src/diffusers/models/transformers/transformer_qwenimage21.py#L847-L1018
 def _qwenimage21_transformer_forward(
     self,
@@ -3785,6 +3828,7 @@ def _qwenimage21_transformer_forward(
     gather_idx,
     attn_mask,
     modulation_mask,
+    past_key_values,
 ):
     txt = self.txt_in(encoder_hidden_states)
     img = self.img_in(hidden_states)
@@ -3798,17 +3842,25 @@ def _qwenimage21_transformer_forward(
     modulation = self.modulation(temb)
 
     rotary_emb = (cos, sin)
-    for block in self.transformer_blocks:
+    # NonZero keeps the prefix row count dynamic: the prefill call has prefix rows, the cached calls have none.
+    prefix_idx = torch.nonzero(~modulation_mask).squeeze(1)
+    target_idx = torch.nonzero(modulation_mask).squeeze(1)
+    layer_caches = []
+    for block, (past_key, past_value) in zip(self.transformer_blocks, past_key_values):
+        layer_cache = _QwenImage21TracedLayerCache(past_key, past_value, prefix_idx, target_idx)
         joint = block(
             hidden_states=joint,
             modulation=modulation,
             rotary_emb=rotary_emb,
             attention_mask=attn_mask,
             target_token_mask=modulation_mask,
+            layer_cache=layer_cache,
         )
+        layer_caches.append(layer_cache)
 
     joint = self.norm_out(joint, temb, modulation_mask)
-    return self.proj_out(joint)
+    present = tuple((cache.present_key, cache.present_value) for cache in layer_caches)
+    return self.proj_out(joint), present
 
 
 # Swaps in `_qwenimage21_transformer_forward` and the single-pass attention processor call.
@@ -4082,6 +4134,96 @@ class MiniCPMVImageEmbeddingsModelPatcher(ModelPatcher):
         if is_torch_version(">=", "2.0.0"):
             for layer in self._model.encoder.layers:
                 layer.self_attn.forward = layer.self_attn._orig_forward
+
+
+# Original code: https://github.com/huggingface/transformers/blob/v5.22.1/src/transformers/models/minicpmv4_6/modeling_minicpmv4_6.py#L604
+def _minicpmv4_6_vision_embeddings_forward(self, pixel_values, position_ids, window_index, merge_index):
+    """Traceable forward for the MiniCPM-V-4.6 vision tower + merger.
+
+    Runs the whole ``get_image_features`` pipeline (patch embeddings, encoder,
+    intermediate window-attention merger, remaining encoder, post layernorm and
+    the final downsample merger) for a single NaViT-packed image.
+
+    The data-dependent index tensors (``position_ids`` for the interpolated
+    position embeddings, ``window_index`` for the window-attention merger and
+    ``merge_index`` for the final merger) are precomputed on the runtime side
+    and passed as inputs, so the traced graph stays dynamic w.r.t. the number
+    of visual patches. All spatial ``reshape``/``permute`` groupings of the
+    original implementation are expressed as ``index_select`` + ``reshape`` so
+    the graph is valid for any image resolution.
+    """
+    vision_tower = self.model.vision_tower
+    merger = self.model.merger
+    window_h, window_w = vision_tower.vit_merger.window_kernel_size
+    window_size = window_h * window_w
+    merge_h, merge_w = merger.merge_kernel_size
+
+    # patch embeddings + interpolated position embeddings
+    patch_embeds = vision_tower.embeddings.patch_embedding(pixel_values)
+    hidden_states = patch_embeds.flatten(2).transpose(1, 2)
+    hidden_states = hidden_states + vision_tower.embeddings.position_embedding(position_ids)
+
+    insert_layer_id = vision_tower.config.insert_layer_id
+    for layer_index, encoder_layer in enumerate(vision_tower.encoder.layers):
+        residual = hidden_states
+        hidden_states = encoder_layer.layer_norm1(hidden_states)
+        hidden_states, _ = _minicpmv4_7_vision_attention_forward(encoder_layer.self_attn, hidden_states)
+        hidden_states = residual + hidden_states
+        residual = hidden_states
+        hidden_states = encoder_layer.layer_norm2(hidden_states)
+        hidden_states = encoder_layer.mlp(hidden_states)
+        hidden_states = residual + hidden_states
+
+        if layer_index == insert_layer_id:
+            vit_merger = vision_tower.vit_merger
+            residual = hidden_states
+            merged = vit_merger.layer_norm1(hidden_states)
+            merged = merged.index_select(1, window_index)
+            batch, seq_len, embed_dim = merged.shape
+            merged = merged.reshape(-1, window_size, embed_dim)
+            merged, _ = _minicpmv4_7_vision_attention_forward(vit_merger.self_attn, merged)
+            merged = merged.reshape(batch, seq_len, embed_dim)
+            merged = merged.index_select(1, torch.argsort(window_index))
+            hidden_states = residual + merged
+            # channel-wise 2x2 window merge expressed as index_select + reshape
+            regrouped = hidden_states[0].index_select(0, window_index)
+            embed_dim = regrouped.shape[-1]
+            merged_tokens = regrouped.reshape(-1, window_size * embed_dim)
+            merge_residual = regrouped.reshape(-1, window_size, embed_dim).mean(dim=1)
+            merged_tokens = vit_merger.pre_norm(merged_tokens)
+            merged_tokens = vit_merger.linear_1(merged_tokens)
+            merged_tokens = vit_merger.act(merged_tokens)
+            merged_tokens = vit_merger.linear_2(merged_tokens)
+            hidden_states = (merged_tokens + merge_residual).unsqueeze(0)
+
+    hidden_states = vision_tower.post_layernorm(hidden_states)
+
+    # final downsample merger (16x mode) expressed as index_select + reshape
+    downsample_mlp = merger.mlp[0]
+    regrouped = hidden_states[0].index_select(0, merge_index)
+    embed_dim = regrouped.shape[-1]
+    merged_tokens = regrouped.reshape(-1, merge_h * merge_w * embed_dim)
+    merged_tokens = downsample_mlp.pre_norm(merged_tokens).view(-1, downsample_mlp.linear_1.in_features)
+    merged_tokens = downsample_mlp.linear_1(merged_tokens)
+    merged_tokens = downsample_mlp.act(merged_tokens)
+    merged_tokens = downsample_mlp.linear_2(merged_tokens)
+    return merged_tokens
+
+
+class MiniCPMV4_6VisionEmbeddingsModelPatcher(ModelPatcher):
+    def __init__(
+        self,
+        config: "OpenVINOConfig",
+        model: "PreTrainedModel",
+        model_kwargs: Dict[str, Any],
+    ):
+        self._original_forward = model.forward
+        model.forward = types.MethodType(_minicpmv4_6_vision_embeddings_forward, model)
+        super().__init__(config, model, model_kwargs)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        self._model.forward = self._original_forward
 
 
 class LlavaQwen2ImageEmbeddingsModelPatcher(ModelPatcher):
@@ -5058,9 +5200,14 @@ class Qwen3OmniMoeAudioEncoderPatcher(ModelPatcher):
             aftercnn_lens: torch.Tensor,
             cu_seqlens: torch.Tensor = None,
         ) -> torch.Tensor:
-            # Uses 3D batched attention with masks instead of cu_seqlens (Qwen3ASR pattern).
-            # This avoids the correctness bug where cu_seqlens calculated for compacted
-            # representation was applied to flattened padded embeddings.
+            # `n_window_infer`-based windowed attention.
+            # Windows are moved into the batch dimension, `_prepare_inputs` should pad every
+            # audio's chunk count up to a multiple of R = n_window_infer // (n_window * 2),
+            # so a window is exactly R consecutive conv chunks and never spans two audios.
+            # The graph additionally pads the total chunk count up to a multiple of R, so inputs
+            # that are not padded per audio (e.g. a single audio) are still valid.
+            # Each window then is processed independently with a per-window padding mask.
+            R = self.n_window_infer // (self.n_window * 2)
             padded_feature = padded_feature.unsqueeze(1)
             padded_embed = torch.nn.functional.gelu(self.conv2d1(padded_feature))
             padded_embed = torch.nn.functional.gelu(self.conv2d2(padded_embed))
@@ -5075,17 +5222,31 @@ class Qwen3OmniMoeAudioEncoderPatcher(ModelPatcher):
             )
             padded_embed = padded_embed + positional_embedding
 
-            hidden_states = padded_embed
+            batch, aftercnn_time, embed_dim = padded_embed.shape
+            num_windows = (batch + R - 1) // R
+            window_len = R * aftercnn_time
 
-            # Create attention mask from padding mask: masked positions get -inf
-            # Shape: (batch, 1, 1, time) for broadcasting across heads and query positions
-            attention_mask = (~padded_mask_after_cnn.bool()).float()
-            attention_mask = attention_mask.masked_fill(attention_mask.bool(), float("-inf"))
-            attention_mask = attention_mask.unsqueeze(1).unsqueeze(2)
+            embed_pad = torch.zeros_like(padded_embed[:1]).expand(R - 1, -1, -1)
+            padded_embed = torch.cat([padded_embed, embed_pad], dim=0)[: num_windows * R]
+
+            valid_mask = padded_mask_after_cnn.bool()
+            mask_pad = torch.zeros_like(valid_mask[:1]).expand(R - 1, -1)
+            valid_mask = torch.cat([valid_mask, mask_pad], dim=0)[: num_windows * R]
+
+            hidden_states = padded_embed.reshape(num_windows, window_len, embed_dim)
+
+            window_valid = valid_mask.reshape(num_windows, window_len)
+            attention_mask = torch.zeros(
+                (num_windows, window_len), dtype=padded_embed.dtype, device=padded_embed.device
+            )
+            attention_mask = attention_mask.masked_fill(~window_valid, torch.finfo(padded_embed.dtype).min)
+            attention_mask = attention_mask.view(num_windows, 1, 1, window_len)
 
             for encoder_layer in self.layers:
                 layer_outputs = encoder_layer(hidden_states, attention_mask=attention_mask)
                 hidden_states = layer_outputs[0]
+
+            hidden_states = hidden_states.reshape(num_windows * R, aftercnn_time, embed_dim)[:batch]
 
             hidden_states = self.ln_post(hidden_states)
             hidden_states = self.proj1(hidden_states)
@@ -6753,10 +6914,14 @@ class Phi4MMLanguageModelPatcher(OVDecoderModelPatcher):
         model: "PreTrainedModel",
         model_kwargs: Optional[Dict[str, Any]] = None,
     ):
-        if hasattr(model.config, "vision_lora") and model.config.vision_lora is not None:
-            model.set_lora_adapter("vision")
-        if hasattr(model.config, "speech_lora") and model.config.speech_lora is not None:
-            model.set_lora_adapter("speech")
+        # The remote-code model wraps the language model with "vision" and "speech" LoRA adapters.
+        # They are disabled, so only the base weights are exported (as the original model does for text-only inputs).
+        # The adapters are expected to be applied at runtime, e.g. with the OpenVINO GenAI LoRA API.
+        if (
+            getattr(model.config, "vision_lora", None) is not None
+            or getattr(model.config, "speech_lora", None) is not None
+        ):
+            model.unset_lora_adapter()
 
         # Adopted from https://github.com/huggingface/transformers/blob/v4.51.3/src/transformers/models/phi4_multimodal/modeling_phi4_multimodal.py#L2156-L2178
         # moved audio and vision features processing outside model
@@ -7377,7 +7542,7 @@ class ConvSequenceTransform(torch.nn.Module):
         decoder_kernel_applied = new_upd_conv_state.sum(dim=-1, keepdim=True)
         decoder_kernel_applied = decoder_kernel_applied.squeeze(2)
         if self.use_conv_bias:
-            decoder_kernel_applied += self.conv_bias
+            decoder_kernel_applied = decoder_kernel_applied + self.conv_bias
         decoder_kernel_applied = decoder_kernel_applied.unsqueeze(-1)
 
         # Select the correct result
@@ -7435,7 +7600,9 @@ def mamba_mixer_forward(
         hidden_states, conv_state = self.conv_sequence_transform(
             hidden_states, cache_position, cache_params.conv_states[self.layer_idx]
         )
-        cache_params.conv_states[self.layer_idx] = conv_state
+        # store updated state in a dict instead of mutating the input list in place
+        # (in-place list item assignment is rejected by openvino since 2026.5)
+        cache_params.updated_conv_states[self.layer_idx] = conv_state
     else:
         ssm_state = torch.zeros(
             (batch_size, self.intermediate_size, self.ssm_state_size), device=hidden_states.device, dtype=dtype
@@ -7472,7 +7639,7 @@ def mamba_mixer_forward(
     scan_output = scan_output * self.act(gate)
 
     if cache_params is not None:
-        cache_params.ssm_states[self.layer_idx].copy_(ssm_state)
+        cache_params.updated_ssm_states[self.layer_idx] = ssm_state
 
     # 4. Final linear projection
     contextualized_states = self.out_proj(scan_output.transpose(1, 2))  # [batch, seq_len, hidden_size]
@@ -7516,6 +7683,8 @@ class MambaPatcher(ModelPatcher):
                 self.ssm_state_size = config.state_size
                 self.conv_kernel_size = config.conv_kernel
                 self.device = torch.device(device) if device is not None else torch.device("cpu")
+                self.updated_conv_states = {}
+                self.updated_ssm_states = {}
 
                 if conv_states is not None:
                     self.conv_states = conv_states
@@ -7576,7 +7745,10 @@ class MambaPatcher(ModelPatcher):
 
             if use_cache:
                 present_ssm_conv_states = []
-                for ssm_state, conv_state in zip(result.cache_params.ssm_states, result.cache_params.conv_states):
+                for ssm_state, conv_state in zip(
+                    [result.cache_params.updated_ssm_states[i] for i in range(len(result.cache_params.ssm_states))],
+                    [result.cache_params.updated_conv_states[i] for i in range(len(result.cache_params.ssm_states))],
+                ):
                     present_ssm_conv_states.append(
                         (
                             ssm_state,
@@ -10025,7 +10197,25 @@ def _dflash_attention_masks(
     return full_mask, torch.where(masked, min_value, window_mask)
 
 
-# adopted from https://github.com/z-lab/dflash/blob/main/dflash/model.py#L185
+def _dflash_block_tap_masks(
+    token_type_ids: torch.Tensor, block_rows: torch.Tensor, kernel_size: int
+) -> List[torch.Tensor]:
+    """Per-tap [N, 1] masks over the packed block rows for block-local causal convolution.
+
+    Entry `tap` is True where a block row and the `tap` rows before it all lie in one contiguous block run, so a
+    tap never reaches another block. In such a run the packed rows are the flattened rows minus the context
+    rows, so a tap of `tap` packed rows is also `tap` flattened rows. Blocks of different sequences must be
+    separated by context rows.
+    """
+    token_types = token_type_ids.reshape(-1, 1)
+    masks = [token_types == 1]
+    for tap in range(1, kernel_size):
+        shifted_types = F.pad(token_types, (0, 0, tap, 0))[:-tap]
+        masks.append(masks[-1] & (shifted_types == 1))
+    return [mask.index_select(0, block_rows) for mask in masks]
+
+
+# adopted from https://github.com/z-lab/dflash/blob/95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c/dflash/model.py#L340
 class Qwen3DFlashAttention(Qwen3Attention):
     """Qwen3 attention in which only the block rows get a query.
 
@@ -10073,7 +10263,7 @@ class Qwen3DFlashAttention(Qwen3Attention):
         query_states = query_states * block_cos.unsqueeze(1) + qwen3_rotate_half(query_states) * block_sin.unsqueeze(1)
         # zero queries for the context rows: attention needs one query per key row
         all_queries = query_states.new_zeros(batch_size * seq_len, num_heads, self.head_dim)
-        all_queries[block_rows] = query_states.transpose(1, 2)[0]
+        all_queries.index_put_((block_rows,), query_states.transpose(1, 2)[0])
         query_states = all_queries.view(batch_size, seq_len, num_heads, self.head_dim).transpose(1, 2)
 
         if past_key_values is not None:
@@ -10098,7 +10288,7 @@ class Qwen3DFlashAttention(Qwen3Attention):
         return self.o_proj(attn_output.index_select(0, block_rows))
 
 
-# adopted from https://github.com/z-lab/dflash/blob/main/dflash/model.py#L258
+# adopted from https://github.com/z-lab/dflash/blob/95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c/dflash/model.py#L423
 class Qwen3DFlashDecoderLayer(nn.Module):
     def __init__(self, config: "Qwen3Config", layer_idx: int):
         super().__init__()
@@ -10107,6 +10297,8 @@ class Qwen3DFlashDecoderLayer(nn.Module):
         self.mlp = Qwen3MLP(config)
         self.input_layernorm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.attention_conv = None
+        self.mlp_conv = None
 
     def forward(
         self,
@@ -10116,15 +10308,18 @@ class Qwen3DFlashDecoderLayer(nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
         past_key_values: Optional[Cache] = None,
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        block_tap_masks: Optional[List[torch.Tensor]] = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.FloatTensor:
         # hidden_states holds only the block rows [N, hidden]: the norms, o_proj and MLP run on them alone.
         # Context rows enter as target_hidden, which feeds only their keys and values.
         residual = hidden_states
         block_states = self.input_layernorm(hidden_states)
+        attention_kernel = None
+        if self.attention_conv is not None:
+            block_states, attention_kernel = self.attention_conv.prepare(block_states, block_tap_masks)
         # attention input of every row: target features, with the normalized block rows written in
-        attention_input = target_hidden.flatten(0, 1).clone()
-        attention_input[block_rows] = block_states
+        attention_input = target_hidden.flatten(0, 1).clone().index_put_((block_rows,), block_states)
         hidden_states = self.self_attn(
             hidden_states=attention_input.view_as(target_hidden),
             block_states=block_states,
@@ -10134,18 +10329,27 @@ class Qwen3DFlashDecoderLayer(nn.Module):
             past_key_values=past_key_values,
             **kwargs,
         )
+        if attention_kernel is not None:
+            hidden_states = self.attention_conv.finish(hidden_states, attention_kernel, block_tap_masks)
         hidden_states = residual + hidden_states
 
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
+        mlp_kernel = None
+        if self.mlp_conv is not None:
+            hidden_states, mlp_kernel = self.mlp_conv.prepare(hidden_states, block_tap_masks)
         hidden_states = self.mlp(hidden_states)
+        if mlp_kernel is not None:
+            hidden_states = self.mlp_conv.finish(hidden_states, mlp_kernel, block_tap_masks)
         hidden_states = residual + hidden_states
         return hidden_states
 
 
-# adopted from https://github.com/z-lab/dflash/blob/main/dflash/model.py#L302
+# adopted from https://github.com/z-lab/dflash/blob/95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c/dflash/model.py#L550
 class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
     config_class = Qwen3Config
+    dflash_version = 1
+    decoder_layer_class = Qwen3DFlashDecoderLayer
     _no_split_modules = ["Qwen3DFlashDecoderLayer"]
 
     def __init__(self, config) -> None:
@@ -10153,10 +10357,13 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
         if not hasattr(config, "_orig_attn_implementation"):
             config._orig_attn_implementation = config._attn_implementation
         config._attn_implementation = "sdpa"
+        if config_architecture(config) in DFLASH_ARCHITECTURES:
+            dflash_config = parse_and_validate_dflash_config(config, expected_version=self.dflash_version).values
+        else:
+            dflash_config = getattr(config, "dflash_config", None) or config.to_dict()
         self.layers = nn.ModuleList(
-            [Qwen3DFlashDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
+            [self.decoder_layer_class(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
-        dflash_config = getattr(config, "dflash_config", None) or config.to_dict()
         self.target_layer_ids = dflash_config.get("target_layer_ids", [])
         self.norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = Qwen3RotaryEmbedding(config)
@@ -10169,6 +10376,9 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
     def _init_dflash_variant(self, config) -> None:
         # Called before post_init(), so that the modules a variant adds are weight-initialized and loaded too.
         pass
+
+    def _dflash_layer_inputs(self, token_type_ids: torch.LongTensor, block_rows: torch.LongTensor) -> Dict[str, Any]:
+        return {}
 
     def forward(
         self,
@@ -10212,12 +10422,15 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
         # target features of every row; the layers use them only for the context rows' keys and values
         target_hidden = self.hidden_norm(self.fc(hidden_states.to(noise_states.dtype)))
         # indices of the block rows in flattened [batch * seq] order, which fits both [1, seq] (stateful SDPA)
-        # and [tokens, 1] (PagedAttention); empty for a context-only prompt chunk
+        # and [tokens, 1] (PagedAttention); empty for a context-only prompt chunk. Rows are written with index_put_:
+        # item assignment views a one-row value without its leading dimension, which the trace freezes as a shape.
         block_rows = torch.nonzero(token_type_ids.flatten() == 1).squeeze(-1)
         use_cache = use_cache if use_cache is not None else self.config.use_cache
         if use_cache:
             if past_key_values is None:
-                past_key_values = DynamicCache(config=self.config)
+                # Without the config every layer keeps its whole past: sliding layers apply the window through
+                # the mask, and a sliding cache layer would drop keys that the mask still indexes.
+                past_key_values = DynamicCache()
             elif not isinstance(past_key_values, Cache):
                 if is_transformers_version("<", "5"):
                     past_key_values = DynamicCache.from_legacy_cache(past_key_values)
@@ -10239,6 +10452,7 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
         )
         # cos/sin of every row: keys use all of them, queries pick the block rows
         position_embeddings = self.rotary_emb(noise_states, position_ids)
+        layer_inputs = self._dflash_layer_inputs(token_type_ids, block_rows)
         # from here on the residual stream holds only the block rows
         noise_states = noise_states.flatten(0, 1).index_select(0, block_rows)
         for layer in self.layers:
@@ -10249,18 +10463,19 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
                 attention_mask=full_mask if layer.self_attn.sliding_window is None else sliding_mask,
                 past_key_values=past_key_values,
                 position_embeddings=position_embeddings,
+                **layer_inputs,
                 **kwargs,
             )
         # write the block rows back into all rows; the caller ignores the context rows, which stay zero
         last_hidden_state = target_hidden.new_zeros(target_hidden.shape).flatten(0, 1)
-        last_hidden_state[block_rows] = self.norm(noise_states)
+        last_hidden_state.index_put_((block_rows,), self.norm(noise_states))
         return BaseModelOutputWithPast(
             last_hidden_state=last_hidden_state.view_as(target_hidden),
             past_key_values=past_key_values if use_cache else None,
         )
 
 
-# adopted from https://github.com/z-lab/dflash/blob/main/dflash/model.py#L302
+# adopted from https://github.com/z-lab/dflash/blob/95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c/dflash/model.py#L550
 class Qwen3DFlashForCausalLM(Qwen3DFlashDraftModel, GenerationMixin):
     """DFlash draft head exported as embeddings-in / hidden-states-out.
 
@@ -10337,7 +10552,7 @@ def _muse_glimmer_assistant_attention_forward(
     query_states = query_states * block_cos.unsqueeze(1) + rotate_half(query_states) * block_sin.unsqueeze(1)
     # zero queries for the context rows: attention needs one query per key row
     all_queries = query_states.new_zeros(batch_size * seq_len, num_heads, head_dim)
-    all_queries[block_rows] = query_states.transpose(1, 2)[0]
+    all_queries.index_put_((block_rows,), query_states.transpose(1, 2)[0])
     query_states = all_queries.view(batch_size, seq_len, num_heads, head_dim).transpose(1, 2)
 
     if past_key_values is not None:
@@ -10375,8 +10590,7 @@ def _muse_glimmer_assistant_decoder_layer_forward(
     residual = hidden_states
     block_states = layer.input_layernorm(hidden_states)
     # attention input of every row: target features, with the normalized block rows written in
-    attention_input = target_hidden.flatten(0, 1).clone()
-    attention_input[block_rows] = block_states
+    attention_input = target_hidden.flatten(0, 1).clone().index_put_((block_rows,), block_states)
     hidden_states = _muse_glimmer_assistant_attention_forward(
         layer.self_attn,
         attention_input.view_as(target_hidden),
@@ -10423,7 +10637,9 @@ def get_muse_glimmer_assistant_draft_model_class():
             # target features of every row; the layers use them only for the context rows' keys and values
             target_hidden = self.encoder(hidden_states.to(inputs_embeds.dtype))
             # indices of the block rows in flattened [batch * seq] order, which fits both [1, seq] (stateful SDPA)
-            # and [tokens, 1] (PagedAttention); empty for a context-only prompt chunk
+            # and [tokens, 1] (PagedAttention); empty for a context-only prompt chunk. Rows are written with
+            # index_put_: item assignment views a one-row value without its leading dimension, which the trace
+            # freezes as a shape.
             block_rows = torch.nonzero(token_type_ids.flatten() == 1).squeeze(-1)
             if use_cache and not isinstance(past_key_values, Cache):
                 # no config: the sliding layers keep every row, and the caller rolls the block rows back
@@ -10454,13 +10670,129 @@ def get_muse_glimmer_assistant_draft_model_class():
                 )
             # write the block rows back into all rows; the caller ignores the context rows, which stay zero
             last_hidden_state = target_hidden.new_zeros(target_hidden.shape).flatten(0, 1)
-            last_hidden_state[block_rows] = self.norm(noise_states)
+            last_hidden_state.index_put_((block_rows,), self.norm(noise_states))
             return BaseModelOutputWithPast(
                 last_hidden_state=last_hidden_state.view_as(target_hidden),
                 past_key_values=past_key_values if use_cache else None,
             )
 
     return MuseGlimmerAssistantDFlashForCausalLM
+
+
+# adopted from https://github.com/z-lab/dflash/blob/95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c/dflash/model.py#L478-L512
+class GroupedDynamicCausalConv(nn.Module):
+    """Block-local grouped dynamic convolution used around each DFlash-2 sublayer.
+
+    Taps shift along the packed block rows [N, hidden] that the decoder layers carry, which keep one order
+    whether the tokens lie along the sequence axis or, after SDPAToPagedAttention, along the batch axis.
+    block_tap_masks keep every tap inside the block of the row it produces.
+    """
+
+    def __init__(self, hidden_size: int, kernel_size: int, group_size: int):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.kernel_size = kernel_size
+        self.group_size = group_size
+        self.num_groups = hidden_size // group_size
+
+        self.base_kernel = nn.Parameter(torch.zeros(2, self.kernel_size, self.hidden_size))
+        with torch.no_grad():
+            self.base_kernel[:, 0, :].fill_(1.0)
+        self.kernel_projection = nn.Linear(
+            self.hidden_size,
+            2 * self.kernel_size * self.num_groups,
+            bias=False,
+        )
+
+    def _apply_kernel(
+        self,
+        hidden_states: torch.Tensor,
+        dynamic_kernel: torch.Tensor,
+        side: int,
+        block_tap_masks: List[torch.Tensor],
+    ) -> torch.Tensor:
+        rows = hidden_states.reshape(-1, self.hidden_size)
+        base_kernel = self.base_kernel[side].reshape(
+            self.kernel_size,
+            self.num_groups,
+            self.group_size,
+        )
+        kernel = dynamic_kernel.unsqueeze(-1) + base_kernel[None, :, :, :]
+
+        output = torch.zeros_like(rows).reshape(-1, self.num_groups, self.group_size)
+        for tap in range(self.kernel_size):
+            if tap == 0:
+                shifted_states = rows
+            else:
+                # select rather than multiply, so a row of another block can never inject inf/nan
+                shifted_states = F.pad(rows, (0, 0, tap, 0))[:-tap].masked_fill(~block_tap_masks[tap], 0.0)
+            output = output + shifted_states.reshape(-1, self.num_groups, self.group_size) * kernel[:, tap, :, :]
+        return output.reshape(hidden_states.shape)
+
+    def prepare(
+        self, hidden_states: torch.Tensor, block_tap_masks: List[torch.Tensor]
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        dynamic_kernel = self.kernel_projection(hidden_states).reshape(-1, 2, self.kernel_size, self.num_groups)
+        prepared = self._apply_kernel(hidden_states, dynamic_kernel[:, 0, :, :], 0, block_tap_masks)
+        return prepared, dynamic_kernel[:, 1, :, :]
+
+    def finish(
+        self, hidden_states: torch.Tensor, dynamic_kernel: torch.Tensor, block_tap_masks: List[torch.Tensor]
+    ) -> torch.Tensor:
+        return self._apply_kernel(hidden_states, dynamic_kernel, 1, block_tap_masks)
+
+
+# adopted from https://github.com/z-lab/dflash/blob/95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c/dflash/model.py#L515
+class DFlash2CandidateSelector(nn.Module):
+    """Weights of the DFlash-2 candidate selector, which is exported as the Markov head of the draft.
+
+    ``DFlash2MarkovHeadForExport`` scores the top-K candidate transitions of every draft position with them.
+    """
+
+    def __init__(self, config: "Qwen3Config"):
+        super().__init__()
+        selector_rank = parse_and_validate_dflash_config(config, expected_version=2).values["selector_rank"]
+        self.predecessor_codebook = nn.Parameter(torch.empty(config.vocab_size, selector_rank))
+        self.successor_codebook = nn.Parameter(torch.empty(config.vocab_size, selector_rank))
+        self.hidden_projection = nn.Linear(config.hidden_size, selector_rank, bias=False)
+        std = getattr(config, "initializer_range", 0.02)
+        nn.init.normal_(self.predecessor_codebook, mean=0.0, std=std)
+        nn.init.normal_(self.successor_codebook, mean=0.0, std=std)
+
+
+# adopted from https://github.com/z-lab/dflash/blob/95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c/dflash/model.py#L641-L649
+class Qwen3DFlash2DecoderLayer(Qwen3DFlashDecoderLayer):
+    def __init__(self, config: "Qwen3Config", layer_idx: int):
+        super().__init__(config, layer_idx)
+        dflash_config = parse_and_validate_dflash_config(config, expected_version=2).values
+        conv_sizes = (config.hidden_size, dflash_config["conv_kernel_size"], dflash_config["conv_group_size"])
+        self.attention_conv = GroupedDynamicCausalConv(*conv_sizes)
+        self.mlp_conv = GroupedDynamicCausalConv(*conv_sizes)
+
+
+# adopted from https://github.com/z-lab/dflash/blob/95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c/dflash/model.py#L630
+class Qwen3DFlash2DraftModel(Qwen3DFlashDraftModel):
+    dflash_version = 2
+    decoder_layer_class = Qwen3DFlash2DecoderLayer
+    _no_split_modules = ["Qwen3DFlash2DecoderLayer"]
+
+    def _init_dflash_variant(self, config) -> None:
+        self.candidate_selector = DFlash2CandidateSelector(config)
+
+    def _dflash_layer_inputs(self, token_type_ids: torch.LongTensor, block_rows: torch.LongTensor) -> Dict[str, Any]:
+        kernel_size = self.layers[0].attention_conv.kernel_size
+        return {"block_tap_masks": _dflash_block_tap_masks(token_type_ids, block_rows, kernel_size)}
+
+
+# adopted from https://github.com/z-lab/dflash/blob/95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c/dflash/model.py#L653
+class Qwen3DFlash2ForCausalLM(Qwen3DFlash2DraftModel, Qwen3DFlashForCausalLM):
+    """DFlash-2 backbone exported like the DFlash one: embeddings in, the hidden states of every row out.
+
+    The candidate selector is exported separately, as the Markov head of the draft.
+    """
+
+    def markov_head_for_export(self, top_k: int) -> "MarkovHeadForExport":
+        return DFlash2MarkovHeadForExport(self.candidate_selector, self.config, top_k)
 
 
 # adopted from https://github.com/deepseek-ai/DeepSpec/blob/main/deepspec/modeling/dspark/markov_head.py
@@ -10499,20 +10831,22 @@ class Qwen3DSparkForCausalLM(Qwen3DFlashForCausalLM):
 
 
 class MarkovHeadForExport(nn.Module):
-    """Export-only first-order Markov head with two independent computations over the same weights.
+    """Export-only first-order Markov head of a DFlash draft, with two independent computations over the same weights.
 
-    - Dense step: ``prev_token_ids`` [N] -> ``markov_bias`` [N, vocab], one full-vocabulary bias row per
-      previous token. The runtime calls it once per draft position.
     - Top-K lattice: ``draft_logits`` [T, vocab], ``anchor_token_ids`` [N], ``subsequence_begins`` [N + 1] ->
       ``candidate_ids`` [T, K], ``edge_scores`` [T, K, K]. The rows of N draft blocks are packed back to back,
       and block n spans rows ``subsequence_begins[n]`` to ``subsequence_begins[n + 1]``. Every row keeps the
-      Top-K draft candidates. ``edge_scores[t, i, j]`` is the draft logit of candidate j plus the Markov
-      transition score from predecessor i to j, where the predecessors are the candidates of row t - 1, or
-      the block's anchor token on the first row of a block, so blocks never mix. ``subsequence_begins`` must
-      start at 0, increase strictly and end at T; the graph does not check it.
+      Top-K draft candidates. ``edge_scores[t, i, j]`` is the unary score of candidate j (its draft logit) plus
+      the Markov transition score from predecessor i to j, where the predecessors are the candidates of row
+      t - 1, or the block's anchor token on the first row of a block, so blocks never mix.
+      ``subsequence_begins`` must start at 0, increase strictly and end at T; the graph does not check it.
+    - Dense step: ``prev_token_ids`` [N] -> ``markov_bias`` [N, vocab], one full-vocabulary bias row per
+      previous token. The runtime calls it once per draft position.
 
-    Subclasses define the head through ``markov_bias`` and ``transition_scores``. Runtimes keep the computation
-    they use and may replace the K of the TopK.
+    Subclasses define the head through ``transition_scores`` and, optionally, ``unary_scores`` and
+    ``markov_bias``. A gated head also reads ``draft_hidden_states`` [T, hidden], the backbone rows that produced
+    ``draft_logits``, and has no dense step. Runtimes keep the computation they use and may replace the K of the
+    TopK.
     """
 
     def __init__(self, top_k: int):
@@ -10522,7 +10856,16 @@ class MarkovHeadForExport(nn.Module):
     def markov_bias(self, prev_token_ids: torch.LongTensor) -> torch.Tensor:
         raise NotImplementedError
 
-    def transition_scores(self, predecessor_ids: torch.LongTensor, candidate_ids: torch.LongTensor) -> torch.Tensor:
+    def unary_scores(self, unary_logits: torch.Tensor) -> torch.Tensor:
+        """Maps the Top-K draft logits [T, K] to the FP32 scores added to every transition into a candidate."""
+        return unary_logits.to(torch.float32)
+
+    def transition_scores(
+        self,
+        predecessor_ids: torch.LongTensor,
+        candidate_ids: torch.LongTensor,
+        draft_hidden_states: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """Maps predecessor and candidate ids [T, K] to FP32 transition scores [T, K, K]."""
         raise NotImplementedError
 
@@ -10544,12 +10887,13 @@ class MarkovHeadForExport(nn.Module):
         anchor_token_ids: torch.LongTensor,
         subsequence_begins: torch.LongTensor,
         top_k: int,
+        draft_hidden_states: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         unary_logits, candidate_ids = torch.topk(draft_logits, top_k, dim=-1)
         candidate_ids = candidate_ids.to(torch.int64)
         predecessor_ids = self.predecessor_ids(candidate_ids, anchor_token_ids, subsequence_begins)
-        edge_scores = self.transition_scores(predecessor_ids, candidate_ids)
-        edge_scores = edge_scores + unary_logits.to(torch.float32).unsqueeze(-2)
+        edge_scores = self.transition_scores(predecessor_ids, candidate_ids, draft_hidden_states)
+        edge_scores = edge_scores + self.unary_scores(unary_logits).unsqueeze(-2)
         return edge_scores, candidate_ids
 
     def forward(
@@ -10580,10 +10924,67 @@ class DSparkVanillaMarkovHeadForExport(MarkovHeadForExport):
     def markov_bias(self, prev_token_ids: torch.LongTensor) -> torch.Tensor:
         return self.markov_head(prev_token_ids).to(torch.float32)
 
-    def transition_scores(self, predecessor_ids: torch.LongTensor, candidate_ids: torch.LongTensor) -> torch.Tensor:
+    def transition_scores(
+        self,
+        predecessor_ids: torch.LongTensor,
+        candidate_ids: torch.LongTensor,
+        draft_hidden_states: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         predecessor_codes = self.markov_head.markov_w1(predecessor_ids).to(torch.float32)
         successor_rows = self.markov_w2_rows(candidate_ids).to(torch.float32)
         return torch.matmul(predecessor_codes, successor_rows.transpose(-1, -2))
+
+
+# adopted from https://github.com/z-lab/dflash/blob/95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c/dflash/model.py#L524
+# and https://github.com/z-lab/dflash/blob/95c8aeca5e4b4c4f9c0c967c05ab89fa3ed24f4c/dflash/model.py#L599
+class DFlash2MarkovHeadForExport(MarkovHeadForExport):
+    """DFlash-2 candidate selector as a gated Markov head without a dense step.
+
+    The transition score from token i to token j on row t is
+    ``(predecessor_codebook[i] * hidden_projection(draft_hidden_states[t])) . successor_codebook[j]``, and the
+    unary score is the draft logit after the checkpoint's output_multiplier and final_logit_softcapping.
+    """
+
+    def __init__(self, candidate_selector: DFlash2CandidateSelector, config: "Qwen3Config", top_k: int):
+        super().__init__(top_k)
+        self.config = config
+        self.hidden_projection = candidate_selector.hidden_projection
+        dflash_config = parse_and_validate_dflash_config(config, expected_version=2).values
+        self.output_multiplier = dflash_config.get("output_multiplier", 1.0)
+        self.final_logit_softcapping = dflash_config.get("final_logit_softcapping", 0.0)
+        # 16-bit export keeps module weights in checkpoint precision but casts bare parameters to float32.
+        self.predecessor_lookup = nn.Embedding.from_pretrained(candidate_selector.predecessor_codebook, freeze=True)
+        self.successor_lookup = nn.Embedding.from_pretrained(candidate_selector.successor_codebook, freeze=True)
+
+    def unary_scores(self, unary_logits: torch.Tensor) -> torch.Tensor:
+        unary_scores = unary_logits.to(torch.float32) * self.output_multiplier
+        if self.final_logit_softcapping > 0.0:
+            unary_scores = torch.tanh(unary_scores / self.final_logit_softcapping) * self.final_logit_softcapping
+        return unary_scores
+
+    def transition_scores(
+        self,
+        predecessor_ids: torch.LongTensor,
+        candidate_ids: torch.LongTensor,
+        draft_hidden_states: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        projection_input = draft_hidden_states.to(self.hidden_projection.weight.dtype)
+        projected_hidden = self.hidden_projection(projection_input).to(torch.float32)
+        gated_predecessors = self.predecessor_lookup(predecessor_ids).to(torch.float32) * projected_hidden.unsqueeze(1)
+        successor_codes = self.successor_lookup(candidate_ids).to(torch.float32)
+        return torch.matmul(gated_predecessors, successor_codes.transpose(-1, -2))
+
+    def forward(
+        self,
+        draft_logits: torch.Tensor,
+        draft_hidden_states: torch.Tensor,
+        anchor_token_ids: torch.LongTensor,
+        subsequence_begins: torch.LongTensor,
+    ) -> ModelOutput:
+        edge_scores, candidate_ids = self.score_candidates(
+            draft_logits, anchor_token_ids, subsequence_begins, self.top_k, draft_hidden_states
+        )
+        return ModelOutput(edge_scores=edge_scores, candidate_ids=candidate_ids)
 
 
 # Patched implementation of the gated delta rule in recurrent form.
@@ -11509,6 +11910,106 @@ def restore_minicpmv4_7_moe_weights(experts: nn.Module):
             delattr(experts, name)
 
 
+# Patched version of MiniCPM5MoeTopkRouter.forward:
+# https://github.com/huggingface/transformers/blob/308abaf6d2271625ec62685ed622a93dacb9d4cb/src/transformers/models/minicpm5_moe/modeling_minicpm5_moe.py#L113
+# With a single group of experts the group mask of the original forward keeps all experts, it is dropped so that the
+# router matches the sigmoid + bias routing pattern of the OpenVINO GPU plugin.
+def minicpm5_moe_router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    hidden_states = hidden_states.view(-1, self.hidden_dim)
+    router_logits = F.linear(hidden_states.type(torch.float32), self.weight.type(torch.float32))
+    scores = router_logits.sigmoid()
+    # The selection depends only on the differences of the bias values. Their common offset (170 to 280) is removed,
+    # because adding the [0, 1] scores to it loses them in f16, the default inference precision on GPU
+    bias = self.e_score_correction_bias - self.e_score_correction_bias.max()
+    topk_indices = torch.topk(scores + bias, k=self.top_k, dim=-1, sorted=False)[1]
+    topk_weights = scores.gather(1, topk_indices)
+    if self.norm_topk_prob:
+        topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
+    return router_logits, topk_weights * self.routed_scaling_factor, topk_indices
+
+
+# Patched version of MiniCPM5MoeRotaryEmbedding.forward:
+# https://github.com/huggingface/transformers/blob/308abaf6d2271625ec62685ed622a93dacb9d4cb/src/transformers/models/minicpm5_moe/modeling_minicpm5_moe.py#L444
+# transformers>=5.24 computes the angles as `position_ids[..., None] * inv_freq`. The OpenVINO GPU plugin keeps them in
+# f32 only in the `inv_freq @ position_ids` form of the earlier versions, otherwise it computes them in f16 and they are
+# wrong beyond a few hundred tokens.
+def minicpm5_moe_rotary_emb_forward(self, x, position_ids):
+    inv_freq_expanded = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)
+    position_ids_expanded = position_ids[:, None, :].float()
+    freqs = (inv_freq_expanded @ position_ids_expanded).transpose(1, 2)
+    emb = torch.cat((freqs, freqs), dim=-1)
+    cos = emb.cos() * self.attention_scaling
+    sin = emb.sin() * self.attention_scaling
+    return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
+
+
+class MiniCPM5MoeModelPatcher(OVDecoderModelPatcher):
+    def __init__(self, config, model, model_kwargs=None):
+        super().__init__(config, model, model_kwargs)
+        # transformers>=5.24 renames the `past_key_values` input and output of the model to `cache`
+        # (huggingface/transformers#50585), the export expects `past_key_values` in both
+        model_forward = self.orig_forward
+
+        def forward(
+            input_ids=None,
+            attention_mask=None,
+            position_ids=None,
+            past_key_values=None,
+            inputs_embeds=None,
+            use_cache=None,
+            **kwargs,
+        ):
+            outputs = model_forward(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=kwargs.pop("cache", past_key_values),  # some callers already pass the new name
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+            outputs = dict(outputs.items())  # a ModelOutput or a dict
+            if "cache" in outputs:
+                outputs["past_key_values"] = outputs.pop("cache")
+            return outputs
+
+        self.orig_forward = forward
+        self.patched_forward.__wrapped__ = forward  # the signature of the model forward during the export
+
+    def __enter__(self):
+        super().__enter__()
+        rotary_emb = self._model.model.rotary_emb
+        rotary_emb._orig_forward = rotary_emb.forward
+        rotary_emb.forward = types.MethodType(minicpm5_moe_rotary_emb_forward, rotary_emb)
+        for layer in self._model.model.layers:
+            moe_block = layer.mlp
+            # the first layers (`mlp_layer_types` "dense") have a dense MLP instead of MiniCPM5MoeMoE
+            if not hasattr(moe_block, "experts"):
+                continue
+            # Patches MiniCPM5MoeExperts.forward:
+            # https://github.com/huggingface/transformers/blob/308abaf6d2271625ec62685ed622a93dacb9d4cb/src/transformers/models/minicpm5_moe/modeling_minicpm5_moe.py#L73
+            # Why: the per-expert loop does not trace; the `torch.bmm` form is fused into OpenVINO's MoE op.
+            # 16-bit weights also need `prepare_minicpmv4_7_moe_weights` to stay 16-bit (not upcast to f32) in the graph.
+            experts = moe_block.experts
+            experts._orig_forward = experts.forward
+            if experts.gate_up_proj.dtype in (torch.float16, torch.bfloat16):
+                prepare_minicpmv4_7_moe_weights(experts)
+            experts.forward = types.MethodType(lfm2_moe_experts_forward, experts)
+            if moe_block.gate.num_group == 1:
+                moe_block.gate.forward = types.MethodType(minicpm5_moe_router_forward, moe_block.gate)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        self._model.model.rotary_emb.forward = self._model.model.rotary_emb._orig_forward
+        for layer in self._model.model.layers:
+            moe_block = layer.mlp
+            if not hasattr(moe_block, "experts"):
+                continue
+            moe_block.experts.forward = moe_block.experts._orig_forward
+            restore_minicpmv4_7_moe_weights(moe_block.experts)
+            moe_block.gate.__dict__.pop("forward", None)
+
+
 class Lfm2MoeModelPatcher(Lfm2ModelPatcher):
     def __enter__(self):
         super().__enter__()
@@ -11574,6 +12075,12 @@ def qwen3_5_gated_delta_net_forward(
     attention_mask: Optional[torch.Tensor] = None,
     **kwargs,
 ):
+    """Replace recurrent attention and convolution with OpenVINO tracing operations.
+
+    Original Qwen3_5GatedDeltaNet.forward:
+    https://github.com/huggingface/transformers/blob/v5.22.1/src/transformers/models/qwen3_5/modeling_qwen3_5.py#L536
+    """
+
     def apply_mask_to_padding_states(hidden_states, attention_mask):
         """
         Tunes out the hidden states for padding tokens, see https://github.com/state-spaces/mamba/issues/66
@@ -11668,7 +12175,10 @@ def qwen3_5_gated_delta_net_forward(
     return output
 
 
+# Original code: https://github.com/huggingface/transformers/blob/v5.22.1/src/transformers/models/qwen3_5/modeling_qwen3_5.py#L1681
 class Qwen3_5ModelPatcher(OVDecoderModelPatcher):
+    """Expose grouped cache tensors around the original language-model forwards."""
+
     def __init__(
         self,
         config: "OpenVINOConfig",
@@ -12379,6 +12889,11 @@ class Qwen3ASRLanguageModelPatcher(OVDecoderModelPatcher):
         del self._model.__orig_forward
 
 
+def _sensevoice_sanm_layers(encoder):
+    """Return all SANM encoder layers of a funasr SenseVoice encoder (`encoders0`, `encoders`, `tp_encoders`)."""
+    return list(encoder.encoders0) + list(encoder.encoders) + list(encoder.tp_encoders)
+
+
 class FunASRModelPatcher(OVSeq2SeqModelPatcher):
     """
     Model patcher for FunASR (e.g. Fun-ASR-Nano) encoder-decoder export.
@@ -12408,7 +12923,7 @@ class FunASRModelPatcher(OVSeq2SeqModelPatcher):
         # Patch SANM encoder self-attention layers to skip masking during trace.
         # The native mask computation uses `lengths.tolist()` which bakes trace-time values as constants,
         # making the graph incompatible with different sequence lengths at inference time.
-        self._sanm_layers = list(sense_voice.encoders0) + list(sense_voice.encoders) + list(sense_voice.tp_encoders)
+        self._sanm_layers = _sensevoice_sanm_layers(sense_voice)
         self._adaptor_blocks = getattr(adaptor, "blocks", None)
 
         def _sanm_forward_no_mask(self, x, mask=None, mask_shfit_chunk=None, mask_att_chunk_encoder=None):
@@ -12541,6 +13056,65 @@ class FunASRModelPatcher(OVSeq2SeqModelPatcher):
                 if hasattr(attn, "_orig_forward"):
                     attn.forward = attn._orig_forward
                     del attn._orig_forward
+
+
+# Original code: https://github.com/modelscope/FunASR/blob/v1.4.1/funasr/models/sense_voice/model.py#L201-L258
+def _sensevoice_sanm_sdpa_forward(self, x, mask, mask_shfit_chunk=None, mask_att_chunk_encoder=None):
+    """SDPA version of funasr `MultiHeadedAttentionSANM.forward` used by SenseVoiceSmall.
+
+    The original attention is `matmul -> masked_fill(-inf) -> softmax -> masked_fill(0) -> matmul`. OpenVINO
+    cannot fuse it into ScaledDotProductAttention because the mask is applied with Select ops. Here the padding
+    mask is turned into an additive float mask and passed to `F.scaled_dot_product_attention`. The post-softmax
+    `masked_fill(mask, 0.0)` is dropped: the mask only covers the key axis, so the masked probabilities are
+    already zero after softmax whenever a sample has at least one valid frame.
+    The FSMN memory branch is unchanged and still uses the original mask.
+    """
+    q_h, k_h, v_h, v = self.forward_qkv(x)
+    fsmn_memory = self.forward_fsmn(v, mask, mask_shfit_chunk)
+
+    attn_mask = None
+    if mask is not None:
+        if mask_att_chunk_encoder is not None:
+            mask = mask * mask_att_chunk_encoder
+        # (batch, 1, time2) with 1 for valid frames -> additive (batch, 1, 1, time2)
+        attn_mask = torch.zeros_like(mask, dtype=q_h.dtype).masked_fill(mask.eq(0), torch.finfo(q_h.dtype).min)
+        attn_mask = attn_mask.unsqueeze(1)
+
+    # The default SDPA scale is d_k ** -0.5, the same scaling the original forward applies to q_h.
+    dropout_p = self.dropout.p if self.training else 0.0
+    attn_output = F.scaled_dot_product_attention(q_h, k_h, v_h, attn_mask=attn_mask, dropout_p=dropout_p)
+    batch_size = attn_output.shape[0]
+    attn_output = attn_output.transpose(1, 2).reshape(batch_size, -1, self.h * self.d_k)
+    return self.linear_out(attn_output) + fsmn_memory
+
+
+class SenseVoiceModelPatcher(ModelPatcher):
+    """
+    Model patcher for SenseVoiceSmall (funasr) CTC export.
+
+    Rewrites the attention of every SANM encoder layer (`encoders0`, `encoders`, `tp_encoders`) to use
+    `F.scaled_dot_product_attention` with an additive padding mask, so the exported IR contains
+    ScaledDotProductAttention ops instead of MatMul + Select + Softmax + Select + MatMul. The `speech_lengths`
+    padding mask is kept, so padded and batched inputs still decode correctly.
+    """
+
+    def __enter__(self):
+        super().__enter__()
+        # Keep any instance-level forward override so __exit__ can restore exactly what was there.
+        self._sanm_attn_overrides = [
+            (layer.self_attn, layer.self_attn.__dict__.get("forward"))
+            for layer in _sensevoice_sanm_layers(self._model.encoder)
+        ]
+        for attn, _ in self._sanm_attn_overrides:
+            attn.forward = types.MethodType(_sensevoice_sanm_sdpa_forward, attn)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        for attn, orig_forward in self._sanm_attn_overrides:
+            if orig_forward is None:
+                del attn.forward  # fall back to the class method
+            else:
+                attn.forward = orig_forward
 
 
 class KokoroModelPatcher(ModelPatcher):
@@ -13112,6 +13686,11 @@ class LTX2TransformerPatcher(ModelPatcher):
         # this keeps LTX-2.0 export working across diffusers versions.
         _fwd_params = inspect.signature(self._orig_model_forward).parameters
         _supports_sigma = "sigma" in _fwd_params
+        # The audio<->video cross-attention modulation takes the other modality's noise level with
+        # `use_cross_timestep=True`, and each token's own timestep otherwise. The transformer forward
+        # defaults to False, but the diffusers pipelines pass True for every LTX-2 checkpoint, so trace
+        # that. The two differ only when the video timestep varies per token (image-to-video, conditions).
+        _supports_cross_timestep = _supports_sigma and "use_cross_timestep" in _fwd_params
 
         # `sigma`/`audio_sigma` sit here, rather than after `audio_coords`, to keep the parameter
         # order of the wrapped forward. OpenVINO traces the model directly when the dummy inputs are
@@ -13183,6 +13762,8 @@ class LTX2TransformerPatcher(ModelPatcher):
                     audio_sigma = sigma
                 extra_forward_kwargs["sigma"] = sigma
                 extra_forward_kwargs["audio_sigma"] = audio_sigma
+            if _supports_cross_timestep:
+                extra_forward_kwargs["use_cross_timestep"] = True
             result = self._orig_model_forward(
                 hidden_states=hidden_states,
                 audio_hidden_states=audio_hidden_states,
@@ -14195,7 +14776,7 @@ class MiniCPMV4_7LanguageModelPatcher(OVDecoderModelPatcher):
         model: "PreTrainedModel",
         model_kwargs: Optional[Dict[str, Any]] = None,
     ):
-        from transformers.cache_utils import LinearAttentionCacheLayerMixin
+        from transformers.cache_utils import DynamicLayer, LinearAttentionCacheLayerMixin
 
         from openvino.frontend.pytorch import ConversionExtension, ModuleExtension
 
@@ -14205,6 +14786,9 @@ class MiniCPMV4_7LanguageModelPatcher(OVDecoderModelPatcher):
         text_config = model.config.text_config
         layer_types = text_config.layer_types
         num_linear_attn_layers = layer_types.count("linear_attention")
+
+        def update_full_attention_cache(layer, key_states, value_states, *args, **kwargs):
+            return DynamicLayer.update(layer, key_states, value_states)
 
         # Packs the flat model inputs into a transformers `DynamicCache` and unpacks it into the outputs, so that the
         # KV-cache, conv and recurrent states are graph inputs / outputs. `cache_params` is grouped by layer type:
@@ -14222,6 +14806,8 @@ class MiniCPMV4_7LanguageModelPatcher(OVDecoderModelPatcher):
                 else:
                     layer.keys, layer.values = next(key_states), next(value_states)
                     layer.is_initialized = True
+                    if type(layer) is DynamicLayer:
+                        layer.update = types.MethodType(update_full_attention_cache, layer)
 
             # (3, batch, seq) M-RoPE positions [T, H, W]
             outputs = text_model(
@@ -14422,3 +15008,679 @@ class MiniCPMV4_7VisionEmbeddingsPatcher(ModelPatcher):
             layer.self_attn.forward = layer.self_attn._orig_forward
         vision_tower.vit_merger.self_attn.forward = vision_tower.vit_merger.self_attn._orig_forward
         vision_tower.vit_merger.forward = vision_tower.vit_merger._orig_forward
+
+
+# Qwen4 (`qwen4`, `qwen4_moe`) and Qwen3.8-Flash-Next (`qwen4_exp`). `qwen4` and `qwen4_moe` share the code of `qwen4_exp`,
+# so the links below are to its modeling file. Common reason of the patches: the transformers Cache does not trace, so
+# all the states are explicit inputs and outputs.
+class _Qwen4ExpLinearAttentionCache:
+    """The subset of the cache interface used by `qwen3_5_gated_delta_net_forward`."""
+
+    def __init__(self, linear_attn_mapping, conv_states, recurrent_states):
+        self.linear_attn_mapping = linear_attn_mapping
+        self.conv_states = conv_states
+        self.recurrent_states = recurrent_states
+
+
+def _qwen4_exp_qsa_attention_forward(
+    self,
+    hidden_states: torch.Tensor,
+    position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    incomplete_index_key_cache: torch.Tensor,
+    block_index_key_cache: torch.Tensor,
+    incomplete_index_rope_cache: torch.Tensor,
+    key_length: torch.Tensor,
+):
+    """
+    Patched Qwen4ExpTextAttention.forward and Qwen4ExpTextQSAIndexer.forward:
+    https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L955
+    https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L790
+    Why: the per-token selection loops do not trace, OpenVINO has QSA operations. `key_length` is the number of valid tokens.
+    """
+    indexer = self.indexer
+    batch_size, seq_len, _ = hidden_states.shape
+    current_cos, current_sin = position_embeddings
+    rotary_dim = int(self.head_dim * self.config.rope_parameters.get("partial_rotary_factor", 1.0))
+
+    # index query and raw index keys
+    qk = indexer.index_qk_proj(hidden_states)
+    index_query, raw_index_keys = torch.split(
+        qk,
+        [indexer.index_n_heads * indexer.index_head_dim, indexer.index_kv_heads * indexer.index_head_dim],
+        dim=-1,
+    )
+    # transpose before RoPE: the form fused by the CPU plugin into the indexer
+    index_query = indexer.q_layernorm(index_query.view(batch_size, seq_len, -1, indexer.index_head_dim))
+    index_query = apply_rotary_pos_emb_qwen4_exp(
+        index_query.transpose(1, 2), current_cos, current_sin, rotary_dim, indexer.index_head_dim
+    )
+    raw_index_keys = raw_index_keys.view(batch_size, seq_len, -1)  # [N, L, Di]
+
+    # k_layernorm scales by (1 + w)
+    block_index_keys, incomplete_index_keys, incomplete_index_rope = self.qsa_prepare.unpack(
+        self.qsa_prepare(
+            raw_index_keys,
+            block_index_key_cache,
+            key_length,
+            current_cos,
+            current_sin,
+            1.0 + indexer.k_layernorm.weight,
+            incomplete_index_key_cache,
+            incomplete_index_rope_cache,
+        ),
+        raw_index_keys,
+        current_cos,
+    )
+    block_indices, block_count = self.sparse_attention_indexer.unpack(
+        self.sparse_attention_indexer(index_query, block_index_keys, key_length), index_query
+    )
+
+    input_shape = hidden_states.shape[:-1]
+    hidden_shape = (*input_shape, -1, self.head_dim)
+    query_states, gate = torch.chunk(self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1)
+    gate = gate.reshape(*input_shape, -1)
+    query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+    key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+    value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+    query_states = apply_rotary_pos_emb_qwen4_exp(query_states, current_cos, current_sin, rotary_dim, self.head_dim)
+    key_states = apply_rotary_pos_emb_qwen4_exp(key_states, current_cos, current_sin, rotary_dim, self.head_dim)
+    key_states = torch.cat([key_cache, key_states], dim=2)
+    value_states = torch.cat([value_cache, value_states], dim=2)
+
+    attn_output = self.sparse_attention(query_states, key_states, value_states, block_indices, block_count, key_length)
+    attn_output = attn_output.transpose(1, 2).reshape(*input_shape, -1)
+    attn_output = self.o_proj(attn_output * torch.sigmoid(gate))
+    return attn_output, key_states, value_states, incomplete_index_keys, block_index_keys, incomplete_index_rope
+
+
+def _qwen4_exp_attention_forward(
+    self,
+    hidden_states: torch.Tensor,
+    position_embeddings: Tuple[torch.Tensor, torch.Tensor],
+    attention_mask: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+):
+    """
+    Patched Qwen4ExpTextAttention.forward for dense variants without the QSA indexer:
+    https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L955
+    Why: explicit key / value caches.
+    """
+    rotary_dim = int(self.head_dim * self.config.rope_parameters.get("partial_rotary_factor", 1.0))
+    current_cos, current_sin = position_embeddings
+    input_shape = hidden_states.shape[:-1]
+    hidden_shape = (*input_shape, -1, self.head_dim)
+    query_states, gate = torch.chunk(self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1)
+    gate = gate.reshape(*input_shape, -1)
+    query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+    key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+    value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+    query_states = apply_rotary_pos_emb_qwen4_exp(query_states, current_cos, current_sin, rotary_dim, self.head_dim)
+    key_states = apply_rotary_pos_emb_qwen4_exp(key_states, current_cos, current_sin, rotary_dim, self.head_dim)
+    key_states = torch.cat([key_cache, key_states], dim=2)
+    value_states = torch.cat([value_cache, value_states], dim=2)
+
+    attn_output = F.scaled_dot_product_attention(
+        query_states,
+        repeat_kv(key_states, self.num_key_value_groups),
+        repeat_kv(value_states, self.num_key_value_groups),
+        attn_mask=attention_mask,
+        scale=self.scaling,
+    )
+    attn_output = attn_output.transpose(1, 2).reshape(*input_shape, -1)
+    attn_output = self.o_proj(attn_output * torch.sigmoid(gate))
+    return attn_output, key_states, value_states
+
+
+def _qwen4_exp_causal_mask(attention_mask: torch.Tensor, seq_len, past_len, dtype: torch.dtype):
+    # 4D additive causal mask with padding
+    row_idx = torch.arange(seq_len).unsqueeze(1) + past_len
+    col_idx = torch.arange(past_len + seq_len).unsqueeze(0)
+    causal_mask = (col_idx > row_idx)[None, None].to(dtype) * torch.finfo(dtype).min
+    return causal_mask + (1.0 - attention_mask[:, None, None, :].to(dtype)) * torch.finfo(dtype).min
+
+
+def _qwen4_exp_rotary_embeddings(rotary_emb, positions: torch.Tensor):
+    """
+    Patched Qwen4ExpTextRotaryEmbedding.forward:
+    https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L130
+    Why: the in-place update of the interleaved M-RoPE frequencies is replaced by a constant one-hot mask.
+    """
+    inv_freq = rotary_emb.inv_freq.float()
+    axis = torch.zeros(inv_freq.shape[0], dtype=torch.long)
+    for dim, offset in ((1, 1), (2, 2)):
+        axis[offset : rotary_emb.mrope_section[dim] * 3 : 3] = dim
+    axis_mask = torch.nn.functional.one_hot(axis, 3).T.to(inv_freq.dtype)  # [3, Dr / 2]
+    freqs = (positions.float().unsqueeze(-1) * inv_freq * axis_mask).sum(dim=-2)  # [N, S, Dr / 2]
+    emb = torch.cat([freqs, freqs], dim=-1)
+    return emb.cos() * rotary_emb.attention_scaling, emb.sin() * rotary_emb.attention_scaling
+
+
+def apply_rotary_pos_emb_qwen4_exp(x, cos, sin, rotary_dim: int, head_dim: int, unsqueeze_dim=1):
+    # Patched apply_rotary_pos_emb:
+    # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L731
+    # Why: VariadicSplit along a static axis is the form matched by the RoPE fusions of OpenVINO.
+    cos, sin = cos.unsqueeze(unsqueeze_dim), sin.unsqueeze(unsqueeze_dim)
+    # a full-width slice breaks the fusions
+    full_rotation = rotary_dim == head_dim
+    last_axis = x.dim() - 1
+    x_rope, x_pass = (x, None) if full_rotation else torch.split(x, [rotary_dim, head_dim - rotary_dim], dim=last_axis)
+    x1, x2 = torch.split(x_rope, [rotary_dim // 2, rotary_dim // 2], dim=last_axis)
+    x_rope = x_rope * cos + torch.cat((-x2, x1), dim=-1) * sin
+    return x_rope if full_rotation else torch.cat([x_rope, x_pass], dim=-1)
+
+
+def _qwen4_exp_ple_forward(
+    self, hidden_states: torch.Tensor, embeddings: torch.Tensor, conv_state: torch.Tensor, conv_mask: torch.Tensor
+):
+    """
+    Patched Qwen4ExpTextPLELayer.forward:
+    https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L1360
+    Why: the n-gram embeddings come from a separate model, the conv state is explicit.
+    """
+    key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(-1, (self.hc_count, self.hidden_size))
+    value = self.value_proj(embeddings)
+    query_normed = self.norm_query(hidden_states).unflatten(-1, (self.hc_count, self.hidden_size))
+    gate = (key_normed * query_normed).sum(dim=-1, keepdim=True) / math.sqrt(self.hidden_size)
+    gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+    gated_value = torch.sigmoid(gate) * value.unsqueeze(-2)
+    gated_value_normed = self.norm_conv(gated_value.flatten(-2))
+    gated_value = gated_value.flatten(-2)
+    conv_mask = conv_mask[:, :, None].to(gated_value.dtype)
+    gated_value = gated_value * conv_mask
+    gated_value_normed = gated_value_normed * conv_mask
+
+    # dilated depthwise convolution over [state, current]
+    conv_input = torch.cat([conv_state, gated_value_normed.transpose(1, 2)], dim=-1)
+    new_conv_state = conv_input[:, :, -self.short_conv_state_len :]
+    conv_output = F.silu(self.conv1d(conv_input)).transpose(1, 2)
+    return gated_value + conv_output, new_conv_state
+
+
+def _prepare_qwen4_exp_moe_weights(experts: nn.Module):
+    """
+    Splits `gate_up_proj` into gate / up parameters, so that the weights stay 16-bit, MoE is fused and NNCF compresses it.
+    The halves replace `gate_up_proj` to not hold the weights twice.
+    """
+    rebuild_hook = getattr(experts, "_ov_gate_up_proj_hook", None)
+    if rebuild_hook is not None:
+        # still split by a previous export
+        rebuild_hook.remove()
+        del experts._ov_gate_up_proj_hook
+    else:
+        gate_up_proj = experts.gate_up_proj
+        gate_proj, up_proj = gate_up_proj.detach().chunk(2, dim=-2)
+        experts.ov_gate_proj = nn.Parameter(gate_proj.contiguous(), requires_grad=False)
+        experts.ov_up_proj = nn.Parameter(up_proj.contiguous(), requires_grad=False)
+        experts._ov_gate_up_proj_requires_grad = gate_up_proj.requires_grad
+        del experts.gate_up_proj, gate_up_proj, gate_proj, up_proj
+    # OpenVINO's 16-bit tracing helper skips the modules with this attribute instead of casting them to f32
+    setattr(experts, "_openvino_module_extension_patch_orig_forward", experts.forward)
+
+
+def _rebuild_qwen4_exp_gate_up_proj(experts: nn.Module, *args):
+    gate_up_proj = torch.cat([experts.ov_gate_proj, experts.ov_up_proj], dim=-2)
+    del experts.ov_gate_proj, experts.ov_up_proj
+    experts.gate_up_proj = nn.Parameter(gate_up_proj, requires_grad=experts._ov_gate_up_proj_requires_grad)
+    experts._ov_gate_up_proj_hook.remove()
+    del experts._ov_gate_up_proj_requires_grad, experts._ov_gate_up_proj_hook
+
+
+def _patch_qwen4_exp_experts(experts: nn.Module):
+    """
+    Patched Qwen4ExpTextExperts.forward:
+    https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L1042
+    Why: the per-expert loop does not trace, the `torch.bmm` form is fused into MoE by OpenVINO.
+    """
+    experts._orig_forward = experts.forward
+    # `gate_up_proj` is absent while split by a previous export
+    if experts.down_proj.dtype in (torch.float16, torch.bfloat16):
+        _prepare_qwen4_exp_moe_weights(experts)
+    experts.forward = types.MethodType(lfm2_moe_experts_forward, experts)
+
+
+def _unpatch_qwen4_exp_experts(experts: nn.Module):
+    experts.forward = experts._orig_forward
+    # the OpenVINO model shares the halves until it is saved: `gate_up_proj` is rebuilt on the next forward call
+    if hasattr(experts, "ov_gate_proj") and not hasattr(experts, "_ov_gate_up_proj_hook"):
+        experts._ov_gate_up_proj_hook = experts.register_forward_pre_hook(_rebuild_qwen4_exp_gate_up_proj)
+    if hasattr(experts, "_openvino_module_extension_patch_orig_forward"):
+        delattr(experts, "_openvino_module_extension_patch_orig_forward")
+
+
+class Qwen4ExpLanguageModelPatcher(OVDecoderModelPatcher):
+    def __init__(
+        self,
+        config: "OpenVINOConfig",
+        model: "PreTrainedModel",
+        model_kwargs: Optional[Dict[str, Any]] = None,
+    ):
+        from openvino.frontend.pytorch import ConversionExtension, ModuleExtension
+
+        from ._ov_ops import QSAPrepare, SparseAttention, SparseAttentionIndexer, get_openvino_extensions
+
+        super().__init__(config, model, model_kwargs)
+
+        self._text_model = model.model.language_model
+        text_config = model.config.text_config
+        self._text_config = text_config
+        layer_types = [layer.layer_type for layer in self._text_model.layers]
+        linear_layers = [i for i, layer_type in enumerate(layer_types) if layer_type == "linear_attention"]
+        attn_layers = [i for i, layer_type in enumerate(layer_types) if layer_type != "linear_attention"]
+        # dense variants may have no QSA indexer
+        qsa_layers = [i for i in attn_layers if getattr(self._text_model.layers[i].self_attn, "indexer", None)]
+        ple_layers = [i for i, layer in enumerate(self._text_model.layers) if getattr(layer, "ple", None) is not None]
+        linear_attn_mapping = {layer_idx: idx for idx, layer_idx in enumerate(linear_layers)}
+
+        # one set of QSA operations per layer
+        self._qsa_modules = {
+            layer_idx: (
+                QSAPrepare(text_config.indexer_compress_ratio, epsilon=text_config.rms_norm_eps),
+                SparseAttentionIndexer(text_config.indexer_compress_ratio, text_config.indexer_budget),
+                SparseAttention(text_config.indexer_compress_ratio),
+            )
+            for layer_idx in qsa_layers
+        }
+        op_modules = [module for modules in self._qsa_modules.values() for module in modules]
+        self.module_extensions, self.conversion_extensions = get_openvino_extensions(op_modules)
+        self.module_extensions[RecurrentAttentionCell] = ModuleExtension(
+            RecurrentAttentionCell, "RecurrentAttentionCellOp"
+        )
+        self.conversion_extensions.append(
+            ConversionExtension("RecurrentAttentionCellOp", convert_recurrent_attention_cell)
+        )
+
+        # Patched Qwen4ExpTextModel.forward and Qwen4ExpTextDecoderLayer.forward:
+        # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L1510
+        # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L1400
+        # Why: explicit states, `cache_params` is in the order of Qwen4ExpTextOpenVINOConfig.add_past_key_values.
+        def patched_forward(
+            inputs_embeds,
+            attention_mask=None,
+            position_ids=None,
+            ngram_embeddings=None,
+            cache_params=None,
+        ):
+            text_model = self._text_model
+            num_linear, num_attn = len(linear_layers), len(attn_layers)
+            num_qsa, num_ple = len(qsa_layers), len(ple_layers)
+            conv_states = [cache_params[2 * i] for i in range(num_linear)]
+            recurrent_states = [cache_params[2 * i + 1] for i in range(num_linear)]
+            offset = 2 * num_linear
+            key_caches = [cache_params[offset + 2 * i] for i in range(num_attn)]
+            value_caches = [cache_params[offset + 2 * i + 1] for i in range(num_attn)]
+            offset += 2 * num_attn
+            incomplete_index_key_caches = cache_params[offset : offset + num_qsa]
+            offset += num_qsa
+            block_index_key_caches = cache_params[offset : offset + num_qsa]
+            offset += num_qsa
+            incomplete_index_rope_caches = cache_params[offset : offset + num_qsa]
+            offset += num_qsa
+            ple_conv_states = cache_params[offset : offset + num_ple]
+
+            seq_len = inputs_embeds.shape[1]
+            linear_cache = _Qwen4ExpLinearAttentionCache(linear_attn_mapping, conv_states, recurrent_states)
+
+            # cos / sin of the current tokens
+            mrope_positions = position_ids[1:] if position_ids.shape[0] == 4 else position_ids
+            position_embeddings = _qwen4_exp_rotary_embeddings(text_model.rotary_emb, mrope_positions.permute(1, 2, 0))
+            conv_mask = attention_mask[:, -seq_len:]
+            if num_qsa:
+                # number of valid tokens (left padding)
+                key_length = attention_mask.sum(dim=-1)
+            if num_attn > num_qsa:
+                # dense variants without QSA
+                causal_mask = _qwen4_exp_causal_mask(
+                    attention_mask, seq_len, key_caches[0].shape[2], inputs_embeds.dtype
+                )
+
+            hidden_states = inputs_embeds.repeat(1, 1, text_config.hc_count)
+            present_keys, present_values, present_index_keys, present_block_index_keys = [], [], [], []
+            present_index_rope, present_ple_conv = [], []
+            for layer_idx, decoder_layer in enumerate(text_model.layers):
+                if layer_idx in ple_layers:
+                    ple_idx = len(present_ple_conv)
+                    ple_output, ple_conv_state = _qwen4_exp_ple_forward(
+                        decoder_layer.ple,
+                        hidden_states,
+                        ngram_embeddings[:, :, ple_idx],
+                        ple_conv_states[ple_idx],
+                        conv_mask,
+                    )
+                    hidden_states = hidden_states + ple_output
+                    present_ple_conv.append(ple_conv_state)
+
+                hidden_states, hyper_input, injection_weights = decoder_layer.attn_hyper_connection(hidden_states)
+                if decoder_layer.layer_type == "linear_attention":
+                    hidden_states = decoder_layer.linear_attn(
+                        hidden_states, cache_params=linear_cache, attention_mask=conv_mask
+                    )
+                elif layer_idx in qsa_layers:
+                    attn_idx, qsa_idx = len(present_keys), len(present_index_keys)
+                    hidden_states, *qsa_caches = _qwen4_exp_qsa_attention_forward(
+                        decoder_layer.self_attn,
+                        hidden_states,
+                        position_embeddings,
+                        key_caches[attn_idx],
+                        value_caches[attn_idx],
+                        incomplete_index_key_caches[qsa_idx],
+                        block_index_key_caches[qsa_idx],
+                        incomplete_index_rope_caches[qsa_idx],
+                        key_length,
+                    )
+                    presents = (
+                        present_keys,
+                        present_values,
+                        present_index_keys,
+                        present_block_index_keys,
+                        present_index_rope,
+                    )
+                    for present, cache in zip(presents, qsa_caches):
+                        present.append(cache)
+                else:
+                    attn_idx = len(present_keys)
+                    hidden_states, key_cache, value_cache = _qwen4_exp_attention_forward(
+                        decoder_layer.self_attn,
+                        hidden_states,
+                        position_embeddings,
+                        causal_mask,
+                        key_caches[attn_idx],
+                        value_caches[attn_idx],
+                    )
+                    present_keys.append(key_cache)
+                    present_values.append(value_cache)
+                injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
+                hidden_states = hyper_input + injection.flatten(-2)
+
+                hidden_states, hyper_input, injection_weights = decoder_layer.mlp_hyper_connection(hidden_states)
+                hidden_states = decoder_layer.mlp(hidden_states)
+                injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
+                hidden_states = hyper_input + injection.flatten(-2)
+
+            hidden_states = text_model.hyper_connection_mixer(hidden_states)
+            logits = self._model.lm_head(hidden_states)
+
+            present_key_values = []
+            for idx in range(num_linear):
+                present_key_values += [linear_cache.conv_states[idx], linear_cache.recurrent_states[idx]]
+            for key_cache, value_cache in zip(present_keys, present_values):
+                present_key_values += [key_cache, value_cache]
+            present_key_values += present_index_keys + present_block_index_keys + present_index_rope + present_ple_conv
+            return {"logits": logits, "present_key_values": present_key_values}
+
+        self.patched_forward = patched_forward
+        self.model_orig_forward = self.orig_forward
+        self.orig_forward = patched_forward
+
+    def __enter__(self):
+        super().__enter__()
+        setattr(self._model, self.orig_forward_name, self.patched_forward)
+
+        for layer_idx, decoder_layer in enumerate(self._text_model.layers):
+            if decoder_layer.layer_type == "linear_attention":
+                # Patched Qwen4ExpTextGatedDeltaNet.forward:
+                # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L585
+                # Why: the recurrence is converted by `convert_recurrent_attention_cell`, the states are explicit.
+                linear_attn_layer = decoder_layer.linear_attn
+                linear_attn_layer._orig_forward = linear_attn_layer.forward
+                linear_attn_layer.forward = types.MethodType(qwen3_5_gated_delta_net_forward, linear_attn_layer)
+                linear_attn_layer.recurrent_gated_delta_rule = patched_recurrent_gated_delta_rule
+                linear_attn_layer.recurrent_attention_cell = RecurrentAttentionCell()
+            elif layer_idx in self._qsa_modules:
+                attn = decoder_layer.self_attn
+                attn.qsa_prepare, attn.sparse_attention_indexer, attn.sparse_attention = self._qsa_modules[layer_idx]
+            # dense MLP has no experts
+            if hasattr(decoder_layer.mlp, "experts"):
+                _patch_qwen4_exp_experts(decoder_layer.mlp.experts)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        setattr(self._model, self.orig_forward_name, self.model_orig_forward)
+        for layer_idx, decoder_layer in enumerate(self._text_model.layers):
+            if decoder_layer.layer_type == "linear_attention":
+                linear_attn_layer = decoder_layer.linear_attn
+                linear_attn_layer.forward = linear_attn_layer._orig_forward
+                del linear_attn_layer.recurrent_attention_cell
+            elif layer_idx in self._qsa_modules:
+                attn = decoder_layer.self_attn
+                del attn.qsa_prepare, attn.sparse_attention_indexer, attn.sparse_attention
+            if hasattr(decoder_layer.mlp, "experts"):
+                _unpatch_qwen4_exp_experts(decoder_layer.mlp.experts)
+
+
+class Qwen4ExpNGramHash(torch.nn.Module):
+    """
+    Hash of Qwen4ExpTextNGramEmbedding.forward:
+    https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L1249
+    Why: this int64 form is fused into NGramHashFunction by OpenVINO (CPU only, other plugins compute int64 wrong).
+    Inputs: token_ids [N, L], history [N, ngram_size - 1]. Outputs: row_ids [N, L, H], new_history.
+    """
+
+    def __init__(self, ngram_module):
+        super().__init__()
+        self.ngram_size = ngram_module.ngram_size
+        self.heads_per_ngram = ngram_module.heads_per_ngram
+        self.multipliers = [int(m) for m in ngram_module.layer_multipliers.tolist()]
+        self.head_vocab_sizes = [int(s) for s in ngram_module.head_vocab_sizes]
+        self.head_offsets = [int(o) for o in ngram_module.head_offsets]
+        self.eos_token_id = int(ngram_module.eos_token_id)
+
+    def forward(self, token_ids, history):
+        context, seq_len = self.ngram_size - 1, token_ids.shape[1]
+        sequence = torch.cat([history, token_ids], dim=1)  # [N, context + L]
+        shifted = [sequence[:, context - k : context - k + seq_len] for k in range(context + 1)]
+        # back(k) is the token k steps back, or EOS across an EOS
+        back = shifted[:2]
+        valid = shifted[1] != self.eos_token_id
+        for k in range(2, context + 1):
+            back.append(torch.where(valid, shifted[k], torch.full_like(shifted[k], self.eos_token_id)))
+            valid = valid & (shifted[k] != self.eos_token_id)
+
+        rows = []
+        mix = back[0] * self.multipliers[0]
+        for order in range(2, self.ngram_size + 1):
+            mix = torch.bitwise_xor(mix, back[order - 1] * self.multipliers[order - 1])
+            first_head = (order - 2) * self.heads_per_ngram
+            heads = range(first_head, first_head + self.heads_per_ngram)
+            vocab_sizes = torch.tensor([self.head_vocab_sizes[head] for head in heads], dtype=torch.int64)
+            offsets = torch.tensor([self.head_offsets[head] for head in heads], dtype=torch.int64)
+            rows.append(torch.remainder(mix.unsqueeze(-1), vocab_sizes) + offsets)
+        return torch.cat(rows, dim=-1), sequence[:, -context:]
+
+
+class Qwen4ExpNGramEmbeddings(torch.nn.Module):
+    """
+    Qwen4ExpTextNGramEmbedding of all PLE layers as a separate model:
+    https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L1189
+    Why: the n-gram table is large and runs on CPU.
+    """
+
+    def __init__(self, text_model):
+        super().__init__()
+        self.config = text_model.config
+        ngram_modules = [layer.ple.ple_embedding for layer in text_model.layers if layer.ple is not None]
+        self.ngram_embeddings = torch.nn.ModuleList([module.ngram_embedding for module in ngram_modules])
+        self.hash_functions = torch.nn.ModuleList([Qwen4ExpNGramHash(module) for module in ngram_modules])
+
+    def forward(self, input_ids, ngram_history):
+        embeddings, new_history = [], None
+        for hash_function, ngram_embedding in zip(self.hash_functions, self.ngram_embeddings):
+            row_ids, new_history = hash_function(input_ids, ngram_history)
+            embeddings.append(ngram_embedding(row_ids).flatten(-2))
+        return torch.stack(embeddings, dim=2), new_history
+
+
+class Qwen4ExpMTPModule(nn.Module):
+    """
+    Multi-Token Prediction head as a separate model.
+    Why: transformers ignores the `mtp.*` weights. The structure follows vLLM (`vllm/models/qwen4_exp`).
+    `hidden_states` are the hyper-connection streams of the main model, then `next_hidden_states` of the previous step.
+    """
+
+    __module__ = "transformers.models.qwen4_exp"
+
+    def __init__(self, text_config):
+        super().__init__()
+        from .input_generators import qwen4_exp_uses_qsa
+
+        # modules of the main model
+        package, prefix = {"qwen4_text": ("qwen4", "Qwen4"), "qwen4_moe_text": ("qwen4_moe", "Qwen4Moe")}.get(
+            text_config.model_type, ("qwen4_exp", "Qwen4Exp")
+        )
+        modeling = importlib.import_module(f"transformers.models.{package}.modeling_{package}")
+        decoder_layer_cls = getattr(modeling, f"{prefix}TextDecoderLayer")
+        gated_residual_cls = getattr(modeling, f"{prefix}TextGatedResidual")
+        rms_norm_cls = getattr(modeling, f"{prefix}TextRMSNorm")
+        rotary_embedding_cls = getattr(modeling, f"{prefix}TextRotaryEmbedding")
+
+        hidden_size, hc_count = text_config.hidden_size, text_config.hc_count
+        self.hidden_size, self.hc_count = hidden_size, hc_count
+        # attention layers without PLE
+        layer_config = copy.deepcopy(text_config)
+        layer_config.num_hidden_layers = text_config.mtp_num_hidden_layers
+        attention_type = "indexed_attention" if qwen4_exp_uses_qsa(text_config) else "full_attention"
+        layer_config.layer_types = [attention_type] * text_config.mtp_num_hidden_layers
+        if hasattr(layer_config, "ple_layer_ids"):
+            layer_config.ple_layer_ids = []
+        self.pre_fc_norm_embedding = rms_norm_cls(hidden_size, eps=text_config.rms_norm_eps)
+        self.pre_fc_norm_hidden = rms_norm_cls(hc_count * hidden_size, eps=text_config.rms_norm_eps)
+        self.fc_embedding = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.fc_hidden = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.layers = nn.ModuleList(
+            [decoder_layer_cls(layer_config, layer_idx) for layer_idx in range(layer_config.num_hidden_layers)]
+        )
+        self.hyper_connection_mixer = gated_residual_cls(text_config, use_combine=False)
+        self.rotary_emb = rotary_embedding_cls(text_config)
+
+    @classmethod
+    def from_pretrained_model(cls, model):
+        """Create the MTP head and load its weights from the checkpoint of the full model."""
+        text_config = getattr(model.config, "text_config", model.config)
+        mtp_module = cls(text_config)
+        _load_mtp_weights(mtp_module, model)
+        mtp_module.config = copy.deepcopy(text_config)
+        # see `patch_stateful`
+        mtp_module.config.model_type = "qwen4_exp_mtp"
+        return mtp_module
+
+    def forward(self, hidden_states, inputs_embeds, attention_mask=None, position_ids=None, cache_params=None):
+        # `cache_params` is in the order of Qwen4ExpMTPOpenVINOConfig.add_past_key_values
+        num_layers = len(self.layers)
+        uses_qsa = getattr(self.layers[0].self_attn, "indexer", None) is not None
+        key_caches = [cache_params[2 * i] for i in range(num_layers)]
+        value_caches = [cache_params[2 * i + 1] for i in range(num_layers)]
+        incomplete_index_key_caches = cache_params[2 * num_layers : 3 * num_layers]
+        block_index_key_caches = cache_params[3 * num_layers : 4 * num_layers]
+        incomplete_index_rope_caches = cache_params[4 * num_layers : 5 * num_layers]
+
+        embeds = self.fc_embedding(self.pre_fc_norm_embedding(inputs_embeds))
+        # flat tokens, then the shape of `inputs_embeds`: SDPAToPagedAttention makes its sequence length static
+        batch_size, seq_len, _ = inputs_embeds.shape
+        streams = self.pre_fc_norm_hidden(hidden_states).reshape(-1, self.hc_count, self.hidden_size)
+        hidden_states = self.fc_hidden(streams) + embeds.reshape(-1, 1, self.hidden_size)
+        hidden_states = hidden_states.reshape(batch_size, seq_len, self.hc_count * self.hidden_size)
+
+        # cos / sin of the current tokens
+        mrope_positions = position_ids[1:] if position_ids.shape[0] == 4 else position_ids
+        position_embeddings = _qwen4_exp_rotary_embeddings(self.rotary_emb, mrope_positions.permute(1, 2, 0))
+        if uses_qsa:
+            key_length = attention_mask.sum(dim=-1)
+        else:
+            causal_mask = _qwen4_exp_causal_mask(attention_mask, seq_len, key_caches[0].shape[2], inputs_embeds.dtype)
+
+        present = [[] for _ in range(5)]
+        for idx, decoder_layer in enumerate(self.layers):
+            hidden_states, hyper_input, injection_weights = decoder_layer.attn_hyper_connection(hidden_states)
+            if uses_qsa:
+                hidden_states, *caches = _qwen4_exp_qsa_attention_forward(
+                    decoder_layer.self_attn,
+                    hidden_states,
+                    position_embeddings,
+                    key_caches[idx],
+                    value_caches[idx],
+                    incomplete_index_key_caches[idx],
+                    block_index_key_caches[idx],
+                    incomplete_index_rope_caches[idx],
+                    key_length,
+                )
+            else:
+                hidden_states, *caches = _qwen4_exp_attention_forward(
+                    decoder_layer.self_attn,
+                    hidden_states,
+                    position_embeddings,
+                    causal_mask,
+                    key_caches[idx],
+                    value_caches[idx],
+                )
+            for cache_list, cache in zip(present, caches):
+                cache_list.append(cache)
+            injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
+            hidden_states = hyper_input + injection.flatten(-2)
+            hidden_states, hyper_input, injection_weights = decoder_layer.mlp_hyper_connection(hidden_states)
+            hidden_states = decoder_layer.mlp(hidden_states)
+            injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
+            hidden_states = hyper_input + injection.flatten(-2)
+
+        present_keys, present_values, present_index_keys, present_block_index_keys, present_index_rope = present
+        present_key_values = []
+        for key_cache, value_cache in zip(present_keys, present_values):
+            present_key_values += [key_cache, value_cache]
+        present_key_values += present_index_keys + present_block_index_keys + present_index_rope
+        return {
+            "last_hidden_state": self.hyper_connection_mixer(hidden_states),
+            "next_hidden_states": hidden_states,
+            "present_key_values": present_key_values,
+        }
+
+
+class Qwen4ExpMTPModelPatcher(ModelPatcher):
+    def __init__(
+        self,
+        config: "OpenVINOConfig",
+        model: "PreTrainedModel",
+        model_kwargs: Optional[Dict[str, Any]] = None,
+    ):
+        from ._ov_ops import QSAPrepare, SparseAttention, SparseAttentionIndexer, get_openvino_extensions
+
+        super().__init__(config, model, model_kwargs)
+        text_config = model.config
+        # one set of QSA operations per layer
+        self._qsa_modules = [
+            (
+                QSAPrepare(text_config.indexer_compress_ratio, epsilon=text_config.rms_norm_eps),
+                SparseAttentionIndexer(text_config.indexer_compress_ratio, text_config.indexer_budget),
+                SparseAttention(text_config.indexer_compress_ratio),
+            )
+            for layer in model.layers
+            if getattr(layer.self_attn, "indexer", None) is not None
+        ]
+        op_modules = [module for modules in self._qsa_modules for module in modules]
+        if op_modules:
+            self.module_extensions, self.conversion_extensions = get_openvino_extensions(op_modules)
+        # bypass the base cache handling
+        self.patched_forward = self._model.forward
+        self.orig_forward = self._model.forward
+
+    def __enter__(self):
+        super().__enter__()
+        for decoder_layer, (qsa_prepare, indexer, sparse_attention) in zip(self._model.layers, self._qsa_modules):
+            attn = decoder_layer.self_attn
+            attn.qsa_prepare, attn.sparse_attention_indexer, attn.sparse_attention = (
+                qsa_prepare,
+                indexer,
+                sparse_attention,
+            )
+        for decoder_layer in self._model.layers:
+            if hasattr(decoder_layer.mlp, "experts"):
+                _patch_qwen4_exp_experts(decoder_layer.mlp.experts)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        for decoder_layer, _ in zip(self._model.layers, self._qsa_modules):
+            attn = decoder_layer.self_attn
+            del attn.qsa_prepare, attn.sparse_attention_indexer, attn.sparse_attention
+        for decoder_layer in self._model.layers:
+            if hasattr(decoder_layer.mlp, "experts"):
+                _unpatch_qwen4_exp_experts(decoder_layer.mlp.experts)

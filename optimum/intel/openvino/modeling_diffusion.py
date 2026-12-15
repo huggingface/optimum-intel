@@ -95,10 +95,11 @@ else:
     LTXImageToVideoPipeline = object
 
 if is_diffusers_version(">=", "0.38.0"):
-    from diffusers import LTX2ImageToVideoPipeline, LTX2Pipeline
+    from diffusers import LTX2ConditionPipeline, LTX2ImageToVideoPipeline, LTX2Pipeline
 else:
     LTX2Pipeline = object
     LTX2ImageToVideoPipeline = object
+    LTX2ConditionPipeline = object
 
 if is_diffusers_version(">=", "0.40.0"):
     # LTX-2.5 onwards. Imported for `predict_num_frames`, which `OVModelDurationHead` reuses verbatim.
@@ -1603,8 +1604,14 @@ class OVModelQwenImage21Transformer(OVPipelinePart):
     and passed in as graph inputs. This wrapper reproduces that host precompute from the pipeline's
     `img_shapes`/`img_mask`/`encoder_hidden_states_mask`, then feeds the eight graph inputs.
 
-    KV caching is not used by the exported graph: every denoising step runs a full single pass (numerically
-    identical to the cached path), so the `kv_cache`/`kv_cache_mode` arguments are accepted and ignored.
+    The text and condition-image (prefix) keys/values do not change across denoising steps, so the graph keeps them in
+    OpenVINO state, one variable per block and per key/value, that it appends its prefix rows to. Following the
+    diffusers `kv_cache_mode`, the first step ("extract") resets the state and runs the full joint sequence, which
+    writes the prefix keys/values to the state on the device; the later steps ("cached") process only the target
+    image's tokens and leave the state as is. Each `cache_context` (the conditional and the unconditional pass) has its
+    own infer request, so its own cache. The requests are kept across generations, since every generation starts with
+    an "extract" step; `release_prefix_cache()` frees them. Without a cache mode, the compiled model's own request is
+    used with its state reset, so the cache is empty and every call runs the full joint sequence.
     """
 
     _IMG_TOKENS_PER_SLOT = 4
@@ -1622,13 +1629,66 @@ class OVModelQwenImage21Transformer(OVPipelinePart):
         # Caches the step-invariant host inputs (cos/sin/gather_idx/attn_mask/modulation_mask) keyed on the
         # generation-fixed geometry so the O(seq^2) mask is built once, not per denoising step.
         self._host_inputs_cache = {}
-        # The exported graph is cache-free; expose a block list only so the diffusers pipeline can query
-        # `len(self.transformer.transformer_blocks)` and a no-op `cache_context`.
+        # The diffusers pipeline sizes its cache container with `len(self.transformer.transformer_blocks)`.
         self.transformer_blocks = [None] * int(getattr(self.config, "num_layers", 0))
+        # Models exported before the prefix KV cache have no state.
+        self.has_prefix_cache = self._has_prefix_state()
+        self._cache_context_name = None
+        self._cache_requests = {}
+        self._cache_requests_owner = None
 
     @contextmanager
-    def cache_context(self, *args, **kwargs):
-        yield
+    def cache_context(self, name: str, *args, **kwargs):
+        previous, self._cache_context_name = self._cache_context_name, name
+        try:
+            yield
+        finally:
+            self._cache_context_name = previous
+
+    def _has_prefix_state(self):
+        input_names = {name for model_input in self.model.inputs for name in model_input.get_names()}
+        if any(name.startswith("past_key_values.") for name in input_names):
+            # Exported with `--disable-stateful`: the cache is exposed as inputs/outputs that this wrapper does not feed.
+            raise ValueError(
+                f"The Qwen-Image-2.1 transformer at {self.model_save_dir} was exported without a stateful prefix KV "
+                "cache, which is not supported. Please re-export the model with `optimum-cli export openvino` "
+                "without `--disable-stateful`."
+            )
+        if isinstance(self.model, openvino.Model):
+            state_names = [variable.get_info().variable_id for variable in self.model.get_variables()]
+        else:  # compile_only: a CompiledModel exposes its state through an infer request
+            state_names = [state.name for state in self.model.create_infer_request().query_state()]
+        return any(name.startswith("past_key_values.") for name in state_names)
+
+    def _get_cache_request(self):
+        if self._cache_requests_owner is not self.request:
+            self._cache_requests = {}
+            self._cache_requests_owner = self.request
+        if self._cache_context_name not in self._cache_requests:
+            self._cache_requests[self._cache_context_name] = self.request.create_infer_request()
+        return self._cache_requests[self._cache_context_name]
+
+    def release_prefix_cache(self):
+        # Drops the per-pass infer requests and the prefix keys/values they hold. They are otherwise reused by the next
+        # generation, which avoids re-allocating their device memory every time.
+        self._cache_requests = {}
+        self._cache_requests_owner = None
+
+    @staticmethod
+    def _cached_host_inputs(cos, sin, gather_idx, attn_mask, modulation_mask):
+        # The target image is the last block of the joint sequence, so the prefix is a leading slice. The cached calls
+        # process only the target rows; their keys are the cached prefix followed by the target, i.e. every column of
+        # the full mask, so the target rows of the full inputs are exactly the cached-call inputs.
+        num_prefix = int((~modulation_mask).sum())
+        if not bool(modulation_mask[num_prefix:].all()):
+            raise ValueError("The Qwen-Image-2.1 prefix KV cache requires the target image to be the last block.")
+        return (
+            cos[:, num_prefix:].contiguous(),
+            sin[:, num_prefix:].contiguous(),
+            gather_idx[num_prefix:].contiguous(),
+            attn_mask[:, :, num_prefix:].contiguous(),
+            modulation_mask[num_prefix:].contiguous(),
+        )
 
     @staticmethod
     def _build_token_metadata(image_pad_mask, img_shapes):
@@ -1723,7 +1783,8 @@ class OVModelQwenImage21Transformer(OVPipelinePart):
         )
         cached = self._host_inputs_cache.get(key)
         if cached is None:
-            cached = self._build_host_inputs(hidden_states, encoder_hidden_states, img_shapes, img_mask, ehs_mask)
+            full = self._build_host_inputs(hidden_states, encoder_hidden_states, img_shapes, img_mask, ehs_mask)
+            cached = (full, self._cached_host_inputs(*full) if self.has_prefix_cache else None)
             if len(self._host_inputs_cache) >= self._HOST_CACHE_MAX:
                 self._host_inputs_cache.pop(next(iter(self._host_inputs_cache)))
             self._host_inputs_cache[key] = cached
@@ -1751,28 +1812,38 @@ class OVModelQwenImage21Transformer(OVPipelinePart):
         encoder_hidden_states = torch.as_tensor(encoder_hidden_states).to(torch.float32)
         timestep = torch.as_tensor(timestep).to(torch.float32)
 
-        cos, sin, gather_idx, attn_mask, modulation_mask = self._get_host_inputs(
+        full_inputs, cached_inputs = self._get_host_inputs(
             hidden_states, encoder_hidden_states, img_shapes, img_mask, encoder_hidden_states_mask
         )
+        # Calibration wraps the request to record the calls and replays every recorded call on its own, so a cached
+        # call, whose prefix lives in the state, would not replay correctly: record full calls only.
+        use_prefix_cache = (
+            self.has_prefix_cache
+            and kv_cache_mode in ("extract", "cached")
+            and isinstance(self.request, openvino.CompiledModel)
+        )
+        host_inputs = cached_inputs if use_prefix_cache and kv_cache_mode == "cached" else full_inputs
+        model_inputs = dict(
+            zip(("cos", "sin", "gather_idx", "attn_mask", "modulation_mask"), host_inputs),
+            hidden_states=hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            timestep=timestep,
+        )
 
-        model_inputs = {
-            "hidden_states": hidden_states,
-            "encoder_hidden_states": encoder_hidden_states,
-            "timestep": timestep,
-            "cos": cos,
-            "sin": sin,
-            "gather_idx": gather_idx,
-            "attn_mask": attn_mask,
-            "modulation_mask": modulation_mask,
-        }
+        if use_prefix_cache:
+            request = self._get_cache_request()
+            if kv_cache_mode == "extract":
+                # Start from an empty cache: the graph appends the prefix keys/values of this call to the state.
+                request.reset_state()
+            ov_outputs = request.infer(model_inputs, share_inputs=True)
+        else:
+            if self.has_prefix_cache:
+                # The graph appends the prefix keys/values of each call to the state, so reset it for every full call
+                # to start from an empty cache (at this call's batch size).
+                self.request.reset_state()
+            ov_outputs = self.request(model_inputs, share_inputs=True)
 
-        ov_outputs = self.request(model_inputs, share_inputs=True).to_dict()
-
-        model_outputs = {}
-        for key, value in ov_outputs.items():
-            model_outputs[next(iter(key.names))] = torch.from_numpy(value)
-
-        sample = next(iter(model_outputs.values()))
+        sample = torch.from_numpy(ov_outputs["out_hidden_states"])
         if return_dict:
             return {"sample": sample}
         return (sample,)
@@ -1793,8 +1864,9 @@ def _check_ltx2_rope_inputs(part: OVPipelinePart, required_inputs):
 
 
 class OVModelTransformerLTX2(OVPipelinePart):
-    # Class-level, so the unsupported-feature notice below is emitted once per process.
+    # Class-level, so the unsupported-feature notices below are emitted once per process.
     _warned_no_cross_modality_gate = False
+    _warned_no_cross_timestep_false = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1828,6 +1900,7 @@ class OVModelTransformerLTX2(OVPipelinePart):
         isolate_modalities: bool = False,
         spatio_temporal_guidance_blocks: Optional[List[int]] = None,
         perturbation_mask: Optional[torch.Tensor] = None,
+        use_cross_timestep: bool = True,
         attention_kwargs: Optional[Dict[str, Any]] = None,
         return_dict: bool = True,
         **kwargs,
@@ -1846,9 +1919,23 @@ class OVModelTransformerLTX2(OVPipelinePart):
             if value is not None and not torch.equal(torch.as_tensor(value), torch.as_tensor(audio_timestep)):
                 raise ValueError(
                     f"`{name}` differs from the scalar timestep, which the exported LTX-2 transformer "
-                    "cannot represent (the graph was traced with them tied together). This happens "
-                    "with `use_cross_timestep=True`, which the OpenVINO export does not support."
+                    "cannot represent (the graph was traced with them tied together)."
                 )
+
+        # The export traces `use_cross_timestep=True`, the diffusers pipelines' default. False only changes the
+        # result when the video timestep varies across tokens, and the IR cannot follow it there.
+        if (
+            not use_cross_timestep
+            and timestep is not None
+            and timestep.ndim == 2
+            and not torch.equal(timestep, timestep[:, :1].expand_as(timestep))
+            and not self._warned_no_cross_timestep_false
+        ):
+            logger.warning(
+                "`use_cross_timestep=False` is not supported by the exported LTX-2 transformer, which was traced "
+                "with `use_cross_timestep=True`, so the cross-modality noise level is used instead."
+            )
+            OVModelTransformerLTX2._warned_no_cross_timestep_false = True
 
         # T2V passes a scalar timestep [B]. The IR takes a per-token [B, S] timestep, which I2V needs (its
         # conditioning frames are already denoised), but a [B, 1] one broadcasts over the tokens. Feeding that
@@ -2586,6 +2673,8 @@ class _OVLTX2Base(OVDiffusionPipeline, OVTextualInversionLoaderMixin):
     # Shared base rather than i2v subclassing t2v: LTX2ImageToVideoPipeline does not subclass
     # LTX2Pipeline, so subclassing would resolve `prepare_latents` to the text-to-video version.
     _is_ltx_pipeline = True
+    # Class-level, so the distilled-transformer notice below is emitted once per process.
+    _warned_ltx2_5_distilled_defaults = False
 
     @classproperty
     def _all_ov_model_paths(cls) -> Dict[str, str]:
@@ -2800,6 +2889,26 @@ class _OVLTX2Base(OVDiffusionPipeline, OVTextualInversionLoaderMixin):
     def maybe_free_model_hooks(self):
         pass
 
+    def __call__(self, *args, **kwargs):
+        # Lightricks/LTX-2.5-Diffusers ships a distilled transformer in `transformer/` (the full one is in
+        # `transformer_full/`). Nothing in its config tells them apart, but the export keeps the folder it was loaded
+        # from, so a call without `sigmas` -- the pipeline defaults, tuned for full models -- can be pointed out.
+        source = str(getattr(self.transformer, "config", {}).get("_name_or_path", "")).replace("\\", "/").rstrip("/")
+        if (
+            "sigmas" not in kwargs
+            and "LTX-2.5-Diffusers" in source
+            and source.endswith("/transformer")
+            and not _OVLTX2Base._warned_ltx2_5_distilled_defaults
+        ):
+            logger.warning(
+                "This LTX-2.5 export uses the distilled transformer, which is meant to run with "
+                "`sigmas=DISTILLED_SIGMA_VALUES` and guidance off (`guidance_scale=1.0`, `audio_guidance_scale=1.0`, "
+                "`stg_scale=0.0`, `audio_stg_scale=0.0`, `modality_scale=1.0`, `audio_modality_scale=1.0`). The current "
+                "call uses the pipeline defaults, which are tuned for full models."
+            )
+            _OVLTX2Base._warned_ltx2_5_distilled_defaults = True
+        return super().__call__(*args, **kwargs)
+
     @property
     def components(self) -> Dict[str, Any]:
         """Return dict mapping component names to OV model wrappers for quantization."""
@@ -2860,9 +2969,14 @@ class _OVLTX2Base(OVDiffusionPipeline, OVTextualInversionLoaderMixin):
         self.transformer.model = self._reshape_transformer(
             self.transformer.model, batch_size, height, width, num_images_per_prompt, num_frames=num_frames
         )
-        # Reshape vae_decoder with proper height/width
+        known_batch = batch_size > 0 and num_images_per_prompt > 0
+        # The VAE decoder runs on all `batch_size * num_images_per_prompt` videos at once
         self.vae_decoder.model = self._reshape_vae_decoder(
-            self.vae_decoder.model, height, width, num_images_per_prompt, num_frames=num_frames
+            self.vae_decoder.model,
+            height,
+            width,
+            batch_size * num_images_per_prompt if known_batch else -1,
+            num_frames=num_frames,
         )
         # Reshape vae_encoder (image-to-video only) with pixel-space height/width; the encoder
         # treats the conditioning image as a single frame (num_frames handled inside).
@@ -2873,7 +2987,6 @@ class _OVLTX2Base(OVDiffusionPipeline, OVTextualInversionLoaderMixin):
         # Reshape text_encoder with batch_size only (tokenizer_max_length stays dynamic for Gemma)
         if self.text_encoder is not None:
             self.text_encoder.model = self._reshape_text_encoder(self.text_encoder.model, batch_size, -1)
-        known_batch = batch_size > 0 and num_images_per_prompt > 0
         # The connectors run on the concatenated negative+positive prompts, so they see twice the
         # batch under classifier-free guidance. The audio VAE and the vocoder run after the
         # denoising loop, where the guidance halves have already been merged back, so they see the
@@ -2979,6 +3092,29 @@ class OVLTX2ImageToVideoPipeline(_OVLTX2Base, LTX2ImageToVideoPipeline):
         models_paths = _OVLTX2Base._all_ov_model_paths
         models_paths["vae_encoder"] = os.path.join(DIFFUSION_MODEL_VAE_ENCODER_SUBFOLDER, OV_XML_FILE_NAME)
         return models_paths
+
+
+class OVLTX2ConditionPipeline(_OVLTX2Base, LTX2ConditionPipeline):
+    """
+    LTX-2 generation conditioned on images or videos placed at given frames (`LTX2VideoCondition`): video-to-video
+    with the input video at frame 0 and a `strength` below 1, keyframes, or first-last-frame interpolation. Exported
+    as `video-to-video`, with the same submodels as text-to-video and image-to-video, so their exports load into it.
+    """
+
+    main_input_name = "prompt"
+    export_feature = "video-to-video"
+    auto_model_class = LTX2ConditionPipeline
+
+    @classproperty
+    def _all_ov_model_paths(cls) -> Dict[str, str]:
+        models_paths = _OVLTX2Base._all_ov_model_paths
+        models_paths["vae_encoder"] = os.path.join(DIFFUSION_MODEL_VAE_ENCODER_SUBFOLDER, OV_XML_FILE_NAME)
+        return models_paths
+
+    def _reshape_vae_encoder(self, model, batch_size=-1, height=-1, width=-1, num_frames=-1):
+        # Every condition is encoded on its own, at batch 1 (its latents are expanded to the batch afterwards) and
+        # with its own frame count -- one for an image, its length for a video -- so the frame axis stays dynamic.
+        return super()._reshape_vae_encoder(model, 1, height, width, num_frames=-1)
 
 
 class OVQwenImagePipeline(OVDiffusionPipeline, OVTextualInversionLoaderMixin, QwenImagePipeline):
@@ -3210,11 +3346,12 @@ class OVQwenImage21Pipeline(OVDiffusionPipeline, OVTextualInversionLoaderMixin, 
         return position_ids
 
     def __call__(self, *args, **kwargs):
-        # The exported transformer graph is a cache-free single pass, so force KV caching off. The wrapper
-        # recomputes the full joint sequence every step (numerically identical to the cached path).
-        kwargs["use_kv_cache"] = False
+        if not self.transformer.has_prefix_cache:
+            # Exported before the prefix KV cache: every step recomputes the full joint sequence (numerically identical).
+            kwargs["use_kv_cache"] = False
         # Go through OVDiffusionPipeline.__call__ like the other pipelines: it converts numpy generators and
         # applies a statically reshaped pipeline's height/width before calling QwenImage21Pipeline.__call__.
+        # The transformer keeps its prefix cache requests for the next call (see `release_prefix_cache()`).
         return OVDiffusionPipeline.__call__(self, *args, **kwargs)
 
 
@@ -3526,6 +3663,7 @@ if is_diffusers_version(">=", "0.38.0"):
     OV_IMAGE2VIDEO_PIPELINES_MAPPING["ltx2"] = OVLTX2ImageToVideoPipeline
     SUPPORTED_OV_PIPELINES.append(OVLTX2Pipeline)
     SUPPORTED_OV_PIPELINES.append(OVLTX2ImageToVideoPipeline)
+    SUPPORTED_OV_PIPELINES.append(OVLTX2ConditionPipeline)
 
 if is_diffusers_version(">=", "0.29.0"):
     SUPPORTED_OV_PIPELINES.extend(
