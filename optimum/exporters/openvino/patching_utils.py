@@ -355,7 +355,9 @@ class ModelPatcher:
             output_names = list(config.outputs.keys())
             if isinstance(outputs, dict):
                 for name, value in outputs.items():
-                    if name == "cache" and is_transformers_version(">=", "5.24"):  # `past_key_values` field renamed in transformers 5.24
+                    if name == "cache" and is_transformers_version(
+                        ">=", "5.24"
+                    ):  # `past_key_values` field renamed in transformers 5.24
                         name = "past_key_values"
                     ov_output_name = config.torch_to_ov_output_map.get(name, name)
                     if (
