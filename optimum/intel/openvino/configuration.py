@@ -53,13 +53,11 @@ class OVQuantizationMethod(str, Enum):
     AWQ = "awq"
 
 
-# The parts of the LTX-2.5 configs below, used for LTX-2.3 too, whose layers have the same names. They are tuned for the
-# video quality with scoped configs: a scoped config gives the layers it matches its own precision, and when several
-# match a layer, the last one wins.
+# The parts of the LTX-2.5 configs below, used for LTX-2.3 too, whose layers have the same names.
 _LTX2_5_BLOCK = r"__module\.model\.transformer_blocks\.\d+\."
 _LTX2_5_INT8 = {"bits": 8, "sym": False, "group_size": -1}
-# The small layers of the transformer that every block depends on, 1.3% of its weights: the timestep and prompt
-# modulation, the audio-video cross-attention conditioning, the input and output projections and the attention gates
+# The layers of the transfortmer to keep in higher precision: the timestep and prompt modulation,
+# the audio-video cross-attention conditioning, the input and output projections and the attention gates
 _LTX2_5_SMALL_LAYERS = [
     r"__module\.model\.(audio_)?(time_embed|prompt_adaln)\.",
     r"__module\.model\.av_cross_attn_",
@@ -67,11 +65,6 @@ _LTX2_5_SMALL_LAYERS = [
     r".*to_gate_logits/",
 ]
 
-# The transformer, connectors and text encoder at int4_asym with group size 128, except for the layers that cost the
-# most video quality at it: 17.92 GiB, about the size of the previous config (int4_sym with group size 32, 17.89 GiB),
-# with videos closer to the uncompressed model's: on 30 prompts with all frames scored, a wwb SSIM of 0.674 instead of
-# 0.642 and an LPIPS of 0.283 instead of 0.317 against the videos of the PyTorch float32 model. NNCF keeps the
-# embeddings and the last layer of each submodel at int8.
 _LTX2_5_INT4_CONFIGS = {
     "transformer": {
         "bits": 4,
@@ -81,8 +74,7 @@ _LTX2_5_INT4_CONFIGS = {
         "weight_only": True,
         "scoped_configs": [
             # The output projection of the video self-attention, the most sensitive layers per weight at int4, at
-            # int8. The query, key and value stay at group size 128: group size 32 for the query and key and int8 for
-            # the value would add 0.45 GiB for videos only slightly closer (a wwb LPIPS of 0.274 instead of 0.283)
+            # int8.
             {"patterns": [_LTX2_5_BLOCK + r"attn1\.to_out\.0/"], **_LTX2_5_INT8},
             # The video feed-forward at group size 32
             {"patterns": [_LTX2_5_BLOCK + r"ff\.net\.(0\.proj|2)/"], "bits": 4, "sym": False, "group_size": 32},
@@ -101,11 +93,6 @@ _LTX2_5_INT4_CONFIGS = {
     "text_encoder": {"bits": 4, "sym": False, "group_size": 128, "ratio": 1.0, "weight_only": True},
 }
 
-# The transformer, connectors and text encoder at int8_asym with group size 128. At int8 the group size matters more
-# than the precision: per-channel int8 has 2.5 times the error of group size 128 in the transformer, and 10 times in the
-# text encoder. 33.25 GiB instead of 34.42 GiB for the previous config (int8_sym with group size 32, with the small
-# layers and the text input projection of the connectors in BF16), and videos closer to the uncompressed model's: a
-# wwb SSIM of 0.916 instead of 0.890 against the videos of the OpenVINO BF16 model.
 _LTX2_5_INT8_CONFIGS = {
     "transformer": {
         "bits": 8,
@@ -129,41 +116,11 @@ _LTX2_5_INT8_CONFIGS = {
     "text_encoder": {"bits": 8, "sym": False, "group_size": 128, "weight_only": True},
 }
 
-# The LTX-2.3 int8 config: the transformer and connectors as in the LTX-2.5 one, and the text encoder at per-channel
-# int8_asym. 32.87 GiB instead of 34.29 GiB for the previous config (int8_sym with group size 32, with the small layers
-# and the text input projection of the connectors in BF16), with videos at least as close to the uncompressed model's:
-# on 10 prompts, a wwb similarity of 0.949 instead of 0.932, an SSIM of 0.903 instead of 0.880 and an LPIPS of 0.080
-# instead of 0.099 against the videos of the PyTorch float32 model. With this transformer, the per-channel text encoder
-# gives videos closer to the uncompressed model's than group size 128, group size 32 or even BF16 do (a wwb similarity
-# of 0.928 instead of 0.857, 0.844 and 0.848 on the 5 prompts that tell them apart), although their outputs are closer
-# to the BF16 text encoder's. The text input projection of the connectors in BF16 makes no difference, for 1.12 GiB.
-_LTX2_3_INT8_CONFIGS = {
-    "transformer": {
-        "bits": 8,
-        "sym": False,
-        "group_size": 128,
-        "weight_only": True,
-        "scoped_configs": [
-            # The video self-attention and feed-forward at group size 32
-            {
-                "patterns": [_LTX2_5_BLOCK + r"attn1\.to_(q|k|v|out\.0)/", _LTX2_5_BLOCK + r"ff\.net\.(0\.proj|2)/"],
-                "bits": 8,
-                "sym": True,
-                "group_size": 32,
-            },
-        ],
-        # The small layers keep their original precision
-        "ignored_scope": {"patterns": _LTX2_5_SMALL_LAYERS},
-    },
-    "connectors": {"bits": 8, "sym": False, "group_size": 128, "weight_only": True},
-    "text_encoder": {"bits": 8, "sym": False, "group_size": -1, "weight_only": True},
-}
-
-# The prompt enhancer of LTX-2.5, used only with `enable_prompt_enhancement=True`: a Gemma 4 E2B model whose OpenVINO
-# models are keyed by their names in `OVModelForVisualCausalLM`. Its language model loses accuracy even at per-channel
-# int8, so its MLPs and lm_head are int8 with group size 32, and its attention and per-layer input projections and
-# gates keep their original precision. The embedding tables, 12 GB of its 17 GB, are lossless at per-channel int8. The
-# enhancer takes 5.9 GB instead of 17.3 GB, and its enhanced prompts stay close to the original model's.
+# The prompt enhancer of LTX-2.5, used only with `enable_prompt_enhancement=True`: a Gemma 4 E2B model.
+# Its language model loses accuracy even at per-channel int8, so its MLPs and lm_head are int8 with group size 32,
+# and its attention and per-layer input projections and gates keep their original precision.
+# The embedding tables, 12 GB of its 17 GB, are lossless at per-channel int8. The # enhancer takes 5.9 GB instead
+# of 17.3 GB, and its enhanced prompts stay close to the original model's.
 _LTX2_5_PROMPT_ENHANCER_CONFIG = {
     "quantization_configs": {
         "lm_model": {
@@ -195,6 +152,32 @@ _LTX2_5_PROMPT_ENHANCER_CONFIG = {
         # Not used by the pipeline
         "audio_embeddings_model": {"bits": 4, "sym": False, "group_size": 64, "weight_only": True},
     },
+}
+
+# The LTX-2.3 int8 config: the transformer and connectors as in the LTX-2.5 one, and the text encoder at per-channel
+# int8_asym. With this transformer, the per-channel text encoder gives videos closer to the uncompressed model's than
+# group size 128, group size 32 or even BF16 do (a wwb similarity of 0.928 instead of 0.857, 0.844 and 0.848 on the 5
+# prompts that tell them apart), although their outputs are closer to the BF16 text encoder's.
+_LTX2_3_INT8_CONFIGS = {
+    "transformer": {
+        "bits": 8,
+        "sym": False,
+        "group_size": 128,
+        "weight_only": True,
+        "scoped_configs": [
+            # The video self-attention and feed-forward at group size 32
+            {
+                "patterns": [_LTX2_5_BLOCK + r"attn1\.to_(q|k|v|out\.0)/", _LTX2_5_BLOCK + r"ff\.net\.(0\.proj|2)/"],
+                "bits": 8,
+                "sym": True,
+                "group_size": 32,
+            },
+        ],
+        # The small layers keep their original precision
+        "ignored_scope": {"patterns": _LTX2_5_SMALL_LAYERS},
+    },
+    "connectors": {"bits": 8, "sym": False, "group_size": 128, "weight_only": True},
+    "text_encoder": {"bits": 8, "sym": False, "group_size": -1, "weight_only": True},
 }
 
 # Default configs for {2,3,4}-bit weight quantization
@@ -834,17 +817,6 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
     },
 }
 
-# The int4 configs used instead of the ones above that need a newer NNCF version than the installed one
-_DEFAULT_4BIT_WQ_CONFIGS_FOR_OLDER_NNCF = {
-    "Lightricks/LTX-2.5-Diffusers": {
-        "quantization_configs": {
-            "transformer": {"bits": 4, "sym": True, "group_size": 32, "weight_only": True},
-            "connectors": {"bits": 4, "sym": True, "group_size": 32, "weight_only": True},
-            "text_encoder": {"bits": 4, "sym": False, "weight_only": True},
-        },
-    },
-}
-
 _DEFAULT_8BIT_WQ_CONFIGS = {
     "Qwen/Qwen2.5-Coder-3B-Instruct": {"bits": 8, "sym": False, "dq_group_size": 128},
     "diffusers/LTX-2.3-Diffusers": {"quantization_configs": _LTX2_3_INT8_CONFIGS},
@@ -1057,7 +1029,6 @@ def get_default_quantization_config(
         default_configs_dict = _DEFAULT_3BIT_WQ_CONFIGS
     elif weight_format == "int4":
         default_configs_dict = _DEFAULT_4BIT_WQ_CONFIGS
-        configs_for_older_nncf = _DEFAULT_4BIT_WQ_CONFIGS_FOR_OLDER_NNCF
     elif weight_format == "int8":
         default_configs_dict = _DEFAULT_8BIT_WQ_CONFIGS
     elif quant_mode == "int8":
@@ -1089,7 +1060,7 @@ def _find_model_config(model_id_or_path: str, default_configs_dict: Dict[str, An
 
 
 def _merge_ignored_scopes(
-    ignored_scope_1: Union[Dict[str, ssList[str]], None], ignored_scope_2: Union[Dict[str, List[str]], None]
+    ignored_scope_1: Union[Dict[str, List[str]], None], ignored_scope_2: Union[Dict[str, List[str]], None]
 ) -> Dict[str, List[str]]:
     """
     Merges two ignored scopes represented as dictionaries. If a key exists in both dictionaries, the corresponding lists

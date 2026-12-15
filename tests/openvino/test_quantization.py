@@ -24,7 +24,7 @@ import unittest
 from collections import defaultdict
 from collections.abc import Iterable
 from functools import partial
-from typing import Optional, Union, Type
+from typing import Union, Type
 
 import pytest
 import numpy as np
@@ -78,7 +78,6 @@ from optimum.intel.openvino.configuration import (
     OVQuantizationMethod,
     OVQuantizationConfigBase,
     _DEFAULT_4BIT_WQ_CONFIGS,
-    _DEFAULT_4BIT_WQ_CONFIGS_FOR_OLDER_NNCF,
     _DEFAULT_4BIT_WQ_CONFIG,
     _DEFAULT_8BIT_WQ_CONFIGS,
     _quantization_config_from_dict,
@@ -139,13 +138,6 @@ _TASK_TO_DATASET = {
 }
 
 pattern_prefix = "^__module.model"
-
-
-def _has_scoped_configs(config: Optional[dict]) -> bool:
-    """Whether a quantization config dict has scoped configs, in itself or in any of its nested configs."""
-    if not isinstance(config, dict):
-        return False
-    return "scoped_configs" in config or any(_has_scoped_configs(value) for value in config.values())
 
 
 class OVQuantizerTest(unittest.TestCase):
@@ -1930,7 +1922,6 @@ class OVWeightCompressionTest(unittest.TestCase):
             # The configs registered for the model: the int4 one and the default int8 one, tuned to keep the video
             # quality
             int4_config = _DEFAULT_4BIT_WQ_CONFIGS[hub_model_id]
-            int4_config_for_older_nncf = _DEFAULT_4BIT_WQ_CONFIGS_FOR_OLDER_NNCF.get(hub_model_id)
             int8_config = _DEFAULT_8BIT_WQ_CONFIGS[hub_model_id]
             cases.extend(
                 [
@@ -1970,16 +1961,6 @@ class OVWeightCompressionTest(unittest.TestCase):
                 unittest.mock.patch.dict(
                     "optimum.intel.openvino.configuration._DEFAULT_4BIT_WQ_CONFIGS",
                     {model_id: _DEFAULT_4BIT_WQ_CONFIGS[hub_model_id]},
-                )
-            )
-            stack.enter_context(
-                unittest.mock.patch.dict(
-                    "optimum.intel.openvino.configuration._DEFAULT_4BIT_WQ_CONFIGS_FOR_OLDER_NNCF",
-                    {
-                        model_id: config
-                        for config in [_DEFAULT_4BIT_WQ_CONFIGS_FOR_OLDER_NNCF.get(hub_model_id)]
-                        if config is not None
-                    },
                 )
             )
             stack.enter_context(
@@ -2727,16 +2708,12 @@ class OVQuantizationConfigTest(unittest.TestCase):
     @parameterized.expand(DEFAULT_CONFIGURATIONS)
     def test_named_default_configurations(self, config_id: str):
         custom_configuration = self.DEFAULT_CONFIGURATIONS[config_id]
-        if _has_scoped_configs(custom_configuration) and is_nncf_version("<", "3.5.0.dev0"):
-            self.skipTest("NNCF version does not support scoped configs")
         prepared_config = _quantization_config_from_dict(custom_configuration)
         self.compare_config_dict_to_config_object(custom_configuration, prepared_config)
 
     @parameterized.expand(_DEFAULT_8BIT_WQ_CONFIGS)
     def test_named_default_8bit_configurations(self, config_id: str):
         custom_configuration = _DEFAULT_8BIT_WQ_CONFIGS[config_id]
-        if _has_scoped_configs(custom_configuration) and is_nncf_version("<", "3.5.0.dev0"):
-            self.skipTest("NNCF version does not support scoped configs")
         prepared_config = _quantization_config_from_dict(custom_configuration)
         self.compare_config_dict_to_config_object(custom_configuration, prepared_config)
 
