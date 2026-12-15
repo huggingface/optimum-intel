@@ -1442,6 +1442,48 @@ class OVCLIExportTestCase(unittest.TestCase):
         "bagel" not in get_supported_model_for_library("transformers"),
         reason="bagel is not supported by the installed transformers version",
     )
+    def test_exporters_cli_bagel_vae_sizes(self):
+        export = (
+            f"optimum-cli export openvino --model {MODEL_NAMES['bagel']} --task image-text-to-text "
+            "--weight-format fp16 --model-kwargs '{options}' {output}"
+        )
+        with TemporaryDirectory() as tmpdir:
+            subprocess.run(
+                export.format(options=json.dumps({"vae_min_size": 448, "vae_max_size": 448}), output=tmpdir),
+                shell=True,
+                check=True,
+            )
+            # the sizes GenAI's image pipelines resize the input images to, in both files the processor is saved in
+            preprocessor = json.loads((Path(tmpdir) / "preprocessor_config.json").read_text())
+            processor = json.loads((Path(tmpdir) / "processor_config.json").read_text())["image_processor"]
+            for config in (preprocessor, processor):
+                self.assertEqual((config["vae_min_size"], config["vae_max_size"]), (448, 448))
+
+        with TemporaryDirectory() as tmpdir:
+            source = json.loads((Path(MODEL_NAMES["bagel"]) / "processor_config.json").read_text())["image_processor"]
+            subprocess.run(
+                export.format(options=json.dumps({"vae_min_size": 24}), output=tmpdir), shell=True, check=True
+            )
+            preprocessor = json.loads((Path(tmpdir) / "preprocessor_config.json").read_text())
+            # the size that is not set keeps its value from the checkpoint
+            self.assertEqual(preprocessor["vae_min_size"], 24)
+            self.assertEqual(preprocessor["vae_max_size"], source["vae_max_size"])
+
+        for options in ({"vae_min_size": 0}, {"vae_min_size": source["vae_max_size"] + 1}):
+            with TemporaryDirectory() as tmpdir:
+                result = subprocess.run(
+                    export.format(options=json.dumps(options), output=tmpdir),
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("vae_min_size must be positive and at most vae_max_size", result.stderr)
+
+    @unittest.skipIf(
+        "bagel" not in get_supported_model_for_library("transformers"),
+        reason="bagel is not supported by the installed transformers version",
+    )
     def test_exporters_cli_bagel_reference_weights_and_frames(self):
         import openvino as ov
 

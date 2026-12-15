@@ -9403,6 +9403,9 @@ class BagelOpenVINOConfig(OpenVINOConfig):
       the VAE keeps its FP32 checkpoint weights, and the understanding stream is not rescaled (see
       `BagelLanguageModelPatcher`). With `--weight-format int4 --sym --group-size 128 --ratio 1.0 --backup-precision
       int8_sym --group-size-fallback adjust`, the export has the weights of that demo's INT4 export.
+    - `vae_min_size`, `vae_max_size`: the sizes between which images are resized for the VAE, saved in the image
+      processor (`preprocessor_config.json`); 512 and 1024 unless set. An image below `vae_min_size` is enlarged to it,
+      so `vae_min_size=448, vae_max_size=448` gives 448 px edited images.
     """
 
     SUPPORTED_BEHAVIORS = [behavior.value for behavior in BagelConfigBehavior]
@@ -9453,17 +9456,46 @@ class BagelOpenVINOConfig(OpenVINOConfig):
                 f"{b.value}_{num_frames}img" for b in self.FRAMES_BEHAVIORS
             ]
 
+    def _set_vae_sizes(self, sizes: Dict[str, int]):
+        """Sets the VAE sizes on every saved image processor (the processor's and a standalone one)."""
+        processors = [
+            target
+            for preprocessor in self._preprocessors or []
+            for target in (preprocessor, getattr(preprocessor, "image_processor", None))
+            if hasattr(target, "vae_min_size")
+        ]
+        if not processors:
+            raise ValueError("The vae_min_size and vae_max_size export options need the BAGEL image processor")
+        for processor in processors:
+            min_size = sizes.get("vae_min_size", processor.vae_min_size)
+            max_size = sizes.get("vae_max_size", processor.vae_max_size)
+            if min_size <= 0 or max_size < min_size:
+                raise ValueError(
+                    f"vae_min_size must be positive and at most vae_max_size, got {min_size} and {max_size}"
+                )
+            processor.vae_min_size, processor.vae_max_size = min_size, max_size
+
     def set_export_options(self, model, model_kwargs: Optional[Dict[str, Any]]):
-        """Applies the export options of `--model-kwargs`: `num_frames` (int) and `reference_weights` (bool)."""
+        """
+        Applies the export options of `--model-kwargs`: `num_frames` (int), `reference_weights` (bool), and
+        `vae_min_size` / `vae_max_size` (int), which are saved in the image processor as the sizes between which images
+        are resized for the VAE (512 and 1024 by default), so e.g. `vae_min_size=448` gives 448 px edited images.
+        """
         options = dict(model_kwargs or {})
         num_frames = int(options.pop("num_frames", 0) or 0)
         reference_weights = bool(options.pop("reference_weights", False))
+        vae_sizes = {name: options.pop(name) for name in ("vae_min_size", "vae_max_size") if name in options}
         if options:
-            raise ValueError(f"Unknown BAGEL export options {sorted(options)}, expected num_frames, reference_weights")
+            raise ValueError(
+                f"Unknown BAGEL export options {sorted(options)}, expected num_frames, reference_weights, "
+                "vae_min_size, vae_max_size"
+            )
         if num_frames < 0 or num_frames == 1:
             raise ValueError(f"num_frames must be 0 (no N-frame models) or at least 2, got {num_frames}")
         if reference_weights:
             bagel_reference_weights(model)
+        if vae_sizes:
+            self._set_vae_sizes({name: int(size) for name, size in vae_sizes.items()})
         return self.__class__(
             self._orig_config,
             task=self.task,
