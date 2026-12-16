@@ -20,6 +20,7 @@ import inspect
 import itertools
 import json
 import logging
+import re
 import unittest
 from collections import defaultdict
 from collections.abc import Iterable
@@ -1910,7 +1911,7 @@ class OVWeightCompressionTest(unittest.TestCase):
                 compress_weights_patch.assert_called_with(unittest.mock.ANY, **compression_params)
 
     # The hub ids the default configs of the LTX-2 models are registered under, per tiny test model
-    LTX2_HUB_MODEL_IDS = {"ltx2.3": "diffusers/LTX-2.3-Diffusers"}
+    LTX2_HUB_MODEL_IDS = {"ltx2": "Lightricks/LTX-2", "ltx2.3": "diffusers/LTX-2.3-Diffusers"}
     if is_transformers_version(">=", "5.10.0"):
         LTX2_HUB_MODEL_IDS["ltx2.5"] = "Lightricks/LTX-2.5-Diffusers"
 
@@ -1925,8 +1926,9 @@ class OVWeightCompressionTest(unittest.TestCase):
             int8_config = _DEFAULT_8BIT_WQ_CONFIGS[hub_model_id]
             cases.extend(
                 [
-                    # The tuned config is applied without a weight format, to the large transformer, connectors and
-                    # text encoder, and with an int8 weight format
+                    # The tuned config is applied without a weight format, to the transformer, connectors, text
+                    # encoder and, for LTX-2.5, the prompt enhancer, whatever their size (the tiny test models are
+                    # below the size threshold), and with an int8 weight format
                     (model_type, None, int8_config, int8_config),
                     (model_type, {"bits": 8}, int8_config, int8_config),
                     # The int4 config is applied with an int4 weight format
@@ -1942,14 +1944,19 @@ class OVWeightCompressionTest(unittest.TestCase):
     def test_ovmodel_default_ltx2_config(self, model_type, quantization_config, registered_config, applied_config):
         # Note, NNCF is not run, the `compress_weights` function only records the arguments it receives and attaches them to the model.
         def compress_weights(model, **kwargs):
+            scoped_configs = kwargs.get("scoped_configs") or []
+            # NNCF rejects an ignored or scoped pattern that matches no layer, e.g. one of a layer that only some
+            # LTX-2 versions have
+            node_names = [op.get_friendly_name() for op in model.get_ops()]
+            patterns = [*kwargs["ignored_scope"].patterns, *(p for config in scoped_configs for p in config.patterns)]
             arguments = {
                 "mode": kwargs["mode"].value,
                 "group_size": kwargs["group_size"],
                 "ignored_patterns": sorted(kwargs["ignored_scope"].patterns),
                 "scoped_configs": [
-                    [config.mode.value, config.group_size, sorted(config.patterns)]
-                    for config in kwargs.get("scoped_configs") or []
+                    [config.mode.value, config.group_size, sorted(config.patterns)] for config in scoped_configs
                 ],
+                "unmatched_patterns": [p for p in patterns if not any(re.search(p, name) for name in node_names)],
             }
             model.set_rt_info(json.dumps(arguments), ["test", "compress_weights"])
             return model
@@ -1968,8 +1975,6 @@ class OVWeightCompressionTest(unittest.TestCase):
                     "optimum.intel.openvino.configuration._DEFAULT_8BIT_WQ_CONFIGS", {model_id: registered_config}
                 )
             )
-            # The real transformer, connectors and text encoder are above the size threshold, unlike the tiny ones
-            stack.enter_context(unittest.mock.patch("optimum.exporters.openvino.__main__._MAX_UNCOMPRESSED_SIZE", 0))
             compress_weights_patch = stack.enter_context(
                 unittest.mock.patch("nncf.compress_weights", side_effect=compress_weights)
             )
@@ -2007,6 +2012,7 @@ class OVWeightCompressionTest(unittest.TestCase):
                     [get_mode(scoped_config), scoped_config.get("group_size"), sorted(scoped_config["patterns"])]
                     for scoped_config in config.get("scoped_configs", [])
                 ],
+                "unmatched_patterns": [],
             }
             for ov_model_name, config in expected_configs.items()
         }
