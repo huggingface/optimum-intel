@@ -1,6 +1,6 @@
 ---
 name: tiny-model-creator
-description: "Create a small random Hugging Face model that preserves the original architecture and can serve as a local Optimum Intel repository test fixture."
+description: "Create a small random Hugging Face model that preserves the original architecture and can serve as an Optimum Intel repository test fixture (a Hub fixture for omni models, per the any-to-any task guide)."
 disable-model-invocation: false
 user-invocable: true
 argument-hint: "<model_id> <task>"
@@ -90,6 +90,75 @@ If the tiny model's `model_type`, `architectures`, or task-relevant component
 identity differs from the original model, stop and report the mismatch. A tiny
 model that executes successfully through another architecture is not a valid
 fixture.
+
+## Omni models
+
+Apply these checks in Step 3 when the original model is an omni model (text,
+image, audio, or video in; text and speech out). The speech classes are
+defined in [omni-speech-output.md](../optimum-model-enabler/omni-speech-output.md),
+and the fixture form in [any-to-any.md](../tasks/any-to-any.md#repository-tests).
+
+Check every placeholder and special token against the tiny tokenizer. Token
+ids sit at the top level of `config.json` (class B) or in a nested sub-config
+such as `thinker_config` (class A), so look them up in both places:
+
+```python
+def find_key(cfg: dict, key: str):
+    if key in cfg:
+        return cfg[key]
+    found = (find_key(v, key) for v in cfg.values() if isinstance(v, dict))
+    return next((v for v in found if v is not None), None)
+
+ids = tiny_tokenizer.encode("<|audio_pad|>", add_special_tokens=False)
+assert ids == [find_key(tiny_config, "audio_token_id")], ids
+```
+
+Repeat for audio, image, and video pads, start/end markers, role ids, and
+audio-slot tokens. Each must encode to one token whose id matches
+`config.json`. The old `tiny-random-qwen3-omni` tokenizer split
+`<|audio_pad|>` into characters while `thinker_config.audio_token_id` was 9.
+The regenerated one encodes it as 265 (openvino.genai #4581, CVS-194799).
+
+Keep the vision and speech sub-configs coupled.
+
+Class A (two-stage, e.g. `qwen3_omni_moe`):
+
+- Vision patch dim is `in_channels * temporal_patch_size * patch_size**2`, and
+  the grid is a multiple of `spatial_merge_size`
+  (`DummyQwen3OmniMoeVisionInputGenerator` in
+  `optimum/exporters/openvino/input_generators.py`).
+- `talker_config.thinker_hidden_size` equals the thinker hidden size
+  (`DummyQwen3OmniMoeProjectionInputGenerator`).
+- `talker_config.accept_hidden_layer` exists and is below the thinker layer
+  count. Without it the `language` IR has no `intermediate_hidden_states`
+  output (`Qwen3OmniMoeOpenVINOConfig.outputs`).
+- `code_predictor_config.num_code_groups` equals code2wav `num_quantizers`.
+  The runtime feeds all codes to code2wav as `[B, num_quantizers, T]`
+  (`_run_talker_generation` in `modeling_visual_language.py`, #1700).
+- Keep `rope_scaling` and `mrope_section` in the tiny config (#1700).
+- Export the tiny model with talker and code2wav. The old fixture had no
+  working talker (openvino.genai #4599).
+
+Class B (in-stream, e.g. `lfm3_omni`):
+
+- The depth decoder's `num_codebooks` equals the codec's quantizer count. The
+  codec config lives in the `audio_tokenizer/` subfolder; save that subfolder
+  with the tiny model (`LFM3OmniOpenVINOConfig` loads the codec from it).
+- The `audio_out_embeddings` input covers `num_codebooks` x `codebook_size`
+  codes and its output is the LM hidden size
+  (`Lfm3OmniAudioOutEmbeddingsPatcher`).
+- The audio-slot token ids (`audio_out_token_id`, `audio_start_token_id`,
+  `text_end_token_id`) each encode to one token (#2087).
+
+Use the transformers pin from the
+[Environment](../tasks/any-to-any.md#environment) section of the task guide.
+After regenerating a Hub checkpoint, pin its revision, because caches keyed by
+model id keep serving stale files (openvino.genai #4575 review).
+
+For speech output on the tiny model, follow the
+[tiny-model speech rule](../optimum-model-enabler/omni-speech-output.md#tiny-model-speech).
+Audio-input limits of tiny checkpoints are listed under
+[Known gaps](../optimum-model-enabler/omni-speech-output.md#known-gaps).
 
 ## Step 4 — Validate the real task path
 
