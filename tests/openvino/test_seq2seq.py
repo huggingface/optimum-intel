@@ -1421,9 +1421,7 @@ class OVGemma4MTPIntegrationTest(unittest.TestCase):
             # other and compression would let a numeric difference flip an argmax tie.
             fp32 = OVConfig(dtype="fp32")
             main_export(MODEL_NAMES[self.TARGET_ARCH], output=target_dir, task="image-text-to-text", ov_config=fp32)
-            main_export(
-                MODEL_NAMES[self.ASSISTANT_ARCH], output=assistant_dir, task="text-generation", ov_config=fp32
-            )
+            main_export(MODEL_NAMES[self.ASSISTANT_ARCH], output=assistant_dir, task="text-generation", ov_config=fp32)
 
             model = OVModelForVisualCausalLM.from_pretrained(target_dir, ov_config=F32_CONFIG)
             assistant = OVAssistantForCausalLM.from_pretrained(assistant_dir, ov_config=F32_CONFIG)
