@@ -1172,7 +1172,11 @@ class OVCLIExportTestCase(unittest.TestCase):
             if number_of_tokenizers == 1:
                 self.assertTrue("Detokenizer is not supported, convert tokenizer only." in output, output)
 
-            if task.startswith("text-generation") and compare_versions("openvino-tokenizers", ">=", "2024.3.0.0"):
+            if (
+                number_of_tokenizers
+                and task.startswith("text-generation")
+                and compare_versions("openvino-tokenizers", ">=", "2024.3.0.0")
+            ):
                 self.assertIn("Set tokenizer padding side to left", output)
 
     def test_t5_tokenizer_is_converted_to_fast_if_needed(self):

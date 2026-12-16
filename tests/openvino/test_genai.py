@@ -798,7 +798,7 @@ class LLMPipelineWithSpeculativeDecodingTestCase(unittest.TestCase):
         ]
         + [
             # The Gemma4 assistant is a standalone stateless draft model that reads the target's key/value states.
-            (model_arch, model_pair, "MTP", "2026.5", "text-generation")
+            (model_arch, model_pair, "MTP", "2027.0", "text-generation")
             for model_arch, model_pair in GEMMA4_MTP_MODELS.items()
         ]
     )

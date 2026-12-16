@@ -123,7 +123,7 @@ def _add_mtp_tensor_names(model, config: "OpenVINOConfig" = None, source_model=N
         Model: The updated OpenVINO model with MTP tensor names added to its runtime info.
     """
     if (
-        source_model.config.model_type == "gemma4"
+        getattr(getattr(source_model, "config", None), "model_type", None) == "gemma4"
         and config.stateful
         and "input_ids" in config.inputs
         and model.get_sinks()

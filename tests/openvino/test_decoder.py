@@ -1150,7 +1150,11 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         gc.collect()
 
 
-@unittest.skipIf(is_transformers_version("<", "5.8"), "Gemma4 assistants need transformers >= 5.8")
+# `global_head_dim` / `num_global_key_value_heads` are read from the text config, which transformers >= 5.9 no longer exposes
+@unittest.skipUnless(
+    is_transformers_version(">=", "5.8") and is_transformers_version("<", "5.9"),
+    "Gemma4 assistant tests are only run with transformers 5.8",
+)
 class OVGemma4AssistantIntegrationTest(unittest.TestCase):
     """The stateless Gemma4 MTP assistant: export, the exported contract, inference against transformers."""
 

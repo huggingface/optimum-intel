@@ -34,7 +34,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from ..utils.import_utils import is_transformers_version
 from .modeling_base import OVBaseModel
-from .modeling_dflash import OVDFlashTargetLayer, add_hidden_state_outputs
+from .modeling_dflash import OVDFlashTargetLayer, OVStatefulCacheProxy, add_hidden_state_outputs
 from .utils import OV_TO_NP_TYPE
 
 
@@ -293,6 +293,14 @@ class OVGemma4MTPTargetMixin:
     def generate(self, *args, **kwargs):
         if isinstance(kwargs.get("assistant_model"), OVGemma4AssistantForCausalLM):
             self._setup_mtp()
+            # Assisted decoding needs a cache it can crop (transformers raises without one). Pass the proxy over
+            # the target's variable states, and reset them as the target does when `past_key_values=None`.
+            language_model = self.language_model
+            language_model.compile()
+            language_model.request.reset_state()
+            language_model._past_length = 0
+            language_model.next_beam_idx = np.arange(1, dtype=int)
+            kwargs.setdefault("past_key_values", OVStatefulCacheProxy(language_model))
         return super().generate(*args, **kwargs)
 
     def _get_candidate_generator(
