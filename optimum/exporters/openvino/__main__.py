@@ -57,7 +57,7 @@ from .utils import (
     check_transformers_version_compatibility,
     clear_class_registry,
     deduce_diffusers_dtype,
-    is_auto_compression_disabled,
+    does_need_tuned_compression,
     keep_mixed_precision_parameters,
     load_preprocessors,
     patch_qwenvl_configs,
@@ -815,9 +815,9 @@ def main_export(
         if convert_tokenizer:
             maybe_convert_tokenizers(library_name, output, model, preprocessors, task=task)
 
-        # Evaluated before `del model`: the size-based quantization below is skipped for some model
-        # types, and by the time it runs the object is gone.
-        skip_auto_compression = is_auto_compression_disabled(model)
+        # Evaluated before `del model`: the config-based quantization below is used for some model
+        # types instead of size-based quantization. By the time it runs the object is gone.
+        needs_tuned_compression = does_need_tuned_compression(model)
 
         clear_class_registry()
         del model
@@ -826,12 +826,14 @@ def main_export(
         # TODO: Remove GPT-OSS workaround when possible
         quantization_config = None if ov_config is None else ov_config.quantization_config
         if not quantization_config or isinstance(quantization_config, _GPTOSSQuantizationConfig):
-            better_quality_config = (
-                _get_better_quality_config(model_name_or_path, skip_auto_compression) if ov_config is None else None
-            )
-            _apply_model_size_based_quantization(
-                submodel_paths, ov_config, output, skip_auto_compression, better_quality_config
-            )
+            if needs_tuned_compression:
+                _apply_config_based_quantization(
+                    model_name_or_path, submodel_paths, ov_config, output
+                )
+            else:
+                _apply_model_size_based_quantization(
+                    submodel_paths, ov_config, output
+                )
     finally:
         # Unpatch modules after quantized model export
         if do_quant_patching:
@@ -1087,15 +1089,11 @@ def maybe_convert_tokenizers(library_name: str, output: Path, model=None, prepro
         logger.warning("Tokenizer won't be converted.")
 
 
-def _get_better_quality_config(model_name_or_path: str, skip_auto_compression: bool) -> Optional[Dict[str, Any]]:
+def _get_better_quality_config(model_name_or_path: str) -> Optional[Dict[str, Any]]:
     """
     Returns the config to compress the large submodels with when no weight format is given, instead of the generic
-    int8_asym one, which costs too much quality for the models excluded from the automatic int8 compression (LTX-2).
-    Only such models can have it: it is the int8 config registered for the model in `_DEFAULT_8BIT_WQ_CONFIGS`, which
-    is tuned to keep the quality.
+    int8_asym one, which costs too much quality for the models excluded from the automatic size-based compression.
     """
-    if not skip_auto_compression:
-        return None
 
     from optimum.intel.openvino.configuration import _DEFAULT_8BIT_WQ_CONFIGS, _find_model_config
 
@@ -1125,32 +1123,17 @@ def _get_submodel_config(pipeline_config: Dict[str, Any], submodel_subpath: Path
 def _apply_model_size_based_quantization(
     submodel_paths: List[str],
     ov_config: "OVConfig",
-    output: Union[str, Path],
-    skip_auto_compression: bool = False,
-    better_quality_config: Optional[Dict[str, Any]] = None,
+    output: Union[str, Path]
 ):
     """
     Apply weight-only quantization to int8_asym to submodels larger than 1B parameters.
-
-    Models for which `is_auto_compression_disabled` holds are left uncompressed: they are large
-    enough to always cross the threshold, but lose too much quality at int8 for that to be a silent
-    default. If such a model has an int8 config registered in `_DEFAULT_8BIT_WQ_CONFIGS`, given as
-    `better_quality_config`, its submodels that have an entry in it (see `_get_submodel_config`) are quantized
-    with that entry, which is tuned to keep the quality, whatever their size.
     An explicitly requested weight format is unaffected -- it does not reach this branch.
     """
-    if skip_auto_compression and ov_config is None and better_quality_config is None:
-        logger.info(
-            "Automatic int8 weight compression is skipped for this model. Export with "
-            "`--weight-format int8` to compress the weights anyway."
-        )
-        return
 
     # TODO: Refactor the code below in the following way:
     #   1. Create a OVPipelineQuantizationConfig based on each submodel size
     #   2. Run _main_quantize() with the created quantization config
     # TODO: Apply default int8 and ignored scope configs from configuration.py if matches
-    #       (not only for skip_auto_compressed models)
     for submodel_subpath in submodel_paths:
         submodel_path = Path(output) / submodel_subpath
 
@@ -1164,22 +1147,14 @@ def _apply_model_size_based_quantization(
         quantization_config = None
         if ov_config is None:
             num_parameters = 0
-            if better_quality_config is None:
-                for op in submodel.get_ops():
-                    if op.get_type_name() == "Constant" and op.get_element_type() in [Type.f16, Type.f32, Type.bf16]:
-                        num_parameters += reduce(operator.mul, op.shape, 1)
-                    del op
-            if better_quality_config is not None or num_parameters >= _MAX_UNCOMPRESSED_SIZE:
+            for op in submodel.get_ops():
+                if op.get_type_name() == "Constant" and op.get_element_type() in [Type.f16, Type.f32, Type.bf16]:
+                    num_parameters += reduce(operator.mul, op.shape, 1)
+                del op
+            if num_parameters >= _MAX_UNCOMPRESSED_SIZE:
                 if is_nncf_available():
-                    if better_quality_config is None:
-                        quantization_config = {"bits": 8, "sym": False}
-                        logger.info("The model weights will be quantized to int8_asym.")
-                    else:
-                        quantization_config = _get_submodel_config(better_quality_config, Path(submodel_subpath))
-                        if quantization_config is not None:
-                            logger.info(
-                                f"The {submodel_subpath} weights will be quantized with config {quantization_config}."
-                            )
+                    quantization_config = {"bits": 8, "sym": False}
+                    logger.info("The model weights will be quantized to int8_asym.")
                 else:
                     logger.warning(
                         "The model will be converted with no weights quantization. Quantization of the weights to int8 "
@@ -1223,6 +1198,88 @@ def _apply_model_size_based_quantization(
         compressed_submodel_path.rename(submodel_path)
         compressed_submodel_path.with_suffix(".bin").rename(submodel_path.with_suffix(".bin"))
 
+def _apply_config_based_quantization(
+    model_name_or_path: str,
+    submodel_paths: List[str],
+    ov_config: "OVConfig",
+    output: Union[str, Path]
+):
+    """
+    Apply weight-only quantization to int8 for submodels that have an entry in `_DEFAULT_8BIT_WQ_CONFIGS`.
+    An explicitly requested weight format is unaffected -- it does not reach this branch.
+    """
+
+    better_quality_config = (
+        _get_better_quality_config(model_name_or_path) if ov_config is None else None
+    )
+
+    if better_quality_config is None:
+        logger.info(
+            "Automatic int8 weight compression is skipped for this model. Export with "
+            "`--weight-format int8` to compress the weights anyway."
+        )
+        return
+
+    for submodel_subpath in submodel_paths:
+        submodel_path = Path(output) / submodel_subpath
+
+        if (not submodel_path.is_file()) or (submodel_path.stat().st_size == 0):
+            raise RuntimeError(
+                f"An issue happened during export : {submodel_path.name} was not converted and saved as expected."
+            )
+
+        submodel = core.read_model(submodel_path)
+
+        quantization_config = None
+        if ov_config is None:
+            if is_nncf_available():
+                quantization_config = _get_submodel_config(better_quality_config, Path(submodel_subpath))
+                if quantization_config is not None:
+                    logger.info(
+                        f"The {submodel_subpath} weights will be quantized with config {quantization_config}."
+                    )
+            else:
+                logger.warning(
+                    "The model will be converted with no weights quantization. Quantization of the weights to int8 "
+                    "requires nncf. Please install it with `pip install nncf`"
+                )
+                break
+        else:
+            # TODO: Remove this case when the workaround for GPT-OSS is removed
+            quantization_config = ov_config.quantization_config
+        if quantization_config is None:
+            del submodel
+            gc.collect()
+            continue
+
+        if not is_nncf_available():
+            raise ImportError("Quantization of the weights requires nncf, please install it with `pip install nncf`")
+
+        from optimum.intel.openvino.configuration import _GPTOSSQuantizationConfig
+        from optimum.intel.openvino.quantization import (
+            _int8_embedding_table_quantization,
+            _weight_only_quantization,
+        )
+
+        if isinstance(quantization_config, _GPTOSSQuantizationConfig):
+            # A workaround for GPT-OSS model is required to run quantization twice, this way it is possible to
+            # selectively quantize some weights to 4 bits and some to 8 bits.
+            _weight_only_quantization(submodel, quantization_config.quantization_config1)
+            _weight_only_quantization(submodel, quantization_config.quantization_config2, verify_not_optimized=False)
+        elif "ngram_embeddings" in submodel_path.name:
+            # the n-gram table of qwen4 is too large for NNCF
+            _int8_embedding_table_quantization(submodel)
+        else:
+            _weight_only_quantization(submodel, quantization_config)
+        compressed_submodel_path = submodel_path.parent / f"{submodel_path.stem}_compressed.xml"
+        save_model(submodel, compressed_submodel_path, compress_to_fp16=False)
+        del submodel
+        gc.collect()
+
+        submodel_path.unlink()
+        submodel_path.with_suffix(".bin").unlink()
+        compressed_submodel_path.rename(submodel_path)
+        compressed_submodel_path.with_suffix(".bin").rename(submodel_path.with_suffix(".bin"))
 
 def _merge_move(src: Path, dest: Path):
     """
