@@ -56,7 +56,7 @@ class OVQuantizationMethod(str, Enum):
 # The parts of the LTX-2.5 configs below, used for LTX-2.3 too, whose layers have the same names.
 _LTX2_5_BLOCK = r"__module\.model\.transformer_blocks\.\d+\."
 _LTX2_5_INT8 = {"bits": 8, "sym": False, "group_size": -1}
-# The layers of the transfortmer to keep in higher precision: the timestep and prompt modulation,
+# The layers of the transformer to keep in higher precision: the timestep and prompt modulation,
 # the audio-video cross-attention conditioning, the input and output projections and the attention gates
 _LTX2_5_SMALL_LAYERS = [
     r"__module\.model\.(audio_)?(time_embed|prompt_adaln)\.",
@@ -73,8 +73,7 @@ _LTX2_5_INT4_CONFIGS = {
         "ratio": 1.0,
         "weight_only": True,
         "scoped_configs": [
-            # The output projection of the video self-attention, the most sensitive layers per weight at int4, at
-            # int8.
+            # The output projection of the video self-attention, the most sensitive layers per weight at int4, at int8
             {"patterns": [_LTX2_5_BLOCK + r"attn1\.to_out\.0/"], **_LTX2_5_INT8},
             # The video feed-forward at group size 32
             {"patterns": [_LTX2_5_BLOCK + r"ff\.net\.(0\.proj|2)/"], "bits": 4, "sym": False, "group_size": 32},
@@ -119,7 +118,7 @@ _LTX2_5_INT8_CONFIGS = {
 # The prompt enhancer of LTX-2.5, used only with `enable_prompt_enhancement=True`: a Gemma 4 E2B model.
 # Its language model loses accuracy even at per-channel int8, so its MLPs and lm_head are int8 with group size 32,
 # and its attention and per-layer input projections and gates keep their original precision.
-# The embedding tables, 12 GB of its 17 GB, are lossless at per-channel int8. The # enhancer takes 5.9 GB instead
+# The embedding tables, 12 GB of its 17 GB, are lossless at per-channel int8. The enhancer takes 5.9 GB instead
 # of 17.3 GB, and its enhanced prompts stay close to the original model's.
 _LTX2_5_PROMPT_ENHANCER_CONFIG = {
     "quantization_configs": {
@@ -154,30 +153,27 @@ _LTX2_5_PROMPT_ENHANCER_CONFIG = {
     },
 }
 
-# The LTX-2.3 int8 config: the transformer and connectors as in the LTX-2.5 one, and the text encoder at per-channel
-# int8_asym. With this transformer, the per-channel text encoder gives videos closer to the uncompressed model's than
-# group size 128, group size 32 or even BF16 do (a wwb similarity of 0.928 instead of 0.857, 0.844 and 0.848 on the 5
-# prompts that tell them apart), although their outputs are closer to the BF16 text encoder's.
+# The LTX-2.3 int8 config: the LTX-2.5 one, with the text encoder at per-channel int8_asym. With this transformer, the
+# per-channel text encoder gives videos closer to the uncompressed model's than group size 128, group size 32 or even
+# BF16 do, although their outputs are closer to the BF16 text encoder's.
 _LTX2_3_INT8_CONFIGS = {
-    "transformer": {
-        "bits": 8,
-        "sym": False,
-        "group_size": 128,
-        "weight_only": True,
-        "scoped_configs": [
-            # The video self-attention and feed-forward at group size 32
-            {
-                "patterns": [_LTX2_5_BLOCK + r"attn1\.to_(q|k|v|out\.0)/", _LTX2_5_BLOCK + r"ff\.net\.(0\.proj|2)/"],
-                "bits": 8,
-                "sym": True,
-                "group_size": 32,
-            },
-        ],
-        # The small layers keep their original precision
-        "ignored_scope": {"patterns": _LTX2_5_SMALL_LAYERS},
-    },
-    "connectors": {"bits": 8, "sym": False, "group_size": 128, "weight_only": True},
+    **_LTX2_5_INT8_CONFIGS,
     "text_encoder": {"bits": 8, "sym": False, "group_size": -1, "weight_only": True},
+}
+
+# The small layers of the LTX-2.0 transformer: those of LTX-2.3 without the prompt modulation and the attention gates,
+# which LTX-2.0 does not have (NNCF rejects a pattern that matches no layer)
+_LTX2_0_SMALL_LAYERS = [
+    r"__module\.model\.(audio_)?time_embed\.",
+    r"__module\.model\.av_cross_attn_",
+    r"__module\.model\.(audio_)?proj_(in|out)/",
+]
+
+# The LTX-2.0 int8 config: the LTX-2.3 one, with the small layers of LTX-2.0. The caption projection of the LTX-2.0
+# transformer, which LTX-2.3 does not have, is int8_asym with group size 128 like the rest of the transformer.
+_LTX2_0_INT8_CONFIGS = {
+    **_LTX2_3_INT8_CONFIGS,
+    "transformer": {**_LTX2_3_INT8_CONFIGS["transformer"], "ignored_scope": {"patterns": _LTX2_0_SMALL_LAYERS}},
 }
 
 # Default configs for {2,3,4}-bit weight quantization
@@ -805,6 +801,13 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
     # The hidden size, 3136, is not a multiple of 128: with the default group size, about half of the weights would
     # keep their original precision
     "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16": {"bits": 4, "sym": False, "group_size": 64},
+    "Lightricks/LTX-2": {
+        "quantization_configs": {
+            "transformer": {"bits": 4, "sym": True, "group_size": 32, "weight_only": True},
+            "connectors": {"bits": 4, "sym": True, "group_size": 32, "weight_only": True},
+            "text_encoder": {"bits": 4, "sym": False, "weight_only": True},
+        },
+    },
     "diffusers/LTX-2.3-Diffusers": {
         "quantization_configs": {
             "transformer": {"bits": 4, "sym": True, "group_size": 32, "weight_only": True},
@@ -819,6 +822,7 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
 
 _DEFAULT_8BIT_WQ_CONFIGS = {
     "Qwen/Qwen2.5-Coder-3B-Instruct": {"bits": 8, "sym": False, "dq_group_size": 128},
+    "Lightricks/LTX-2": {"quantization_configs": _LTX2_0_INT8_CONFIGS},
     "diffusers/LTX-2.3-Diffusers": {"quantization_configs": _LTX2_3_INT8_CONFIGS},
     "Lightricks/LTX-2.5-Diffusers": {
         "quantization_configs": {**_LTX2_5_INT8_CONFIGS, "prompt_enhancer": _LTX2_5_PROMPT_ENHANCER_CONFIG},
