@@ -9007,7 +9007,5 @@ class Qwen3TTSCodecDecoderStatefulOpenVINOConfig(Qwen3TTSComponentOpenVINOConfig
             for name in ("audio_codes", "position")
         }
         # One list input: the forward takes the whole state as a single ``state`` argument.
-        dummy_inputs["state"] = [
-            torch.zeros(shape, dtype=torch.float32) for shape in self.state_specs.values()
-        ]
+        dummy_inputs["state"] = [torch.zeros(shape, dtype=torch.float32) for shape in self.state_specs.values()]
         return dummy_inputs

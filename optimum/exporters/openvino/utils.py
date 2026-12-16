@@ -563,7 +563,6 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
     # same way - they are looked up all over prompt assembly, far from any stack call, and one
     # OpenVINO graph computes all of its outputs on every call - so each kind of table gets its
     # own graph, with the code predictor's per-depth tables stacked into one.
-    from optimum.exporters.openvino.model_patcher import Qwen3TTSStatefulCodecDecoder
     from optimum.exporters.openvino.model_configs import (
         Qwen3TTSCodecDecoderOpenVINOConfig,
         Qwen3TTSCodecDecoderStatefulOpenVINOConfig,
@@ -575,6 +574,7 @@ def _get_qwen3_tts_submodels_fn_and_export_configs(
         Qwen3TTSSteppedEmbeddingOpenVINOConfig,
         Qwen3TTSTextEmbeddingOpenVINOConfig,
     )
+    from optimum.exporters.openvino.model_patcher import Qwen3TTSStatefulCodecDecoder
 
     talker = model.talker
     code_predictor = talker.code_predictor

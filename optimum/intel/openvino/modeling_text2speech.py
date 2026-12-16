@@ -453,7 +453,8 @@ class OVQwen3TTSStatefulCodecDecoder(_OVQwen3TTSPart):
         for start in range(0, frames, self.BLOCK_FRAMES):
             count = min(self.BLOCK_FRAMES, frames - start)
             block_codes[0, :, :count] = codes[:, start : start + count]
-            block_codes[0, :, count:] = 0  # the tail block is zero-padded; the decoder is causal, so only its end is affected
+            # the tail block is zero-padded; the decoder is causal, so only its end is affected
+            block_codes[0, :, count:] = 0
             self._position.data[...] = start
             self.request.infer()
             samples = self.request.get_tensor("waveform").data.reshape(1, -1)

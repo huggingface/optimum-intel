@@ -279,8 +279,10 @@ class OVModelForTextToSpeechSeq2SeqIntegrationTest(OVSeq2SeqTestMixin):
             num_quantizers = decoder_config["num_quantizers"]
             codebook_size = decoder_config["codebook_size"]
             num_frames = block_frames * num_blocks
-            codes = np.random.default_rng(SEED).integers(0, codebook_size, (1, num_quantizers, num_frames)).astype(
-                np.int64
+            codes = (
+                np.random.default_rng(SEED)
+                .integers(0, codebook_size, (1, num_quantizers, num_frames))
+                .astype(np.int64)
             )
 
             one_shot = core.read_model(Path(tmpdir, "openvino_codec_decoder.xml"))
@@ -308,9 +310,7 @@ class OVModelForTextToSpeechSeq2SeqIntegrationTest(OVSeq2SeqTestMixin):
                     self.assertEqual(piece.size, block_frames * samples_per_frame)
                     pieces.append(piece)
                     if carried_state is not None:
-                        carried_state = {
-                            name: request.get_tensor(f"new_{name}").data.copy() for name in state_names
-                        }
+                        carried_state = {name: request.get_tensor(f"new_{name}").data.copy() for name in state_names}
                 streamed = np.concatenate(pieces)
                 self.assertTrue(np.isfinite(streamed).all())
                 return float(np.mean(np.abs(streamed - reference))) / reference_rms
@@ -332,7 +332,9 @@ class OVModelForTextToSpeechSeq2SeqIntegrationTest(OVSeq2SeqTestMixin):
                     self.assertEqual(len(request.query_state()), len(state_names))
                     carried = None
                 else:
-                    carried = {name: np.zeros(request.get_tensor(name).shape, dtype=np.float32) for name in state_names}
+                    carried = {
+                        name: np.zeros(request.get_tensor(name).shape, dtype=np.float32) for name in state_names
+                    }
                 error = stream(request, carried)
                 self.assertLess(error, 1e-3, f"{mode}: streamed blocks diverged from the one-shot decode")
                 if make_stateful:
@@ -363,7 +365,9 @@ class OVModelForTextToSpeechSeq2SeqIntegrationTest(OVSeq2SeqTestMixin):
             del installed
             self.assertIsNone(ov_model.codec_decoder.request, "the one-shot decoder should not be compiled")
             stateful_decoded = decode_with(ov_model, num_frames)
-            self.assertTrue(np.array_equal(stateful_decoded, decode_with(ov_model, num_frames)), "state leaked between decodes")
+            self.assertTrue(
+                np.array_equal(stateful_decoded, decode_with(ov_model, num_frames)), "state leaked between decodes"
+            )
 
             # Saving a model keeps the graph as exported, so the saved copy decodes the same.
             with TemporaryDirectory() as saved_dir:
