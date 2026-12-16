@@ -209,6 +209,10 @@ def _save_model(
             "muse_glimmer_text",
             "minicpmv4_7",
             "minicpm5_moe",
+            "qwen4",
+            "qwen4_moe",
+            "qwen4_text",
+            "qwen4_moe_text",
         }
     ):
         add_hidden_states_rt_info(source_model, model, config)
