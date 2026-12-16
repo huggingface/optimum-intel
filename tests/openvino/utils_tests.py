@@ -194,6 +194,7 @@ HUB_MODEL_NAMES = {
     "phimoe": "optimum-intel-internal-testing/phi-3.5-moe-tiny-random",
     "phi3_v": "optimum-intel-internal-testing/tiny-random-phi3-vision",
     "phi4mm": "optimum-intel-internal-testing/tiny-random-phi-4-multimodal",
+    "phi4mm_lora": "optimum-intel-internal-testing/tiny-random-phi-4-multimodal-lora",
     "poolformer": "optimum-intel-internal-testing/tiny-random-PoolFormerModel",
     "qwen": "optimum-intel-internal-testing/tiny-random-qwen",
     "qwen2": "optimum-intel-internal-testing/tiny-dummy-qwen2",
@@ -223,6 +224,7 @@ HUB_MODEL_NAMES = {
     "qwen3_dflash": "optimum-intel-internal-testing/tiny-random-qwen3-dflash",
     "qwen3_deepspec_dflash": "optimum-intel-internal-testing/tiny-random-qwen3-deepspec-dflash",
     "qwen3_dflash2": "optimum-intel-internal-testing/tiny-random-qwen3-dflash2",
+    "qwen4_dflash2": "optimum-intel-internal-testing/tiny-random-qwen4-dflash2",
     "fun_asr": "optimum-intel-internal-testing/tiny-random-fun-asr",
     "sense_voice": "optimum-intel-internal-testing/tiny-random-sense-voice-small",
     "rembert": "optimum-intel-internal-testing/tiny-random-rembert",
@@ -343,6 +345,7 @@ DFLASH_VLM_MODELS = {
     "minicpmv4_7_dspark": ("minicpmv4_7_dspark", "minicpmv4_7"),
     # A DSpark draft with a pruned vocabulary: its logits cover the draft vocabulary, and d2t maps them to target ids.
     "minicpm_ocr_dspark": ("minicpm_ocr_dspark", "minicpm_ocr"),
+    "qwen4_moe_dflash2": ("qwen4_dflash2", "qwen4_moe"),
 }
 
 # VLM-based Eagle3 draft models (AngelSlim Eagle3LlamaForCausalLM architecture).
@@ -709,6 +712,7 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
     "qwen3_dflash": {"model": 30},
     "qwen3_deepspec_dflash": {"model": 30},
     "qwen3_dflash2": {"model": 38},
+    "qwen4_dflash2": {"model": 38},
     "minicpmv4_7_dspark": {"model": 30},
     "minicpm_ocr_dspark": {"model": 32},
     "muse_glimmer_assistant": {"model": 30},
@@ -1132,6 +1136,7 @@ TEST_NAME_TO_MODEL_TYPE = {
     "qwen3_dflash": "qwen3",
     "qwen3_deepspec_dflash": "qwen3",
     "qwen3_dflash2": "qwen3",
+    "qwen4_dflash2": "qwen3",
     "minicpmv4_7_dspark": "qwen3",
     "minicpm_ocr_dspark": "qwen3",
     "qwen3_eagle3": "llama",

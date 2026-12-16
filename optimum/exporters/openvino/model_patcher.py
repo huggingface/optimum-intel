@@ -6916,10 +6916,14 @@ class Phi4MMLanguageModelPatcher(OVDecoderModelPatcher):
         model: "PreTrainedModel",
         model_kwargs: Optional[Dict[str, Any]] = None,
     ):
-        if hasattr(model.config, "vision_lora") and model.config.vision_lora is not None:
-            model.set_lora_adapter("vision")
-        if hasattr(model.config, "speech_lora") and model.config.speech_lora is not None:
-            model.set_lora_adapter("speech")
+        # The remote-code model wraps the language model with "vision" and "speech" LoRA adapters.
+        # They are disabled, so only the base weights are exported (as the original model does for text-only inputs).
+        # The adapters are expected to be applied at runtime, e.g. with the OpenVINO GenAI LoRA API.
+        if (
+            getattr(model.config, "vision_lora", None) is not None
+            or getattr(model.config, "speech_lora", None) is not None
+        ):
+            model.unset_lora_adapter()
 
         # Adopted from https://github.com/huggingface/transformers/blob/v4.51.3/src/transformers/models/phi4_multimodal/modeling_phi4_multimodal.py#L2156-L2178
         # moved audio and vision features processing outside model
@@ -11015,8 +11019,9 @@ class DFlash2MarkovHeadForExport(MarkovHeadForExport):
         self.config = config
         self.hidden_projection = candidate_selector.hidden_projection
         dflash_config = parse_and_validate_dflash_config(config, expected_version=2).values
-        self.output_multiplier = dflash_config.get("output_multiplier", 1.0)
-        self.final_logit_softcapping = dflash_config.get("final_logit_softcapping", 0.0)
+        # checkpoints may store these fields as null
+        self.output_multiplier = dflash_config.get("output_multiplier") or 1.0
+        self.final_logit_softcapping = dflash_config.get("final_logit_softcapping") or 0.0
         # 16-bit export keeps module weights in checkpoint precision but casts bare parameters to float32.
         self.predecessor_lookup = nn.Embedding.from_pretrained(candidate_selector.predecessor_codebook, freeze=True)
         self.successor_lookup = nn.Embedding.from_pretrained(candidate_selector.successor_codebook, freeze=True)
