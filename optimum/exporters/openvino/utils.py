@@ -117,7 +117,9 @@ def does_need_tuned_compression(model: Any) -> bool:
     """
     Whether `model` needs more nuanced configs for the default auto-compression,
     as the size-based int8 auto-compression costs too much accuracy.
-    Applied only in `main_export`, when no weight format is requested and nncf is installed.
+    Checked in `main_export`: without a weight format, such a model is compressed with the config
+    registered for it in `_DEFAULT_8BIT_WQ_CONFIGS` instead, whatever the size of its submodels, and
+    keeps its original precision if it has no registered config.
 
     LTX-2/LTX-2.3/LTX-2.5 are the only such models so far: their transformer and text encoder are
     both far above `_MAX_UNCOMPRESSED_SIZE`, but default int8 weights cost too much video quality.

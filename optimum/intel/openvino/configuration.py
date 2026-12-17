@@ -118,7 +118,7 @@ _LTX2_5_INT8_CONFIGS = {
 # The prompt enhancer of LTX-2.5, used only with `enable_prompt_enhancement=True`: a Gemma 4 E2B model.
 # Its language model loses accuracy even at per-channel int8, so its MLPs and lm_head are int8 with group size 32,
 # and its attention and per-layer input projections and gates keep their original precision.
-# The embedding tables, 12 GB of its 17 GB, are lossless at per-channel int8. The enhancer takes 5.9 GB instead
+# The embedding tables, 11 GB of its 17 GB, are lossless at per-channel int8. The enhancer takes 5.9 GB instead
 # of 17.3 GB, and its enhanced prompts stay close to the original model's.
 _LTX2_5_PROMPT_ENHANCER_CONFIG = {
     "quantization_configs": {
