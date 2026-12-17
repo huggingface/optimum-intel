@@ -59,7 +59,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip uv
-          uv pip install .[tests,diffusers] librosa
+          uv pip install .[tests,diffusers] librosa "torch<2.16"
 
       - name: Restore HF models cache
         id: hf-cache-restore
