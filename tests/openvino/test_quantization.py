@@ -1553,7 +1553,9 @@ class OVWeightCompressionTest(unittest.TestCase):
 
     @parameterized.expand(
         SUPPORTED_ARCHITECTURES_WITH_AUTO_COMPRESSION,
-        name_func=lambda testcase_func, param_num, params: f"{testcase_func.__name__}_{parameterized.to_safe_name(params.args[1])}",
+        name_func=lambda testcase_func,
+        param_num,
+        params: f"{testcase_func.__name__}_{parameterized.to_safe_name(params.args[1])}",
     )
     def test_ovmodel_load_with_compressed_weights(self, model_cls, model_type, trust_remote_code):
         model = model_cls.from_pretrained(
@@ -1661,7 +1663,9 @@ class OVWeightCompressionTest(unittest.TestCase):
         # The first parameter is a model class, which would otherwise leave the index as the only
         # name; the model type is added so the cases can be selected by it. The index stays, since
         # a model type can appear more than once and a repeated name would replace the earlier case.
-        name_func=lambda testcase_func, param_num, params: f"{testcase_func.__name__}_{param_num}_{parameterized.to_safe_name(params.args[1])}",
+        name_func=lambda testcase_func,
+        param_num,
+        params: f"{testcase_func.__name__}_{param_num}_{parameterized.to_safe_name(params.args[1])}",
     )
     def test_ovmodel_default_compression(
         self, model_cls, model_type, bits, default_config, expected_num_weight_nodes_per_model
@@ -1798,7 +1802,9 @@ class OVWeightCompressionTest(unittest.TestCase):
 
     @parameterized.expand(
         SUPPORTED_ARCHITECTURES_WITH_AUTO_COMPRESSION,
-        name_func=lambda testcase_func, param_num, params: f"{testcase_func.__name__}_{parameterized.to_safe_name(params.args[1])}",
+        name_func=lambda testcase_func,
+        param_num,
+        params: f"{testcase_func.__name__}_{parameterized.to_safe_name(params.args[1])}",
     )
     def test_ovmodel_load_with_uncompressed_weights(self, model_cls, model_type, trust_remote_code):
         model = model_cls.from_pretrained(
@@ -2048,7 +2054,9 @@ class OVWeightCompressionTest(unittest.TestCase):
         if is_transformers_version(">=", "5.5.0")
         else [],
         skip_on_empty=True,
-        name_func=lambda testcase_func, param_num, params: f"{testcase_func.__name__}_{parameterized.to_safe_name(params.args[0])}",
+        name_func=lambda testcase_func,
+        param_num,
+        params: f"{testcase_func.__name__}_{parameterized.to_safe_name(params.args[0])}",
     )
     def test_build_dataset(self, model_arch):
         model_id = MODEL_NAMES[model_arch]
@@ -2389,7 +2397,10 @@ class OVPipelineQuantizationTest(unittest.TestCase):
             ov_config = OVConfig(quantization_config=OVWeightQuantizationConfig(bits=8))
 
             with (
-                patch("optimum.intel.openvino.quantization.isinstance", side_effect=lambda obj, cls: True if isinstance(obj, DummyOVModel) else isinstance(obj, cls)),
+                patch(
+                    "optimum.intel.openvino.quantization.isinstance",
+                    side_effect=lambda obj, cls: True if isinstance(obj, DummyOVModel) else isinstance(obj, cls),
+                ),
                 patch("optimum.intel.openvino.quantization._weight_only_quantization", return_value=ov_model),
             ):
                 quantizer.quantize(
@@ -2401,6 +2412,7 @@ class OVPipelineQuantizationTest(unittest.TestCase):
             self.assertTrue(xml_path.exists())
             self.assertTrue(bin_path.exists())
             self.assertTrue(dummy_model.unloaded)
+
 
 class OVQuantizerQATest(unittest.TestCase):
     SUPPORTED_ARCHITECTURES = ("hf-internal-testing/tiny-random-BertForQuestionAnswering",)
