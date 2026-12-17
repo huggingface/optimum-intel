@@ -31,7 +31,7 @@ import requests
 import torch
 from huggingface_hub.constants import HUGGINGFACE_HUB_CACHE
 from openvino import Core, Tensor
-from openvino._offline_transformations import compress_quantize_weights_transformation
+from openvino import opset13 as opset
 from torch.utils.data import DataLoader, RandomSampler
 from tqdm import tqdm
 from transformers import AutoProcessor, AutoTokenizer, DataCollator, default_data_collator
@@ -57,6 +57,7 @@ from .configuration import (
     OVQuantizationMethod,
     OVWeightQuantizationConfig,
     _merge_ignored_scopes,
+    _TwoStageQuantizationConfig,
 )
 from .modeling import OVModelForFeatureExtraction, OVModelForMaskedLM, OVModelForZeroShotImageClassification
 from .modeling_base import OVBaseModel
@@ -303,6 +304,7 @@ class OVCalibrationDatasetBuilder:
                 return self.build_from_dataset_name(
                     config,
                     dataset_metadata["id"],
+                    dataset_config_name=dataset_metadata.get("name"),
                     num_samples=config.num_samples,
                     dataset_split=dataset_metadata["split"],
                 )
@@ -333,6 +335,7 @@ class OVCalibrationDatasetBuilder:
                     dataset_metadata["id"],
                     dataset_split=dataset_metadata["split"],
                     streaming=dataset_metadata["streaming"],
+                    revision=dataset_metadata.get("revision", None),
                 )
             else:
                 raise Exception
@@ -819,7 +822,13 @@ class OVCalibrationDatasetBuilder:
 
         from PIL import Image
 
-        processor = AutoProcessor.from_pretrained(config.processor, trust_remote_code=self.trust_remote_code)
+        if self.model.config.model_type == "minicpmv4_7":
+            # the checkpoint processor configs point at remote code, see `load_minicpmv4_7_processor`
+            from optimum.exporters.openvino.utils import load_minicpmv4_7_processor
+
+            processor = load_minicpmv4_7_processor(config.processor)
+        else:
+            processor = AutoProcessor.from_pretrained(config.processor, trust_remote_code=self.trust_remote_code)
         try:
             tokenizer = AutoTokenizer.from_pretrained(config.tokenizer, trust_remote_code=self.trust_remote_code)
             tokenizer_error = None
@@ -846,13 +855,19 @@ class OVCalibrationDatasetBuilder:
                 if len(collected_inputs["lm_model"]) >= num_samples:
                     break
 
-                instruction = item[dataset_metadata["inputs"]["instruction"]]
-                if "image_url" in dataset_metadata["inputs"]:
+                # A VLM may tune only its language-model component on a text-only dataset without image metadata.
+                if "prompt_template" in dataset_metadata:
+                    instruction = dataset_metadata["prompt_template"].format_map(item)
+                else:
+                    instruction = item[dataset_metadata["inputs"]["instruction"]]
+                if "image_url" in dataset_metadata.get("inputs", {}):
                     image_url = item[dataset_metadata["inputs"]["image_url"]]
                     image = Image.open(requests.get(image_url, stream=True).raw).convert("RGB")
-                else:
+                elif "image" in dataset_metadata.get("inputs", {}):
                     image = item[dataset_metadata["inputs"]["image"]].convert("RGB")
-                if max_image_size is not None:
+                else:
+                    image = None
+                if image is not None and max_image_size is not None:
                     # To avoid large images, resize them keeping the aspect ratio
                     scale_factor = max(image.size[0] / max_image_size, image.size[1] / max_image_size)
                     if scale_factor > 1:
@@ -1283,9 +1298,7 @@ class OVQuantizer(OptimumQuantizer):
     Handle the NNCF quantization process.
     """
 
-    def __init__(
-        self, model: OVBaseModel, task: Optional[str] = None, seed: int = 42, trust_remote_code: bool = False, **kwargs
-    ):
+    def __init__(self, model: OVBaseModel, seed: int = 42, trust_remote_code: bool = False, **kwargs):
         """
         Args:
             model (`OVBaseModel`):
@@ -1298,14 +1311,6 @@ class OVQuantizer(OptimumQuantizer):
         super().__init__()
         self.model = model
         self.dataset_builder = OVCalibrationDatasetBuilder(model, seed, trust_remote_code)
-        self._task = task
-        if self._task is not None:
-            logger.warning("The `task` argument is ignored and will be removed in optimum-intel v1.27")
-
-    @property
-    def task(self) -> str:
-        logger.warning("The `task` attribute is deprecated and will be removed in v1.27.")
-        return self._task
 
     @classmethod
     def from_pretrained(cls, model: OVBaseModel, trust_remote_code: bool = False, **kwargs):
@@ -1501,12 +1506,22 @@ class OVQuantizer(OptimumQuantizer):
                 config = config.clone()
                 config.num_samples = nncf_dataset.get_length()
 
-            if isinstance(config, OVWeightQuantizationConfig):
+            if isinstance(config, _TwoStageQuantizationConfig):
+                first_stage = config.first_stage.clone()
+                first_stage.num_samples = config.num_samples
+                quantized_model = _weight_only_quantization(ov_model, first_stage, nncf_dataset, **kwargs)
+                quantized_model = _weight_only_quantization(
+                    quantized_model, config.second_stage, verify_not_optimized=False, **kwargs
+                )
+            elif isinstance(config, OVWeightQuantizationConfig):
                 if config.bits == 8:
                     # 8-bit weight only data-aware quantization is not supported
                     nncf_dataset = None
                 # Weight only quantization is performed in-place
-                quantized_model = _weight_only_quantization(ov_model, config, nncf_dataset, **kwargs)
+                if ov_model_name == "ngram_embeddings_model" and config.bits == 8 and config.sym:
+                    quantized_model = _int8_embedding_table_quantization(ov_model)
+                else:
+                    quantized_model = _weight_only_quantization(ov_model, config, nncf_dataset, **kwargs)
             elif isinstance(config, (OVQuantizationConfig, OVMixedQuantizationConfig)):
                 if nncf_dataset is None:
                     raise ValueError(
@@ -1555,11 +1570,6 @@ class OVQuantizer(OptimumQuantizer):
                 save_directory = Path(save_directory)
                 save_directory.mkdir(parents=True, exist_ok=True)
                 self.model.save_pretrained(save_directory)
-
-    @staticmethod
-    def _save_pretrained(model: openvino.Model, output_path: str):
-        compress_quantize_weights_transformation(model)
-        openvino.save_model(model, output_path, compress_to_fp16=False)
 
     def get_calibration_dataset(
         self,
@@ -1651,6 +1661,12 @@ class OVQuantizer(OptimumQuantizer):
                 #
                 if isinstance(self.model, OVModelForVisualCausalLM):
                     quantization_configs["lm_model"] = quantization_config
+                    # The MTP (Multi-Token Prediction) head is a full decoder layer
+                    # (for MoE variants, hundreds of experts) and is as large as the
+                    # main language model. Apply the requested precision to it as well,
+                    # instead of the int8 default used for small vision/projection parts.
+                    if "mtp_model" in self.model._ov_model_names:
+                        quantization_configs["mtp_model"] = quantization_config
                     default_config = OVWeightQuantizationConfig(bits=8, sym=True)
                 else:
                     default_config = quantization_config
@@ -1796,6 +1812,64 @@ def _weight_only_quantization(
     _add_nncf_version_flag(compressed_model)
 
     return compressed_model
+
+
+def _int8_embedding_table_quantization(model: openvino.Model, chunk_size: int = 2**20) -> openvino.Model:
+    from nncf.parameters import CompressWeightsMode
+    from nncf.quantization.algorithms.weight_compression.config import WeightCompressionConfig
+    from nncf.quantization.algorithms.weight_compression.weight_lowering import do_integer_quantization
+    from nncf.tensor import Tensor as NNCFTensor
+
+    _verify_not_optimized(model)
+    config = WeightCompressionConfig(mode=CompressWeightsMode.INT8_SYM)
+    float_types = (openvino.Type.f32, openvino.Type.f16, openvino.Type.bf16)
+
+    for gather in model.get_ops():
+        if gather.get_type_name() != "Gather":
+            continue
+        # optional decompression Convert
+        table_output = gather.input_value(0)
+        table = table_output.get_node()
+        if table.get_type_name() == "Convert":
+            table = table.input_value(0).get_node()
+        if (
+            table.get_type_name() != "Constant"
+            or table.get_element_type() not in float_types
+            or len(table.shape) != 2
+            or gather.input_value(2).get_node().get_type_name() != "Constant"
+            or int(gather.input_value(2).get_node().data.item()) != 0
+        ):
+            continue
+
+        is_bf16 = table.get_element_type() == openvino.Type.bf16
+        weight = table.data  # bf16 is exposed as f16 bits
+        num_rows, num_columns = weight.shape
+        quantized = np.empty((num_rows, num_columns), dtype=np.int8)
+        scale = np.empty((num_rows, 1), dtype=np.float16)
+        for start in range(0, num_rows, chunk_size):
+            chunk = weight[start : start + chunk_size]
+            if is_bf16:
+                chunk = (chunk.view(np.uint16).astype(np.uint32) << 16).view(np.float32)
+            compressed = do_integer_quantization(
+                NNCFTensor(chunk.astype(np.float32, copy=False)), config, reduction_axes=(1,)
+            )
+            quantized[start : start + chunk_size] = compressed.tensor.data
+            scale[start : start + chunk_size] = compressed.scale.data
+
+        # decompression subgraph of NNCF
+        name = table.get_friendly_name()
+        quantized_constant = opset.constant(quantized, dtype=openvino.Type.i8, name=name, shared_memory=True)
+        scale_constant = opset.constant(scale, dtype=openvino.Type.f16, name=f"{name}/scale", shared_memory=True)
+        decompressed = opset.multiply(
+            opset.convert(quantized_constant, openvino.Type.f16), scale_constant, name=f"{name}/fq_weights_0"
+        )
+        table_output.replace(opset.convert(decompressed, openvino.Type.f32).output(0))
+
+    model.set_rt_info("int8_sym", ["nncf", "weight_compression", "mode"])
+    _remove_f16_kv_cache_precision_flag(model)
+    _add_nncf_version_flag(model)
+
+    return model
 
 
 def _full_quantization(

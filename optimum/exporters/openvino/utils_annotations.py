@@ -18,6 +18,8 @@ import re
 from collections import Counter, defaultdict
 from typing import Any, Dict, Iterable, Sequence
 
+from .model_configs import LMInputEmbedsConfigHelper
+
 
 logger = logging.getLogger(__name__)
 
@@ -30,12 +32,17 @@ def _is_rank3_hidden_output(output, hidden_size: int) -> bool:
     return bool(last_dim.is_static and int(last_dim.get_length()) == hidden_size)
 
 
-def _discover_decoder_stack(source_model) -> Sequence[str]:
+def _discover_decoder_stack(source_model, decoder_config) -> Sequence[str]:
     """Return the one ordered decoder-layer module stack."""
     recorders = getattr(source_model, "can_record_outputs", {})
     recorder = recorders.get("hidden_states") if isinstance(recorders, dict) else None
     # Transformers accepts either a decoder-layer class directly or an OutputRecorder wrapper.
     decoder_layer_class = getattr(recorder, "target_class", recorder)
+    if not isinstance(decoder_layer_class, type):
+        text_model = getattr(getattr(source_model, "model", None), "language_model", None)
+        recorders = getattr(text_model, "can_record_outputs", {})
+        recorder = recorders.get("hidden_states") if isinstance(recorders, dict) else None
+        decoder_layer_class = getattr(recorder, "target_class", recorder)
     if not isinstance(decoder_layer_class, type):
         raise ValueError("Transformers does not declare a decoder-layer class for hidden_states.")
     # Composite wrappers can contain multiple decoder stacks; validate one contiguous stack.
@@ -48,7 +55,7 @@ def _discover_decoder_stack(source_model) -> Sequence[str]:
             continue
         stacks[prefix][int(raw_index)] = module_name
 
-    configured_count = int(source_model.config.num_hidden_layers)
+    configured_count = int(decoder_config.num_hidden_layers)
     candidates = {}
     for prefix, indexed_modules in stacks.items():
         indices = sorted(indexed_modules)
@@ -134,17 +141,29 @@ def _discover_locators_for_scope(
     lm_head_module: str,
     hidden_size: int,
     scope_prefix: str,
+    hyper_connections: bool = False,
 ):
     """Resolve one unambiguous producer/output locator for every decoder hidden state."""
     locators = {}
     for layer_id in range(len(decoder_modules) - 1):
-        # Each non-final hidden state crosses from this block into the following block.
-        output = _boundary_output(
-            ops,
-            scope_prefix + decoder_modules[layer_id],
-            scope_prefix + decoder_modules[layer_id + 1],
-            hidden_size,
-        )
+        if hyper_connections:
+            # The hc_count residual streams cross the block boundary; drafts read the hidden-width mix of them
+            # that the following block passes from its attn_hyper_connection into its attention.
+            next_layer = scope_prefix + decoder_modules[layer_id + 1]
+            outputs = [
+                _boundary_output(ops, next_layer + ".attn_hyper_connection", next_layer + attention, hidden_size)
+                for attention in (".self_attn", ".linear_attn")
+            ]
+            outputs = [output for output in outputs if output is not None]
+            output = outputs[0] if len(outputs) == 1 else None
+        else:
+            # Each non-final hidden state crosses from this block into the following block.
+            output = _boundary_output(
+                ops,
+                scope_prefix + decoder_modules[layer_id],
+                scope_prefix + decoder_modules[layer_id + 1],
+                hidden_size,
+            )
         # Friendly names are the persistent locator; duplicate producers are unsafe.
         if output is None or producer_counts[output.get_node().get_friendly_name()] != 1:
             return None
@@ -169,7 +188,7 @@ def _discover_locators_for_scope(
     return locators
 
 
-def discover_hidden_state_rt_info(source_model, ov_model) -> Dict[str, Any]:
+def discover_hidden_state_rt_info(source_model, ov_model, decoder_config) -> Dict[str, Any]:
     """
     Return hidden-state locator metadata without changing ``ov_model``.
 
@@ -178,8 +197,8 @@ def discover_hidden_state_rt_info(source_model, ov_model) -> Dict[str, Any]:
     the language-model head.
     """
 
-    decoder_modules = _discover_decoder_stack(source_model)
-    hidden_size = int(source_model.config.hidden_size)
+    decoder_modules = _discover_decoder_stack(source_model, decoder_config)
+    hidden_size = int(decoder_config.hidden_size)
     ops = ov_model.get_ordered_ops()
     scope_prefix = _infer_scope_prefix(ops, decoder_modules[0].rpartition(".")[0], len(decoder_modules))
     lm_heads = [name for name, _ in source_model.named_modules() if name.rsplit(".", 1)[-1] == "lm_head"]
@@ -194,6 +213,7 @@ def discover_hidden_state_rt_info(source_model, ov_model) -> Dict[str, Any]:
         lm_heads[0],
         hidden_size,
         scope_prefix,
+        hyper_connections=getattr(decoder_config, "hc_count", 1) > 1,
     )
     if locators is None:
         raise ValueError("Could not resolve unambiguous hidden-state boundaries.")
@@ -207,11 +227,17 @@ def add_hidden_states_rt_info(source_model, ov_model, config: Any):
     """Best-effort hidden-state locator annotation that leaves the graph untouched."""
     hidden_states_rt_info_key = "hidden_states_decoder_layers"
 
-    if "text-generation" not in (getattr(config, "task", "") or ""):
+    if not isinstance(config, LMInputEmbedsConfigHelper) and "text-generation" not in (
+        getattr(config, "task", "") or ""
+    ):
+        return
+
+    decoder_config = getattr(config, "_config", None)
+    if decoder_config is None:
         return
 
     try:
-        annotation = discover_hidden_state_rt_info(source_model, ov_model)
+        annotation = discover_hidden_state_rt_info(source_model, ov_model, decoder_config)
         ov_model.set_rt_info(
             json.dumps(annotation, separators=(",", ":")),
             hidden_states_rt_info_key,
@@ -223,3 +249,61 @@ def add_hidden_states_rt_info(source_model, ov_model, config: Any):
             "Skipping hidden-state RT-info annotation; exporting the ordinary model without it: %s",
             error,
         )
+
+
+MTP_HIDDEN_STATES_RT_INFO_KEY = "mtp_hidden_states"
+
+
+def _in_scope(name: str, scope: str) -> bool:
+    return f"{scope}." in name or f"{scope}/" in name
+
+
+def discover_mtp_hidden_states_rt_info(ov_model, text_config) -> Dict[str, Any]:
+    """Locator of the MTP head input: the hyper-connection streams entering the final `hyper_connection_mixer`."""
+    scope = "language_model.hyper_connection_mixer"
+    hidden_size = int(text_config.hc_count * text_config.hidden_size)
+    ops = ov_model.get_ordered_ops()
+    candidates = {}
+    for node in ops:
+        if not _in_scope(node.get_friendly_name(), scope):
+            continue
+        for input_port in node.inputs():
+            output = input_port.get_source_output()
+            producer = output.get_node()
+            if producer.get_type_name() == "Constant" or not _is_rank3_hidden_output(output, hidden_size):
+                continue
+            depends_on_mixer = any(
+                _in_scope(producer_input.get_source_output().get_node().get_friendly_name(), scope)
+                for producer_input in producer.inputs()
+                if producer_input.get_source_output().get_node().get_type_name() != "Constant"
+            )
+            if _in_scope(producer.get_friendly_name(), scope) and depends_on_mixer:
+                continue
+            candidates[(producer.get_friendly_name(), int(output.get_index()))] = output
+    if len(candidates) != 1:
+        raise ValueError(f"Expected one input of the hyper-connection mixer, found {len(candidates)}.")
+    producer, output_index = next(iter(candidates))
+    # friendly names are the locator
+    if Counter(op.get_friendly_name() for op in ops)[producer] != 1:
+        raise ValueError(f"The friendly name of the MTP hidden-state producer {producer} is not unique.")
+    return {
+        "layer": int(text_config.num_hidden_layers) - 1,
+        "producer": producer,
+        "output_index": output_index,
+        "hidden_size": hidden_size,
+    }
+
+
+def add_mtp_hidden_states_rt_info(ov_model, config: Any):
+    """Adds the locator of the MTP head input to the rt_info of the language model."""
+    # only the language model
+    if not isinstance(config, LMInputEmbedsConfigHelper):
+        return
+    text_config = getattr(config, "_config", None)
+    if text_config is None or getattr(text_config, "mtp_num_hidden_layers", 0) <= 0:
+        return
+    try:
+        annotation = discover_mtp_hidden_states_rt_info(ov_model, text_config)
+        ov_model.set_rt_info(json.dumps(annotation, separators=(",", ":")), MTP_HIDDEN_STATES_RT_INFO_KEY)
+    except Exception as error:
+        logger.warning("Skipping MTP hidden-state RT-info annotation: %s", error)

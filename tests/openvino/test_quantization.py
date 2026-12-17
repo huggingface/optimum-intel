@@ -11,12 +11,14 @@
 #  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
+import contextlib
 import dataclasses
 import inspect
 
 # ruff: noqa
 
 import itertools
+import json
 import logging
 import unittest
 from collections import defaultdict
@@ -30,6 +32,7 @@ import torch
 from PIL import Image
 from parameterized import parameterized
 import nncf
+import openvino as ov
 from transformers import (
     AutoTokenizer,
     AutoProcessor,
@@ -42,6 +45,7 @@ from transformers.utils.quantization_config import QuantizationMethod
 from optimum.intel import (
     OVConfig,
     OVFluxPipeline,
+    OVLTX2Pipeline,
     OVLatentConsistencyModelPipeline,
     OVModelForAudioClassification,
     OVModelForCausalLM,
@@ -53,6 +57,7 @@ from optimum.intel import (
     OVModelForSequenceClassification,
     OVModelForTokenClassification,
     OVModelForSpeechSeq2Seq,
+    OVModelForTextToSpeechSeq2Seq,
     OVStableDiffusionPipeline,
     OVStableDiffusionXLPipeline,
     OVStableDiffusion3Pipeline,
@@ -73,15 +78,25 @@ from optimum.intel.openvino.configuration import (
     OVQuantizationConfigBase,
     _DEFAULT_4BIT_WQ_CONFIGS,
     _DEFAULT_4BIT_WQ_CONFIG,
+    _DEFAULT_8BIT_WQ_CONFIGS,
     _quantization_config_from_dict,
+    get_default_quantization_config,
     _GPTOSSQuantizationConfig,
+    _MiniCPMOCRQuantizationConfig,
 )
 from optimum.intel.openvino.modeling_visual_language import _OVNanoLlavaForCausalLM
 from optimum.intel.openvino.utils import TemporaryDirectory
 from copy import deepcopy
 
 from optimum.intel.openvino.quantization import InferRequestWrapper, OVCalibrationDatasetBuilder
-from optimum.intel.utils.import_utils import is_openvino_version, is_transformers_version, is_nncf_version
+from optimum.exporters.openvino import main_export
+from optimum.intel.utils.import_utils import (
+    is_diffusers_version,
+    is_nncf_version,
+    is_openvino_version,
+    is_qwen_tts_available,
+    is_transformers_version,
+)
 from utils_tests import (
     MODEL_NAMES,
     get_num_quantized_nodes,
@@ -488,7 +503,7 @@ class OVQuantizerTest(unittest.TestCase):
                 "vision_embeddings_model": {"int8": 13},
                 "vision_embeddings_pos_model": {"int8": 1},
                 "audio_encoder_model": {"int8": 18},
-                "talker_model": {"int8": 25},
+                "talker_model": {"int8": 26},
                 "talker_text_embeddings_model": {"int8": 1},
                 "talker_projections_model": {"int8": 4},
                 "code_predictor_model": {"int8": 16},
@@ -1014,12 +1029,12 @@ class OVWeightCompressionTest(unittest.TestCase):
                 num_samples=1,
             ),
             {
-                "lm_model": {"int8": 10, "int4": 24},
+                "lm_model": {"int8": 12, "int4": 22},
                 "text_embeddings_model": {"int8": 1},
                 "vision_embeddings_model": {"int8": 13},
                 "vision_embeddings_pos_model": {"int8": 1},
                 "audio_encoder_model": {"int8": 18},
-                "talker_model": {"int8": 25},
+                "talker_model": {"int8": 26},
                 "talker_text_embeddings_model": {"int8": 1},
                 "talker_projections_model": {"int8": 4},
                 "code_predictor_model": {"int8": 16},
@@ -1176,12 +1191,28 @@ class OVWeightCompressionTest(unittest.TestCase):
         (OVModelForVisualCausalLM, "minicpmv", True),
         (OVModelForSpeechSeq2Seq, "qwen3_asr", True),
         (OVModelForSpeechSeq2Seq, "fun_asr", True),
+        (OVModelForSpeechSeq2Seq, "sense_voice", False),
         (OVModelForVisualCausalLM, "videochat_flash_qwen", True),
         (OVModelForVisualCausalLM, "qwen3_5", False),
+        (OVModelForVisualCausalLM, "qwen3_5_mtp", False),
         (OVModelForVisualCausalLM, "qwen3_5_moe", False),
+        (OVModelForVisualCausalLM, "qwen3_5_moe_mtp", False),
+        (OVModelForVisualCausalLM, "qwen4_exp", False),
+        (OVModelForVisualCausalLM, "qwen4", False),
+        (OVModelForVisualCausalLM, "qwen4_moe", False),
+        (OVModelForVisualCausalLM, "qwen3_5_moe_mtp_legacy_weights", False),
         (OVModelForVisualCausalLM, "gemma4", False),
         (OVModelForVisualCausalLM, "gemma4_moe", False),
         (OVModelForVisualCausalLM, "deepseek_ocr2", False),
+        (OVModelForVisualCausalLM, "minicpmv4_6", False),
+        (OVModelForVisualCausalLM, "mistral3", False),
+        (OVModelForVisualCausalLM, "ministral3", False),
+        (OVModelForVisualCausalLM, "minicpmv4_7", False),
+        (OVModelForVisualCausalLM, "minicpm_ocr", False),
+        (OVModelForCausalLM, "lfm3", True),
+        (OVModelForVisualCausalLM, "lfm3_vl", True),
+        (OVModelForVisualCausalLM, "lfm3_omni", True),
+        (OVModelForCausalLM, "minicpm5_moe", False),
     ]
 
     # gemma3n openvino>=2026.2.0 because it needs erfinv operation,
@@ -1235,6 +1266,20 @@ class OVWeightCompressionTest(unittest.TestCase):
             },
         ),
         (
+            OVLTX2Pipeline,
+            "ltx2.3",
+            8,
+            _DEFAULT_8BIT_WQ_CONFIGS["diffusers/LTX-2.3-Diffusers"],
+            {
+                "transformer": {"int8": 34},
+                "text_encoder": {"int8": 30},
+                "connectors": {"int8": 14},
+                "vae_decoder": {},
+                "audio_vae_decoder": {},
+                "vocoder": {},
+            },
+        ),
+        (
             OVModelForVisualCausalLM,
             "llava",
             4,
@@ -1267,6 +1312,67 @@ class OVWeightCompressionTest(unittest.TestCase):
         ),
     ]
 
+    if is_transformers_version(">=", "5.10.0") and is_diffusers_version(">=", "0.40.0"):
+        DEFAULT_COMPRESSION_CONFIGURATIONS.append(
+            (
+                OVLTX2Pipeline,
+                "ltx2.5",
+                8,
+                _DEFAULT_8BIT_WQ_CONFIGS["Lightricks/LTX-2.5-Diffusers"],
+                {
+                    "transformer": {"int8": 68},
+                    "text_encoder": {"int8": 28},
+                    "connectors": {"int8": 14},
+                    "vae_decoder": {},
+                    "audio_vae_decoder": {},
+                    "vocoder": {},
+                    "duration_head": {},
+                },
+            )
+        )
+
+    # Qwen3-TTS resolves `quantization_config` itself rather than through the default-config table,
+    # so the configs given here are the ones it applies for these `bits`. Compression is per
+    # component: the language-model side is compressed, the speaker encoder and the codec stay in
+    # floating point, and a 4-bit request reaches only the talker. It needs the `qwen_tts` package.
+    if is_qwen_tts_available():
+        DEFAULT_COMPRESSION_CONFIGURATIONS.extend(
+            [
+                (
+                    OVModelForTextToSpeechSeq2Seq,
+                    "qwen3_tts",
+                    8,
+                    {"bits": 8},
+                    {
+                        "talker_model": {"int8": 30},
+                        "code_predictor_model": {"int8": 16},
+                        "text_embeddings": {"int8": 2},
+                        "talker_embeddings": {"int8": 2},
+                        "code_predictor_embeddings": {"int8": 2},
+                        "speaker_encoder": {},
+                        "codec_encoder": {},
+                        "codec_decoder": {},
+                    },
+                ),
+                (
+                    OVModelForTextToSpeechSeq2Seq,
+                    "qwen3_tts",
+                    4,
+                    {"bits": 4},
+                    {
+                        "talker_model": {"int8": 2, "int4": 28},
+                        "code_predictor_model": {"int8": 16},
+                        "text_embeddings": {"int8": 2},
+                        "talker_embeddings": {"int8": 2},
+                        "code_predictor_embeddings": {"int8": 2},
+                        "speaker_encoder": {},
+                        "codec_encoder": {},
+                        "codec_decoder": {},
+                    },
+                ),
+            ]
+        )
+
     DEFAULT_IGNORED_SCOPE_CONFIGURATIONS = [
         (
             OVModelForCausalLM,
@@ -1298,7 +1404,11 @@ class OVWeightCompressionTest(unittest.TestCase):
             {
                 "unet": {"names": ["__module.time_embedding.linear_1/aten::linear/MatMul"]},
                 "text_encoder": {
-                    "names": ["__module.text_model.encoder.layers.0.self_attn.q_proj/aten::linear/MatMul"]
+                    "names": [
+                        "__module.text_model.encoder.layers.0.self_attn.q_proj/aten::linear/MatMul"
+                        if is_transformers_version("<", "5.6")
+                        else "__module.encoder.layers.0.self_attn.q_proj/aten::linear/MatMul"
+                    ]
                 },
             },
         ),
@@ -1346,7 +1456,8 @@ class OVWeightCompressionTest(unittest.TestCase):
             if not is_model_type_transformers_compatible(model_type)
         }
         if is_transformers_version(">=", "5"):
-            expected.update({"llama4", "llava_next_video", "minicpmv", "internvl_chat", "exaone4"})
+            expected.update({"llama4", "llava_next_video", "minicpmv", "exaone4"})
+        expected.update({"internvl_chat"})
 
         all_model_type = {config[1] for config in cls.TRANSFORMERS_4BIT_CONFIGURATIONS}
         filtered_model_type = {config[1] for config in cls.LOAD_IN_4_BITS_SCOPE}
@@ -1446,6 +1557,7 @@ class OVWeightCompressionTest(unittest.TestCase):
             stateful=False,
             trust_remote_code=trust_remote_code,
         )
+
         ref_config = OVWeightQuantizationConfig(bits=8, sym=isinstance(model, OVModelForVisualCausalLM)).to_dict()
 
         if model_type == "open-clip":
@@ -1538,7 +1650,13 @@ class OVWeightCompressionTest(unittest.TestCase):
         self.assertEqual(expected_int8_nodes, num_weight_nodes["int8"])
         self.assertEqual(0, num_weight_nodes["int4"])
 
-    @parameterized.expand(DEFAULT_COMPRESSION_CONFIGURATIONS)
+    @parameterized.expand(
+        DEFAULT_COMPRESSION_CONFIGURATIONS,
+        # The first parameter is a model class, which would otherwise leave the index as the only
+        # name; the model type is added so the cases can be selected by it. The index stays, since
+        # a model type can appear more than once and a repeated name would replace the earlier case.
+        name_func=lambda testcase_func, param_num, params: f"{testcase_func.__name__}_{param_num}_{parameterized.to_safe_name(params.args[1])}",
+    )
     def test_ovmodel_default_compression(
         self, model_cls, model_type, bits, default_config, expected_num_weight_nodes_per_model
     ):
@@ -1648,6 +1766,18 @@ class OVWeightCompressionTest(unittest.TestCase):
             openvino_config = OVConfig.from_pretrained(tmp_dir, device=OPENVINO_DEVICE)
             self.assertEqual(openvino_config.quantization_config.to_dict(), ref_quantization_config.to_dict())
 
+    def test_ovmodel_4bit_compression_with_scoped_configs(self):
+        quantization_config = OVWeightQuantizationConfig(
+            bits=4,
+            sym=False,
+            group_size=32,
+            scoped_configs=[{"patterns": [".*mlp.*"], "bits": 8, "sym": False, "group_size": -1}],
+        )
+        model = OVModelForCausalLM.from_pretrained(
+            MODEL_NAMES["gpt2"], export=True, quantization_config=quantization_config
+        )
+        check_compression_state_per_model(self, model.ov_models, {"model": {"int8": 24, "int4": 20}})
+
     @parameterized.expand(((OVModelForCausalLM, "gpt2"),))
     def test_ovmodel_stateful_load_with_compressed_weights(self, model_cls, model_type):
         model = model_cls.from_pretrained(MODEL_NAMES[model_type], export=True, load_in_8bit=True, stateful=True)
@@ -1709,6 +1839,9 @@ class OVWeightCompressionTest(unittest.TestCase):
                     "gptq": None,
                     "lora_correction": None,
                     "backup_mode": None,
+                    "advanced_parameters": nncf.AdvancedCompressionParameters(
+                        group_size_fallback_mode=nncf.GroupSizeFallbackMode.IGNORE
+                    ),
                 }
                 compress_weights_patch.assert_called_with(
                     unittest.mock.ANY,
@@ -1769,8 +1902,93 @@ class OVWeightCompressionTest(unittest.TestCase):
                     "gptq": None,
                     "lora_correction": None,
                     "backup_mode": None,
+                    "advanced_parameters": nncf.AdvancedCompressionParameters(
+                        group_size_fallback_mode=nncf.GroupSizeFallbackMode.IGNORE
+                    ),
                 }
                 compress_weights_patch.assert_called_with(unittest.mock.ANY, **compression_params)
+
+    # The hub ids the default configs of the LTX-2 models are registered under, per tiny test model
+    LTX2_HUB_MODEL_IDS = {"ltx2.3": "diffusers/LTX-2.3-Diffusers"}
+    if is_transformers_version(">=", "5.10.0"):
+        LTX2_HUB_MODEL_IDS["ltx2.5"] = "Lightricks/LTX-2.5-Diffusers"
+
+    def get_ltx2_default_config_cases(hub_model_ids=LTX2_HUB_MODEL_IDS) -> list:
+        # (model type, `quantization_config` given to `from_pretrained`, int8 config registered for the model, the
+        #  config expected to be applied)
+        cases = []
+        for model_type, hub_model_id in hub_model_ids.items():
+            # The configs registered for the model: the int4 one and the default int8 one, tuned to keep the video
+            # quality
+            int4_config = _DEFAULT_4BIT_WQ_CONFIGS[hub_model_id]
+            int8_config = _DEFAULT_8BIT_WQ_CONFIGS[hub_model_id]
+            cases.extend(
+                [
+                    # The tuned config is applied without a weight format, to the large transformer, connectors and
+                    # text encoder, and with an int8 weight format
+                    (model_type, None, int8_config, int8_config),
+                    (model_type, {"bits": 8}, int8_config, int8_config),
+                    # The int4 config is applied with an int4 weight format
+                    (model_type, {"bits": 4}, int8_config, int4_config),
+                ]
+            )
+        return cases
+
+    @parameterized.expand(
+        get_ltx2_default_config_cases() if is_diffusers_version(">=", "0.40.0") else [],
+        skip_on_empty=True,
+    )
+    def test_ovmodel_default_ltx2_config(self, model_type, quantization_config, registered_config, applied_config):
+        # Note, NNCF is not run, the `compress_weights` function only records the arguments it receives and attaches them to the model.
+        def compress_weights(model, **kwargs):
+            arguments = {
+                "mode": kwargs["mode"].value,
+                "group_size": kwargs["group_size"],
+                "ignored_patterns": sorted(kwargs["ignored_scope"].patterns),
+            }
+            model.set_rt_info(json.dumps(arguments), ["test", "compress_weights"])
+            return model
+
+        model_id = MODEL_NAMES[model_type]
+        hub_model_id = self.LTX2_HUB_MODEL_IDS[model_type]
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                unittest.mock.patch.dict(
+                    "optimum.intel.openvino.configuration._DEFAULT_4BIT_WQ_CONFIGS",
+                    {model_id: _DEFAULT_4BIT_WQ_CONFIGS[hub_model_id]},
+                )
+            )
+            stack.enter_context(
+                unittest.mock.patch.dict(
+                    "optimum.intel.openvino.configuration._DEFAULT_8BIT_WQ_CONFIGS", {model_id: registered_config}
+                )
+            )
+            # The real transformer, connectors and text encoder are above the size threshold, unlike the tiny ones
+            stack.enter_context(unittest.mock.patch("optimum.exporters.openvino.__main__._MAX_UNCOMPRESSED_SIZE", 0))
+            compress_weights_patch = stack.enter_context(
+                unittest.mock.patch("nncf.compress_weights", side_effect=compress_weights)
+            )
+            model = OVLTX2Pipeline.from_pretrained(
+                model_id, export=True, compile=False, device=OPENVINO_DEVICE, quantization_config=quantization_config
+            )
+
+        actual_arguments = {
+            ov_model_name: json.loads(ov_model.get_rt_info(["test", "compress_weights"]).value)
+            for ov_model_name, ov_model in model.ov_models.items()
+            if ov_model.has_rt_info(["test", "compress_weights"])
+        }
+        expected_configs = applied_config["quantization_configs"]
+        expected_arguments = {
+            ov_model_name: {
+                "mode": f"int{config['bits']}_{'sym' if config.get('sym') else 'asym'}",
+                "group_size": config.get("group_size"),
+                "ignored_patterns": sorted(config.get("ignored_scope", {}).get("patterns", [])),
+            }
+            for ov_model_name, config in expected_configs.items()
+        }
+        self.assertEqual(expected_arguments, actual_arguments)
+        # Each compressed submodel is compressed once
+        self.assertEqual(len(expected_configs), compress_weights_patch.call_count)
 
     @parameterized.expand([(MODEL_NAMES["gpt2"],)])
     def test_dataset_seq_len_option(self, model_id):
@@ -1960,7 +2178,7 @@ class OVPipelineQuantizationTest(unittest.TestCase):
         ),
     ]
 
-    if is_transformers_version("<", "5"):
+    if is_transformers_version("<", "4.57.6"):
         PIPELINE_QUANTIZATION_SCOPE.append(
             (
                 OVModelForVisualCausalLM,
@@ -2215,10 +2433,17 @@ class OVQuantizationConfigTest(unittest.TestCase):
                 quantization_config2=OVWeightQuantizationConfig(bits=8),
             ),
         ),
+        (
+            _MiniCPMOCRQuantizationConfig(
+                first_stage=OVWeightQuantizationConfig(bits=4, group_size=16, dataset="wikitext2", num_samples=2),
+                second_stage=OVWeightQuantizationConfig(bits=8, weight_only=True),
+            ),
+        ),
     )
 
     QUANTIZATION_CONFIG_DICTS = (
         (dict(bits=8, sym=True), OVWeightQuantizationConfig, None),
+        (dict(bits=8, sym=True, group_size=32), OVWeightQuantizationConfig, None),
         (
             dict(
                 dataset="wikitext2",
@@ -2317,9 +2542,24 @@ class OVQuantizationConfigTest(unittest.TestCase):
             _GPTOSSQuantizationConfig,
             None,
         ),
+        (
+            dict(
+                config_class="minicpm_ocr",
+                first_stage=dict(bits=4, group_size=16, dataset="wikitext2"),
+                second_stage=dict(bits=8, weight_only=True),
+            ),
+            _MiniCPMOCRQuantizationConfig,
+            None,
+        ),
+        (dict(config_class="minicpm_ocr"), _MiniCPMOCRQuantizationConfig, None),
     )
 
     QUANTIZATION_CONFIGS_WITH_KWARGS = (
+        (
+            OVWeightQuantizationConfig,
+            {"bits": 8, "sym": True, "group_size": 32},
+            {"mode": nncf.CompressWeightsMode.INT8_SYM, "group_size": 32},
+        ),
         (
             OVWeightQuantizationConfig,
             {
@@ -2327,7 +2567,10 @@ class OVQuantizationConfigTest(unittest.TestCase):
                 "some_arg": "some_value",
             },
             {
-                "advanced_parameters": nncf.AdvancedCompressionParameters(statistics_path="statistics_path"),
+                "advanced_parameters": nncf.AdvancedCompressionParameters(
+                    statistics_path="statistics_path",
+                    group_size_fallback_mode=nncf.GroupSizeFallbackMode.IGNORE,
+                ),
                 "some_arg": "some_value",
             },
         ),
@@ -2338,7 +2581,10 @@ class OVQuantizationConfigTest(unittest.TestCase):
                 "statistics_path": "statistics_path2",
             },
             {
-                "advanced_parameters": nncf.AdvancedCompressionParameters(statistics_path="statistics_path2"),
+                "advanced_parameters": nncf.AdvancedCompressionParameters(
+                    statistics_path="statistics_path2",
+                    group_size_fallback_mode=nncf.GroupSizeFallbackMode.IGNORE,
+                ),
             },
         ),
         (
@@ -2347,7 +2593,10 @@ class OVQuantizationConfigTest(unittest.TestCase):
                 "statistics_path": "statistics_path",
             },
             {
-                "advanced_parameters": nncf.AdvancedCompressionParameters(statistics_path="statistics_path"),
+                "advanced_parameters": nncf.AdvancedCompressionParameters(
+                    statistics_path="statistics_path",
+                    group_size_fallback_mode=nncf.GroupSizeFallbackMode.IGNORE,
+                ),
             },
         ),
         (
@@ -2407,6 +2656,17 @@ class OVQuantizationConfigTest(unittest.TestCase):
             loaded_ov_config = OVConfig.from_pretrained(tmp_dir, device=OPENVINO_DEVICE)
             self.compare_objects(ov_config.quantization_config, loaded_ov_config.quantization_config)
 
+    def test_config_serialization_with_scoped_configs(self):
+        quantization_config = OVWeightQuantizationConfig(
+            bits=4,
+            scoped_configs=[{"patterns": [".*self_attn.*"], "bits": 8, "sym": False, "group_size": -1}],
+        )
+        ov_config = OVConfig(quantization_config=quantization_config)
+        with TemporaryDirectory() as tmp_dir:
+            ov_config.save_pretrained(tmp_dir)
+            loaded_ov_config = OVConfig.from_pretrained(tmp_dir, device=OPENVINO_DEVICE)
+            self.compare_objects(ov_config.quantization_config, loaded_ov_config.quantization_config)
+
     @parameterized.expand(QUANTIZATION_CONFIG_DICTS)
     def test_config_from_dict(self, quantization_config: dict, config_type: type, warning_log: Union[str, None]):
         from optimum.intel.openvino.configuration import logger as configuration_logger
@@ -2424,6 +2684,12 @@ class OVQuantizationConfigTest(unittest.TestCase):
     @parameterized.expand(DEFAULT_CONFIGURATIONS)
     def test_named_default_configurations(self, config_id: str):
         custom_configuration = self.DEFAULT_CONFIGURATIONS[config_id]
+        prepared_config = _quantization_config_from_dict(custom_configuration)
+        self.compare_config_dict_to_config_object(custom_configuration, prepared_config)
+
+    @parameterized.expand(_DEFAULT_8BIT_WQ_CONFIGS)
+    def test_named_default_8bit_configurations(self, config_id: str):
+        custom_configuration = _DEFAULT_8BIT_WQ_CONFIGS[config_id]
         prepared_config = _quantization_config_from_dict(custom_configuration)
         self.compare_config_dict_to_config_object(custom_configuration, prepared_config)
 
@@ -2475,6 +2741,20 @@ class OVQuantizationConfigTest(unittest.TestCase):
             expected_kwargs = {"param1": "value1", "param2": "new_value2", "param3": "value3", dataset_key: None}
 
             mock_method.assert_called_once_with(mock_model, **expected_kwargs)
+
+    @parameterized.expand(
+        [
+            ("not_a_list", {"patterns": [".*self_attn.*"]}),
+            ("not_a_dict", [["patterns", [".*self_attn.*"]]]),
+            ("unknown_key", [{"patterns": [".*self_attn.*"], "mode": "int8_asym"}]),
+            ("invalid_bits", [{"patterns": [".*self_attn.*"], "bits": 5}]),
+            ("invalid_sym", [{"patterns": [".*self_attn.*"], "bits": 2, "sym": False}]),
+            ("invalid_group_size", [{"patterns": [".*self_attn.*"], "group_size": 0}]),
+        ]
+    )
+    def test_invalid_scoped_configs(self, _, scoped_configs):
+        with self.assertRaises(ValueError):
+            OVWeightQuantizationConfig(bits=4, scoped_configs=scoped_configs)
 
     def compare_config_dict_to_config_object(self, config_dict: dict, config_obj: OVQuantizationConfigBase):
         if "quantization_configs" in config_dict:
