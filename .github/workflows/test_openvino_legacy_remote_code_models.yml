@@ -51,7 +51,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip uv
-          uv pip install .[tests] librosa
+          uv pip install .[tests] librosa "torch<2.16"
 
       - name: Login with fork PRs CI token
         if: ${{ env.HF_TOKEN == '' }}
