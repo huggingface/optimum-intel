@@ -1203,7 +1203,6 @@ def _apply_model_size_based_quantization(
 def _apply_config_based_quantization(
     model_name_or_path: str,
     submodel_paths: List[str],
-    ov_config: "OVConfig",
     output: Union[str, Path]
 ):
     """
@@ -1212,7 +1211,7 @@ def _apply_config_based_quantization(
     """
 
     better_quality_config = (
-        _get_better_quality_config(model_name_or_path) if ov_config is None else None
+        _get_better_quality_config(model_name_or_path)
     )
 
     if better_quality_config is None:
@@ -1233,22 +1232,18 @@ def _apply_config_based_quantization(
         submodel = core.read_model(submodel_path)
 
         quantization_config = None
-        if ov_config is None:
-            if is_nncf_available():
-                quantization_config = _get_submodel_config(better_quality_config, Path(submodel_subpath))
-                if quantization_config is not None:
-                    logger.info(
-                        f"The {submodel_subpath} weights will be quantized with config {quantization_config}."
-                    )
-            else:
-                logger.warning(
-                    "The model will be converted with no weights quantization. Quantization of the weights to int8 "
-                    "requires nncf. Please install it with `pip install nncf`"
+        if is_nncf_available():
+            quantization_config = _get_submodel_config(better_quality_config, Path(submodel_subpath))
+            if quantization_config is not None:
+                logger.info(
+                    f"The {submodel_subpath} weights will be quantized with config {quantization_config}."
                 )
-                break
         else:
-            # TODO: Remove this case when the workaround for GPT-OSS is removed
-            quantization_config = ov_config.quantization_config
+            logger.warning(
+                "The model will be converted with no weights quantization. Quantization of the weights to int8 "
+                "requires nncf. Please install it with `pip install nncf`"
+            )
+            break
         if quantization_config is None:
             del submodel
             gc.collect()
@@ -1257,18 +1252,12 @@ def _apply_config_based_quantization(
         if not is_nncf_available():
             raise ImportError("Quantization of the weights requires nncf, please install it with `pip install nncf`")
 
-        from optimum.intel.openvino.configuration import _GPTOSSQuantizationConfig
         from optimum.intel.openvino.quantization import (
             _int8_embedding_table_quantization,
             _weight_only_quantization,
         )
 
-        if isinstance(quantization_config, _GPTOSSQuantizationConfig):
-            # A workaround for GPT-OSS model is required to run quantization twice, this way it is possible to
-            # selectively quantize some weights to 4 bits and some to 8 bits.
-            _weight_only_quantization(submodel, quantization_config.quantization_config1)
-            _weight_only_quantization(submodel, quantization_config.quantization_config2, verify_not_optimized=False)
-        elif "ngram_embeddings" in submodel_path.name:
+        if "ngram_embeddings" in submodel_path.name:
             # the n-gram table of qwen4 is too large for NNCF
             _int8_embedding_table_quantization(submodel)
         else:
