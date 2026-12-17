@@ -1915,8 +1915,9 @@ class OVWeightCompressionTest(unittest.TestCase):
         LTX2_HUB_MODEL_IDS["ltx2.5"] = "Lightricks/LTX-2.5-Diffusers"
 
     def get_ltx2_default_config_cases(hub_model_ids=LTX2_HUB_MODEL_IDS) -> list:
-        # (model type, `quantization_config` given to `from_pretrained`, int8 config registered for the model, the
-        #  config expected to be applied)
+        # (model type, the export arguments, int8 config registered for the model, the config expected to be applied).
+        # The export arguments are given to `from_pretrained`, except `weight_format`: with it, the model is exported
+        # as `optimum-cli export openvino --weight-format <weight_format>` does.
         cases = []
         for model_type, hub_model_id in hub_model_ids.items():
             # The configs registered for the model: the int4 one and the default int8 one, tuned to keep the video
@@ -1928,10 +1929,13 @@ class OVWeightCompressionTest(unittest.TestCase):
                     # The tuned config is applied without a weight format, to the transformer, connectors, text
                     # encoder and, for LTX-2.5, the prompt enhancer, whatever their size (the tiny test models are
                     # below the size threshold), and with an int8 weight format
-                    (model_type, None, int8_config, int8_config),
-                    (model_type, {"bits": 8}, int8_config, int8_config),
+                    (model_type, {}, int8_config, int8_config),
+                    (model_type, {"quantization_config": {"bits": 8}}, int8_config, int8_config),
                     # The int4 config is applied with an int4 weight format
-                    (model_type, {"bits": 4}, int8_config, int4_config),
+                    (model_type, {"quantization_config": {"bits": 4}}, int8_config, int4_config),
+                    # The weights stay uncompressed with `load_in_8bit=False` and with the fp16 weight format
+                    (model_type, {"load_in_8bit": False}, int8_config, None),
+                    (model_type, {"weight_format": "fp16"}, int8_config, None),
                 ]
             )
         return cases
@@ -1940,7 +1944,7 @@ class OVWeightCompressionTest(unittest.TestCase):
         get_ltx2_default_config_cases() if is_diffusers_version(">=", "0.40.0") else [],
         skip_on_empty=True,
     )
-    def test_ovmodel_default_ltx2_config(self, model_type, quantization_config, registered_config, applied_config):
+    def test_ovmodel_default_ltx2_config(self, model_type, export_kwargs, registered_config, applied_config):
         # Note, NNCF is not run, the `compress_weights` function only records the arguments it receives and attaches them to the model.
         def compress_weights(model, **kwargs):
             scoped_configs = kwargs.get("scoped_configs") or []
@@ -1977,9 +1981,24 @@ class OVWeightCompressionTest(unittest.TestCase):
             compress_weights_patch = stack.enter_context(
                 unittest.mock.patch("nncf.compress_weights", side_effect=compress_weights)
             )
-            model = OVLTX2Pipeline.from_pretrained(
-                model_id, export=True, compile=False, device=OPENVINO_DEVICE, quantization_config=quantization_config
-            )
+            export_kwargs = dict(export_kwargs)
+            weight_format = export_kwargs.pop("weight_format", None)
+            if weight_format is None:
+                model = OVLTX2Pipeline.from_pretrained(
+                    model_id, export=True, compile=False, device=OPENVINO_DEVICE, **export_kwargs
+                )
+            else:
+                # `optimum-cli export openvino --weight-format fp16/fp32` exports with an `OVConfig` that has no
+                # quantization config
+                output_dir = TemporaryDirectory()
+                self.addCleanup(output_dir.cleanup)
+                main_export(
+                    model_id,
+                    output_dir.name,
+                    task=OVLTX2Pipeline.export_feature,
+                    ov_config=OVConfig(dtype=weight_format),
+                )
+                model = OVLTX2Pipeline.from_pretrained(output_dir.name, compile=False, device=OPENVINO_DEVICE)
 
         # The prompt enhancer of LTX-2.5 holds several OpenVINO models, with a config each
         ov_models = dict(model.ov_models)
