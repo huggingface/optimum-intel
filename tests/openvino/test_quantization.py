@@ -21,6 +21,9 @@ import itertools
 import json
 import logging
 import unittest
+import tempfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 from collections import defaultdict
 from collections.abc import Iterable
 from functools import partial
@@ -2346,6 +2349,58 @@ class OVPipelineQuantizationTest(unittest.TestCase):
                                     config_value, rt_info_value, f"Mismatch in {param_name} for {ov_model_name}"
                                 )
 
+    def test_immediate_save_with_str_save_directory(self):
+        class DummyOVModel:
+            def __init__(self, ov_model):
+                self._compile_only = False
+                self._ov_model_names = ["model"]
+                self._ov_model_paths = {"model": "openvino_model.xml"}
+                self.ov_models = {"model": ov_model}
+                self.unloaded = False
+
+            def forward(self):
+                pass
+
+            def _unload_ov_model(self, model):
+                self.unloaded = True
+
+            def clear_requests(self):
+                pass
+
+            def _set_ov_config_parameters(self):
+                pass
+
+            def save_pretrained(self, save_directory, **kwargs):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model_dir = Path(tmp_dir) / "model"
+            model_dir.mkdir()
+            xml_path = model_dir / "openvino_model.xml"
+            bin_path = model_dir / "openvino_model.bin"
+
+            op = ov.opset13.parameter([1, 4], dtype=ov.Type.f32, name="input")
+            relu = ov.opset13.relu(op, name="relu")
+            ov_model = ov.Model([relu], [op], "test_model")
+            ov.save_model(ov_model, str(xml_path), compress_to_fp16=False)
+
+            dummy_model = DummyOVModel(ov_model)
+            quantizer = OVQuantizer(dummy_model)
+            ov_config = OVConfig(quantization_config=OVWeightQuantizationConfig(bits=8))
+
+            with (
+                patch("optimum.intel.openvino.quantization.isinstance", side_effect=lambda obj, cls: True if isinstance(obj, DummyOVModel) else isinstance(obj, cls)),
+                patch("optimum.intel.openvino.quantization._weight_only_quantization", return_value=ov_model),
+            ):
+                quantizer.quantize(
+                    ov_config=ov_config,
+                    save_directory=str(model_dir),
+                    immediate_save=True,
+                )
+
+            self.assertTrue(xml_path.exists())
+            self.assertTrue(bin_path.exists())
+            self.assertTrue(dummy_model.unloaded)
 
 class OVQuantizerQATest(unittest.TestCase):
     SUPPORTED_ARCHITECTURES = ("hf-internal-testing/tiny-random-BertForQuestionAnswering",)
