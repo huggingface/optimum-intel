@@ -496,7 +496,7 @@ def main_export(
                 )
             loading_kwargs["config"] = _ensure_qwen3_omni_rope_scaling(config)
 
-        if original_task == "auto" and model_type in {"phi4mm", "phi4_multimodal"}:
+        if original_task == "auto" and model_type in {"phi4mm", "phi4_multimodal", "gemma4", "gemma4_unified"}:
             task = "image-text-to-text"
         elif model_type in ("qwen3_omni_moe", "lfm3_omni"):
             task = "image-text-to-text"
@@ -937,8 +937,9 @@ def _main_quantize(
             trust_remote_code=trust_remote_code,
         )
         model_type = config.model_type
-        # phi4mm is only misrouted by task inference, so keep its redirect limited to the auto case.
-        if original_task == "auto" and model_type in ["phi4mm", "phi4_multimodal"]:
+        # phi4mm and gemma4 are only misrouted by task inference (their hub metadata does not map to a supported
+        # task), so keep their redirect limited to the auto case.
+        if original_task == "auto" and model_type in ["phi4mm", "phi4_multimodal", "gemma4", "gemma4_unified"]:
             task = "image-text-to-text"
         elif model_type in ("qwen3_omni_moe", "lfm3_omni"):
             task = "image-text-to-text"
