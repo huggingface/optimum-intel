@@ -63,6 +63,7 @@ from .utils import (
     TemporaryDirectory,
     get_export_transformers_version,
     model_has_dynamic_inputs,
+    save_ov_model,
 )
 
 
@@ -293,7 +294,7 @@ class OVBaseDecoderModel(OVModel, PushToHubMixin):
             else self._get_model_with_updated_pkv_precision(self.model.clone(), Type.f32)
         )
         dst_path = os.path.join(save_directory, self._ov_model_paths["model"])
-        openvino.save_model(model_to_save, dst_path, compress_to_fp16=False)
+        save_ov_model(model_to_save, dst_path)
 
         if self.generation_config is not None:
             try:

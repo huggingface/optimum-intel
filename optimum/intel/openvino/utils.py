@@ -28,7 +28,7 @@ from typing import Tuple, Type, Union
 import numpy as np
 import torch
 from huggingface_hub import model_info
-from openvino import Core, Model, properties
+from openvino import Core, Model, properties, save_model
 from openvino import Type as OVType
 from packaging.version import Version
 from transformers import AutoTokenizer, CLIPTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast, T5Tokenizer
@@ -365,6 +365,16 @@ def get_export_transformers_version(model, config):
     version_str = version_str or "0.0.0"
 
     return Version(version_str)
+
+
+def save_ov_model(model: Model, xml_path: Union[str, Path]):
+    # Staged and renamed into place: writing over the .bin a loaded model maps would truncate it and kill the process.
+    xml_path = Path(xml_path)
+    with OrigTemporaryDirectory(dir=xml_path.parent) as staging_dir:
+        staged_xml_path = Path(staging_dir) / xml_path.name
+        save_model(model, staged_xml_path, compress_to_fp16=False)
+        os.replace(staged_xml_path.with_suffix(".bin"), xml_path.with_suffix(".bin"))
+        os.replace(staged_xml_path, xml_path)
 
 
 def model_has_dynamic_inputs(model):
