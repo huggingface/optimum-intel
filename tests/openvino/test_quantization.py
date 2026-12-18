@@ -3023,3 +3023,26 @@ class TestDatasetParsing(unittest.TestCase):
         config = OVQuantizationConfigBase(dataset="wikitext:")
         self.assertEqual(config.dataset, "wikitext")
         self.assertEqual(config._dataset_kwargs, {})
+
+    def test_mxfp8_weight_quantization_config(self):
+        """Test OVWeightQuantizationConfig and compression mode handling for mxfp8."""
+        from optimum.intel.openvino.configuration import _get_compression_mode
+
+        config = OVWeightQuantizationConfig(bits=8, dtype="mxfp8")
+        self.assertEqual(config.dtype, "mxfp8")
+        self.assertEqual(config.bits, 8)
+        self.assertEqual(
+            _get_compression_mode(sym=False, bits=8, dtype="mxfp8"), nncf.CompressWeightsMode("mxfp8_e4m3")
+        )
+
+        with self.assertRaises(ValueError):
+            OVWeightQuantizationConfig(bits=4, dtype="mxfp8")
+
+        ov_config = OVConfig(quantization_config=config)
+        with TemporaryDirectory() as tmp_dir:
+            ov_config.save_pretrained(tmp_dir)
+            loaded_ov_config = OVConfig.from_pretrained(tmp_dir, device=OPENVINO_DEVICE)
+            self.assertEqual(
+                ov_config.quantization_config.to_dict(),
+                loaded_ov_config.quantization_config.to_dict(),
+            )
