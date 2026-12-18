@@ -126,10 +126,15 @@ def _set_runtime_options(
         # A Markov head is not a decoder; the plugins apply these options when they compile a model.
         if getattr(sub_export_config, "markov_head_model", False):
             continue
+        has_kv_cache = library_name != "diffusers" and (
+            getattr(sub_export_config, "use_past", False)
+            or any(name.startswith("past_key_values") for name in getattr(sub_export_config, "inputs", {}))
+        )
         uses_decoder_runtime_options = (
             "text-generation" in task
             or ("image-text-to-text" in task and model_name == "language_model")
             or getattr(sub_export_config, "stateful", False)
+            or has_kv_cache
         )
         if uses_decoder_runtime_options and not getattr(sub_export_config, "dflash2", False):
             sub_export_config.runtime_options["ACTIVATIONS_SCALE_FACTOR"] = "8.0"
@@ -140,11 +145,6 @@ def _set_runtime_options(
         if model_name == "vision_embeddings_model" and getattr(
             getattr(sub_export_config, "_orig_config", None), "model_type", None
         ) in {"gemma3n", "gemma4_unified"}:
-            sub_export_config.runtime_options["ACTIVATIONS_SCALE_FACTOR"] = "8.0"
-        # Qwen3-TTS decoder stacks are stateful, but that is decided per model in
-        # `_get_submodels_and_export_configs` rather than on the export config, so the check above
-        # misses them. Without the scale the code predictor logits overflow fp16 on GPU.
-        if library_name == "qwen3_tts" and model_name in ("talker_model", "code_predictor_model"):
             sub_export_config.runtime_options["ACTIVATIONS_SCALE_FACTOR"] = "8.0"
         # The Fun-ASR-Nano decoder overflows fp16 on GPU and only emits token 0 without activation
         # scaling. The GPU plugin ignores the default 8.0 written above for LLM-like (KV-cache) models,
