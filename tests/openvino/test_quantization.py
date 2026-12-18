@@ -2756,6 +2756,22 @@ class OVQuantizationConfigTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             OVWeightQuantizationConfig(bits=4, scoped_configs=scoped_configs)
 
+    @unittest.skipIf(is_nncf_version("<", "3.5.0.dev0"), "NNCF version does not support scoped configs")
+    def test_scoped_configs_with_dtype(self):
+        scoped_configs = [{"patterns": [".*lm_head.*"], "dtype": "mxfp8"}]
+        quantization_config = OVWeightQuantizationConfig(bits=8, dtype="mxfp8", scoped_configs=scoped_configs)
+        self.assertEqual(scoped_configs, [{"patterns": [".*lm_head.*"], "dtype": "mxfp8"}])
+
+        nncf_dict = quantization_config.to_nncf_dict()
+        self.assertEqual(len(nncf_dict["scoped_configs"]), 1)
+        self.assertEqual(nncf_dict["scoped_configs"][0].mode, nncf.CompressWeightsMode.MXFP8_E4M3)
+        self.assertEqual(nncf_dict["scoped_configs"][0].patterns, [".*lm_head.*"])
+
+        with self.assertRaises(ValueError):
+            OVWeightQuantizationConfig(
+                bits=8, scoped_configs=[{"patterns": [".*lm_head.*"], "dtype": "invalid_dtype"}]
+            )
+
     def compare_config_dict_to_config_object(self, config_dict: dict, config_obj: OVQuantizationConfigBase):
         if "quantization_configs" in config_dict:
             for k, v in config_dict["quantization_configs"].items():
