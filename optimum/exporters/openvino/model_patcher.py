@@ -6422,6 +6422,41 @@ class Gemma3nLMModelPatcher(Gemma3LMModelPatcher):
         )
 
 
+def _skip_16bit_cast_of_gemma4_experts(model: nn.Module):
+    """
+    Marks the 16-bit MoE experts of a Gemma4 submodel that does not run them (vision embeddings, per-layer inputs), so
+    that OpenVINO's 16-bit tracing helper does not cast their weights to f32: the experts hold most of the weights of
+    the model, and the f32 copies would be kept for all the following submodels. OpenVINO's `unpatch_model` removes the
+    mark.
+    """
+    for module in model.modules():
+        if type(module).__name__ == "Gemma4TextExperts" and module.down_proj.dtype in (torch.float16, torch.bfloat16):
+            # OpenVINO's 16-bit tracing helper skips the modules with this attribute (name hard-coded in OpenVINO)
+            setattr(module, "_openvino_module_extension_patch_orig_forward", module.forward)
+
+
+def _remove_16bit_cast_skip_of_gemma4_experts(model: nn.Module):
+    # the mark is left when OpenVINO's `unpatch_model` is not called (f32 export or failed conversion)
+    for module in model.modules():
+        if type(module).__name__ == "Gemma4TextExperts":
+            module.__dict__.pop("_openvino_module_extension_patch_orig_forward", None)
+
+
+class Gemma4PerLayerInputsModelPatcher(ModelPatcher):
+    """
+    Patcher of the Gemma4 per-layer inputs submodel, which holds the language model including the MoE experts, see
+    `_skip_16bit_cast_of_gemma4_experts`.
+    """
+
+    def __enter__(self):
+        super().__enter__()
+        _skip_16bit_cast_of_gemma4_experts(self._model)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        _remove_16bit_cast_skip_of_gemma4_experts(self._model)
+
+
 class Gemma4LMModelPatcher(Gemma3LMModelPatcher):
     def __init__(self, config, model, model_kwargs):
         super().__init__(config, model, model_kwargs)
@@ -6441,8 +6476,9 @@ class Gemma4LMModelPatcher(Gemma3LMModelPatcher):
             decoder_layer.self_attn.orig_forward = decoder_layer.self_attn.forward
             decoder_layer.self_attn.forward = types.MethodType(gemma4_text_attention_forward, decoder_layer.self_attn)
             if hasattr(decoder_layer, "experts"):
-                decoder_layer.experts._orig_forward = decoder_layer.experts.forward
-                decoder_layer.experts.forward = types.MethodType(lfm2_moe_experts_forward, decoder_layer.experts)
+                # Same experts layout as Qwen4Exp: the `torch.bmm` form is fused into MoE by OpenVINO, and 16-bit
+                # `gate_up_proj` / `down_proj` stay 16-bit instead of being copied to f32 by the 16-bit tracing helper
+                _patch_moe_experts(decoder_layer.experts)
 
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
@@ -6450,7 +6486,7 @@ class Gemma4LMModelPatcher(Gemma3LMModelPatcher):
         for decoder_layer in self._model.model.language_model.layers:
             decoder_layer.self_attn.forward = decoder_layer.self_attn.orig_forward
             if hasattr(decoder_layer, "experts") and hasattr(decoder_layer.experts, "_orig_forward"):
-                decoder_layer.experts.forward = decoder_layer.experts._orig_forward
+                _unpatch_moe_experts(decoder_layer.experts)
 
         setattr(self._model, self.orig_forward_name, self.model_orig_forward)
         setattr(self._model.model, "forward", self.model_orig_language_model_forward)
@@ -11528,11 +11564,17 @@ class Gemma4ImageEmbeddingsModelPatcher(CommonImageEmbeddingsModelPatcher):
                         module.orig_forward = module.forward
                         module.forward = types.MethodType(patched_gemma4_clippable_linear_forward, module)
 
+    def __enter__(self):
+        super().__enter__()
+        # the submodel is the whole model, including the MoE experts of the language model
+        _skip_16bit_cast_of_gemma4_experts(self._model)
+
     def __exit__(self, exc_type, exc_value, traceback):
         from transformers.models.gemma4.modeling_gemma4 import Gemma4ClippableLinear
 
         self._vision_encoder.forward = self._orig_encoder_forward
         super().__exit__(exc_type, exc_value, traceback)
+        _remove_16bit_cast_skip_of_gemma4_experts(self._model)
 
         for layer in self._vision_encoder.layers:
             for module in layer.modules():
@@ -15200,7 +15242,7 @@ def _qwen4_exp_ple_forward(
     return gated_value + conv_output, new_conv_state
 
 
-def _prepare_qwen4_exp_moe_weights(experts: nn.Module):
+def _prepare_moe_experts_weights(experts: nn.Module):
     """
     Splits `gate_up_proj` into gate / up parameters, so that the weights stay 16-bit, MoE is fused and NNCF compresses it.
     The halves replace `gate_up_proj` to not hold the weights twice.
@@ -15221,7 +15263,7 @@ def _prepare_qwen4_exp_moe_weights(experts: nn.Module):
     setattr(experts, "_openvino_module_extension_patch_orig_forward", experts.forward)
 
 
-def _rebuild_qwen4_exp_gate_up_proj(experts: nn.Module, *args):
+def _rebuild_moe_experts_gate_up_proj(experts: nn.Module, *args):
     gate_up_proj = torch.cat([experts.ov_gate_proj, experts.ov_up_proj], dim=-2)
     del experts.ov_gate_proj, experts.ov_up_proj
     experts.gate_up_proj = nn.Parameter(gate_up_proj, requires_grad=experts._ov_gate_up_proj_requires_grad)
@@ -15229,24 +15271,26 @@ def _rebuild_qwen4_exp_gate_up_proj(experts: nn.Module, *args):
     del experts._ov_gate_up_proj_requires_grad, experts._ov_gate_up_proj_hook
 
 
-def _patch_qwen4_exp_experts(experts: nn.Module):
+def _patch_moe_experts(experts: nn.Module):
     """
-    Patched Qwen4ExpTextExperts.forward:
+    Patches the forward of MoE experts that store 3D `gate_up_proj` / `down_proj` weights, used for
+    Qwen4ExpTextExperts.forward:
     https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/models/qwen4_exp/modeling_qwen4_exp.py#L1042
+    and Gemma4TextExperts.forward, which has the same layout.
     Why: the per-expert loop does not trace, the `torch.bmm` form is fused into MoE by OpenVINO.
     """
     experts._orig_forward = experts.forward
     # `gate_up_proj` is absent while split by a previous export
     if experts.down_proj.dtype in (torch.float16, torch.bfloat16):
-        _prepare_qwen4_exp_moe_weights(experts)
+        _prepare_moe_experts_weights(experts)
     experts.forward = types.MethodType(lfm2_moe_experts_forward, experts)
 
 
-def _unpatch_qwen4_exp_experts(experts: nn.Module):
+def _unpatch_moe_experts(experts: nn.Module):
     experts.forward = experts._orig_forward
     # the OpenVINO model shares the halves until it is saved: `gate_up_proj` is rebuilt on the next forward call
     if hasattr(experts, "ov_gate_proj") and not hasattr(experts, "_ov_gate_up_proj_hook"):
-        experts._ov_gate_up_proj_hook = experts.register_forward_pre_hook(_rebuild_qwen4_exp_gate_up_proj)
+        experts._ov_gate_up_proj_hook = experts.register_forward_pre_hook(_rebuild_moe_experts_gate_up_proj)
     if hasattr(experts, "_openvino_module_extension_patch_orig_forward"):
         delattr(experts, "_openvino_module_extension_patch_orig_forward")
 
@@ -15434,7 +15478,7 @@ class Qwen4ExpLanguageModelPatcher(OVDecoderModelPatcher):
                 attn.qsa_prepare, attn.sparse_attention_indexer, attn.sparse_attention = self._qsa_modules[layer_idx]
             # dense MLP has no experts
             if hasattr(decoder_layer.mlp, "experts"):
-                _patch_qwen4_exp_experts(decoder_layer.mlp.experts)
+                _patch_moe_experts(decoder_layer.mlp.experts)
 
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
@@ -15448,7 +15492,7 @@ class Qwen4ExpLanguageModelPatcher(OVDecoderModelPatcher):
                 attn = decoder_layer.self_attn
                 del attn.qsa_prepare, attn.sparse_attention_indexer, attn.sparse_attention
             if hasattr(decoder_layer.mlp, "experts"):
-                _unpatch_qwen4_exp_experts(decoder_layer.mlp.experts)
+                _unpatch_moe_experts(decoder_layer.mlp.experts)
 
 
 class Qwen4ExpNGramHash(torch.nn.Module):
@@ -15675,7 +15719,7 @@ class Qwen4ExpMTPModelPatcher(ModelPatcher):
             )
         for decoder_layer in self._model.layers:
             if hasattr(decoder_layer.mlp, "experts"):
-                _patch_qwen4_exp_experts(decoder_layer.mlp.experts)
+                _patch_moe_experts(decoder_layer.mlp.experts)
 
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
@@ -15684,4 +15728,4 @@ class Qwen4ExpMTPModelPatcher(ModelPatcher):
             del attn.qsa_prepare, attn.sparse_attention_indexer, attn.sparse_attention
         for decoder_layer in self._model.layers:
             if hasattr(decoder_layer.mlp, "experts"):
-                _unpatch_qwen4_exp_experts(decoder_layer.mlp.experts)
+                _unpatch_moe_experts(decoder_layer.mlp.experts)
