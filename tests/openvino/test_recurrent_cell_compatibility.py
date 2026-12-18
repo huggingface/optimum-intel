@@ -27,6 +27,7 @@ from optimum.intel.utils import import_utils
 def _cell_inputs(cell):
     generator = torch.Generator().manual_seed(42)
     sequence_length = 3
+
     def randn(shape):
         return torch.randn(shape, generator=generator) * 0.2
 

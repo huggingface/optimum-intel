@@ -20,7 +20,6 @@ import numpy as np
 
 import openvino as ov
 import openvino.opset14 as ops
-
 from optimum.intel.utils.import_utils import is_openvino_version
 
 
