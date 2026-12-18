@@ -20,6 +20,7 @@ import inspect
 import itertools
 import json
 import logging
+import re
 import unittest
 from collections import defaultdict
 from collections.abc import Iterable
@@ -1909,13 +1910,14 @@ class OVWeightCompressionTest(unittest.TestCase):
                 compress_weights_patch.assert_called_with(unittest.mock.ANY, **compression_params)
 
     # The hub ids the default configs of the LTX-2 models are registered under, per tiny test model
-    LTX2_HUB_MODEL_IDS = {"ltx2.3": "diffusers/LTX-2.3-Diffusers"}
+    LTX2_HUB_MODEL_IDS = {"ltx2": "Lightricks/LTX-2", "ltx2.3": "diffusers/LTX-2.3-Diffusers"}
     if is_transformers_version(">=", "5.10.0"):
         LTX2_HUB_MODEL_IDS["ltx2.5"] = "Lightricks/LTX-2.5-Diffusers"
 
     def get_ltx2_default_config_cases(hub_model_ids=LTX2_HUB_MODEL_IDS) -> list:
-        # (model type, `quantization_config` given to `from_pretrained`, int8 config registered for the model, the
-        #  config expected to be applied)
+        # (model type, the export arguments, int8 config registered for the model, the config expected to be applied).
+        # The export arguments are given to `from_pretrained`, except `weight_format`: with it, the model is exported
+        # as `optimum-cli export openvino --weight-format <weight_format>` does.
         cases = []
         for model_type, hub_model_id in hub_model_ids.items():
             # The configs registered for the model: the int4 one and the default int8 one, tuned to keep the video
@@ -1924,12 +1926,16 @@ class OVWeightCompressionTest(unittest.TestCase):
             int8_config = _DEFAULT_8BIT_WQ_CONFIGS[hub_model_id]
             cases.extend(
                 [
-                    # The tuned config is applied without a weight format, to the large transformer, connectors and
-                    # text encoder, and with an int8 weight format
-                    (model_type, None, int8_config, int8_config),
-                    (model_type, {"bits": 8}, int8_config, int8_config),
+                    # The tuned config is applied without a weight format, to the transformer, connectors, text
+                    # encoder and, for LTX-2.5, the prompt enhancer, whatever their size (the tiny test models are
+                    # below the size threshold), and with an int8 weight format
+                    (model_type, {}, int8_config, int8_config),
+                    (model_type, {"quantization_config": {"bits": 8}}, int8_config, int8_config),
                     # The int4 config is applied with an int4 weight format
-                    (model_type, {"bits": 4}, int8_config, int4_config),
+                    (model_type, {"quantization_config": {"bits": 4}}, int8_config, int4_config),
+                    # The weights stay uncompressed with `load_in_8bit=False` and with the fp16 weight format
+                    (model_type, {"load_in_8bit": False}, int8_config, None),
+                    (model_type, {"weight_format": "fp16"}, int8_config, None),
                 ]
             )
         return cases
@@ -1938,13 +1944,22 @@ class OVWeightCompressionTest(unittest.TestCase):
         get_ltx2_default_config_cases() if is_diffusers_version(">=", "0.40.0") else [],
         skip_on_empty=True,
     )
-    def test_ovmodel_default_ltx2_config(self, model_type, quantization_config, registered_config, applied_config):
+    def test_ovmodel_default_ltx2_config(self, model_type, export_kwargs, registered_config, applied_config):
         # Note, NNCF is not run, the `compress_weights` function only records the arguments it receives and attaches them to the model.
         def compress_weights(model, **kwargs):
+            scoped_configs = kwargs.get("scoped_configs") or []
+            # NNCF rejects an ignored or scoped pattern that matches no layer, e.g. one of a layer that only some
+            # LTX-2 versions have
+            node_names = [op.get_friendly_name() for op in model.get_ops()]
+            patterns = [*kwargs["ignored_scope"].patterns, *(p for config in scoped_configs for p in config.patterns)]
             arguments = {
                 "mode": kwargs["mode"].value,
                 "group_size": kwargs["group_size"],
                 "ignored_patterns": sorted(kwargs["ignored_scope"].patterns),
+                "scoped_configs": [
+                    [config.mode.value, config.group_size, sorted(config.patterns)] for config in scoped_configs
+                ],
+                "unmatched_patterns": [p for p in patterns if not any(re.search(p, name) for name in node_names)],
             }
             model.set_rt_info(json.dumps(arguments), ["test", "compress_weights"])
             return model
@@ -1963,26 +1978,59 @@ class OVWeightCompressionTest(unittest.TestCase):
                     "optimum.intel.openvino.configuration._DEFAULT_8BIT_WQ_CONFIGS", {model_id: registered_config}
                 )
             )
-            # The real transformer, connectors and text encoder are above the size threshold, unlike the tiny ones
-            stack.enter_context(unittest.mock.patch("optimum.exporters.openvino.__main__._MAX_UNCOMPRESSED_SIZE", 0))
             compress_weights_patch = stack.enter_context(
                 unittest.mock.patch("nncf.compress_weights", side_effect=compress_weights)
             )
-            model = OVLTX2Pipeline.from_pretrained(
-                model_id, export=True, compile=False, device=OPENVINO_DEVICE, quantization_config=quantization_config
-            )
+            export_kwargs = dict(export_kwargs)
+            weight_format = export_kwargs.pop("weight_format", None)
+            if weight_format is None:
+                model = OVLTX2Pipeline.from_pretrained(
+                    model_id, export=True, compile=False, device=OPENVINO_DEVICE, **export_kwargs
+                )
+            else:
+                # `optimum-cli export openvino --weight-format fp16/fp32` exports with an `OVConfig` that has no
+                # quantization config
+                output_dir = TemporaryDirectory()
+                self.addCleanup(output_dir.cleanup)
+                main_export(
+                    model_id,
+                    output_dir.name,
+                    task=OVLTX2Pipeline.export_feature,
+                    ov_config=OVConfig(dtype=weight_format),
+                )
+                model = OVLTX2Pipeline.from_pretrained(output_dir.name, compile=False, device=OPENVINO_DEVICE)
 
+        # The prompt enhancer of LTX-2.5 holds several OpenVINO models, with a config each
+        ov_models = dict(model.ov_models)
+        if model_type == "ltx2.5":
+            self.assertIsNotNone(model.prompt_enhancer)
+            ov_models.update({f"prompt_enhancer/{name}": m for name, m in model.prompt_enhancer.ov_models.items()})
         actual_arguments = {
             ov_model_name: json.loads(ov_model.get_rt_info(["test", "compress_weights"]).value)
-            for ov_model_name, ov_model in model.ov_models.items()
+            for ov_model_name, ov_model in ov_models.items()
             if ov_model.has_rt_info(["test", "compress_weights"])
         }
-        expected_configs = applied_config["quantization_configs"]
+
+        def get_mode(config):
+            return f"int{config.get('bits', 8)}_{'sym' if config.get('sym') else 'asym'}"
+
+        applied_configs = {} if applied_config is None else applied_config["quantization_configs"]
+        expected_configs = {}
+        for ov_model_name, config in applied_configs.items():
+            if "quantization_configs" in config:
+                expected_configs.update({f"{ov_model_name}/{k}": v for k, v in config["quantization_configs"].items()})
+            else:
+                expected_configs[ov_model_name] = config
         expected_arguments = {
             ov_model_name: {
-                "mode": f"int{config['bits']}_{'sym' if config.get('sym') else 'asym'}",
+                "mode": get_mode(config),
                 "group_size": config.get("group_size"),
                 "ignored_patterns": sorted(config.get("ignored_scope", {}).get("patterns", [])),
+                "scoped_configs": [
+                    [get_mode(scoped_config), scoped_config.get("group_size"), sorted(scoped_config["patterns"])]
+                    for scoped_config in config.get("scoped_configs", [])
+                ],
+                "unmatched_patterns": [],
             }
             for ov_model_name, config in expected_configs.items()
         }
