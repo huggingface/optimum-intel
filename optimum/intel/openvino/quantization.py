@@ -1478,6 +1478,9 @@ class OVQuantizer(OptimumQuantizer):
         immediate_save: bool = False,
         **kwargs,
     ):
+        if save_directory is not None:
+            save_directory = Path(save_directory)
+
         quantization_config = ov_config.quantization_config
         dataset_was_built_from_config = False
         if calibration_dataset is None and quantization_config.dataset is not None:
