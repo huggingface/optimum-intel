@@ -125,6 +125,7 @@ class ExportModelTest(unittest.TestCase):
         "kokoro": OVModelForTextToSpeechSeq2Seq,
         "qwen3_tts": OVModelForTextToSpeechSeq2Seq,
         "cohere2": OVModelForCausalLM,
+        "olmo3": OVModelForCausalLM,
         "granitemoehybrid": OVModelForCausalLM,
         "nemotron_h": OVModelForCausalLM,
         "smollm3": OVModelForCausalLM,
@@ -232,7 +233,7 @@ class ExportModelTest(unittest.TestCase):
         if model_type in REMOTE_CODE_MODELS:
             loading_kwargs["trust_remote_code"] = True
 
-        if model_type in ("muse_glimmer", "minicpm5_moe"):
+        if model_type in ("muse_glimmer", "minicpm5_moe", "olmo3"):
             # the tiny checkpoint is stored in bfloat16, force fp32 so tracing does not mix dtypes
             loading_kwargs["dtype"] = torch.float32
 

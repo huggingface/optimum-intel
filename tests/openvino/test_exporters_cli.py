@@ -149,6 +149,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         ("zero-shot-image-classification", "clip"),
         ("text-to-audio", "kokoro"),
         ("text-generation-with-past", "cohere2"),
+        ("text-generation-with-past", "olmo3"),
         ("text-generation", "lfm2"),
         ("text-generation-with-past", "lfm2"),
         ("text-generation-with-past", "granitemoehybrid"),

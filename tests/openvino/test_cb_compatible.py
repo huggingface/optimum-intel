@@ -18,6 +18,7 @@ from pathlib import Path
 
 import openvino as ov
 from openvino._offline_transformations import paged_attention_transformation
+from openvino.passes import ConstantFolding, Manager
 from parameterized import parameterized
 from transformers import AutoConfig
 from utils_tests import MODEL_NAMES, OPENVINO_DEVICE, REMOTE_CODE_MODELS, get_supported_model_for_library
@@ -112,6 +113,13 @@ ARCH_TO_CB_COMPATIBLE_SUBMODELS = {
         "paged_causal_conv1d": True,
         "sliding_window": True,
     },
+    # dense decoder with interleaved sliding window / full attention layers: SDPA -> PagedAttention extracts the
+    # sliding window of each layer from its attention mask
+    "olmo3": {
+        "task": "text-generation-with-past",
+        "submodels": ("model",),
+        "sliding_window": True,
+    },
 }
 
 # Architectures exported through an out-of-tree library are not part of the transformers set, so
@@ -183,6 +191,11 @@ class OVContinuousBatchingCompatibilityTest(unittest.TestCase):
         # PagedAttention input 10 is the sliding window: 0 for full attention layers, the window size otherwise
         attention_layer_types = [layer_type for layer_type in config.layer_types if layer_type != "conv"]
         expected = [config.sliding_window if t == "sliding_attention" else 0 for t in attention_layer_types]
+        # the window may be extracted as a constant expression (e.g. Multiply(Convert(-window), -1) for masks built by
+        # transformers), which the plugins fold at compile time: fold it here as well before reading the value
+        manager = Manager()
+        manager.register_pass(ConstantFolding())
+        manager.run_passes(model)
         windows = []
         for op in model.get_ordered_ops():
             if op.get_type_name() == "PagedAttentionExtension":

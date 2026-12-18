@@ -143,6 +143,7 @@ HUB_MODEL_NAMES = {
     "llava_next_video": "optimum-intel-internal-testing/tiny-random-llava-next-video",
     "m2m_100": "optimum-intel-internal-testing/tiny-random-m2m_100",
     "olmo2": "optimum-intel-internal-testing/tiny-random-olmo2",
+    "olmo3": "trl-internal-testing/tiny-Olmo3ForCausalLM",
     "opt": "optimum-intel-internal-testing/tiny-random-OPTModel",
     "opt125m": "optimum-intel-internal-testing/opt-125m",
     "opt_gptq": "optimum-intel-internal-testing/opt-125m-gptq-4bit",
@@ -374,6 +375,7 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
     "gpt2": {"model": 44},
     "granitemoehybrid": {"model": 70 if is_transformers_version(">=", "5.13") else 118},
     "nemotron_h": {"model": 46},
+    "olmo3": {"model": 32},
     "wav2vec2": {"model": 34},
     "distilbert": {"model": 66},
     "t5": {
@@ -933,6 +935,7 @@ ARCH_TO_MODEL_CLASS = {
     "gemma3": "OVModelForVisualCausalLM",
     "olmo": "OVModelForCausalLM",
     "olmo2": "OVModelForCausalLM",
+    "olmo3": "OVModelForCausalLM",
     "opt125m": "OVModelForCausalLM",
     "phimoe": "OVModelForCausalLM",
     # Vision-Language / Multimodal models

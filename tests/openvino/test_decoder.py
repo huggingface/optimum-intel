@@ -131,7 +131,7 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
 
     # config loading failing coming from type mismatch coming from transformers v5.4
     if is_transformers_version("!=", "5.4"):
-        SUPPORTED_ARCHITECTURES += ("mbart", "olmo", "cohere2", "phimoe", "olmo2")
+        SUPPORTED_ARCHITECTURES += ("mbart", "olmo", "cohere2", "phimoe", "olmo2", "olmo3")
 
     SUPPORTED_SSM_ARCHITECTURES = (
         "granitemoehybrid",
@@ -193,6 +193,7 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         "mpt": 5,
         "nemotron": 2,
         "olmo2": 2,
+        "olmo3": 2,
         "opt": 5,
         "pegasus": 2,
         "qwen": 2,
@@ -424,6 +425,7 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
             "exaone4",
             "phimoe",
             "minicpm5_moe",
+            "olmo3",
         ]:
             transformers_model.to(torch.float32)
 
@@ -800,7 +802,10 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         set_seed(SEED)
         with mock_torch_cuda_is_available("awq" in model_arch or "gptq" in model_arch):
             transformers_model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
-        if model_arch in ["arctic", "gemma3_text", "phimoe", "llama", "minicpm5_moe"] or "mxfp4" in model_arch:
+        if (
+            model_arch in ["arctic", "gemma3_text", "phimoe", "llama", "minicpm5_moe", "olmo3"]
+            or "mxfp4" in model_arch
+        ):
             transformers_model.to(torch.float32)
 
         # fixed in https://github.com/huggingface/transformers/pull/43445, still needed for v5.0
@@ -842,7 +847,7 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
             additional_inputs["use_model_defaults"] = False
 
         for gen_config in gen_configs:
-            if gen_config.do_sample and model_arch in ["baichuan2-13b", "olmo", "zamba2"]:
+            if gen_config.do_sample and model_arch in ["baichuan2-13b", "olmo", "olmo3", "zamba2"]:
                 continue
             if gen_config.num_beams > 1 and model_arch in ["mixtral_awq"]:
                 continue
