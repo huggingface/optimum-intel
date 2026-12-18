@@ -1800,6 +1800,10 @@ def _weight_only_quantization(
         # Graceful handling of unnecessary statistics_path
         wc_kwargs["advanced_parameters"] = dataclasses.replace(advanced_parameters, statistics_path=None)
 
+    mode = wc_kwargs.get("mode")
+    if mode is None or mode == nncf.CompressWeightsMode.INT4_ASYM:
+        wc_kwargs["mode"] = nncf.CompressWeightsMode.INT4_SYM
+
     compressed_model = nncf.compress_weights(
         model,
         dataset=dataset,
