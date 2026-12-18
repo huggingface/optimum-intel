@@ -55,7 +55,10 @@ from transformers.models.speecht5.modeling_speecht5 import SpeechT5EncoderWithSp
 from transformers.processing_utils import Unpack
 from transformers.utils import ModelOutput
 
-from optimum.exporters.openvino._ov_ops import convert_recurrent_attention_cell, convert_recurrent_selective_ssm_cell
+from optimum.exporters.openvino._ov_ops import (
+    convert_recurrent_attention_cell,
+    convert_recurrent_selective_ssm_cell,
+)
 from optimum.exporters.openvino.base import OpenVINOConfig
 from optimum.exporters.openvino.dflash_utils import (
     DFLASH_ARCHITECTURES,
@@ -9282,7 +9285,13 @@ def granite_moe_hybrid_mamba_mixer_forward(
     recurrent_state = recurrent_state.float()
 
     # A (H,), dt (B,T,H), B (B,T,G,N), x (B,T,H,P), C (B,T,G,N), state (B,H,P,N)
-    y, new_recurrent_state = self.selective_ssm_recurrent_cell(A, dt, B, x, C, recurrent_state)
+    output_cell = self.selective_ssm_recurrent_cell(A, dt, B, x, C, recurrent_state)
+    if is_openvino_version(">=", "2027.0.0"):
+        y, new_recurrent_state = output_cell
+    else:
+        num_elems = batch_size * seq_len * self.num_heads * self.head_dim
+        y = output_cell[:num_elems].reshape(batch_size, seq_len, self.num_heads, self.head_dim)
+        new_recurrent_state = output_cell[num_elems:].reshape(recurrent_state.shape)
 
     # D skip connection (independent of the recurrent state)
     y = y + x * self.D.view(1, 1, -1, 1)
@@ -10870,7 +10879,7 @@ def patched_recurrent_gated_delta_rule(
         else initial_state.to(value)
     )
 
-    core_attn_out, last_recurrent_state = self.recurrent_attention_cell(
+    output_cell = self.recurrent_attention_cell(
         query,  # (B, H, T, D1)
         key,  # (B, H, T, D1)
         value,  # (B, H, T, D2)
@@ -10878,6 +10887,13 @@ def patched_recurrent_gated_delta_rule(
         beta,  # (B, H, T)
         last_recurrent_state,  # (B, H, D1, D2)
     )
+
+    if is_openvino_version(">=", "2027.0.0"):
+        core_attn_out, last_recurrent_state = output_cell
+    else:
+        num_elems = value.numel()
+        core_attn_out = output_cell[:num_elems].reshape(value.shape)
+        last_recurrent_state = output_cell[num_elems:].reshape(last_recurrent_state.shape)
 
     if not output_final_state:
         last_recurrent_state = None
@@ -11061,7 +11077,9 @@ class RecurrentAttentionCell(torch.nn.Module):
             last_recurrent_state = last_recurrent_state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
             core_attn_out[:, :, i] = (last_recurrent_state * q_t.unsqueeze(-1)).sum(dim=-2)
 
-        return core_attn_out, last_recurrent_state
+        if is_openvino_version(">=", "2027.0.0"):
+            return core_attn_out, last_recurrent_state
+        return torch.cat([core_attn_out.flatten(), last_recurrent_state.flatten()], dim=0)
 
 
 class Qwen3NextModelPatcher(OVDecoderModelPatcher):
@@ -11297,7 +11315,9 @@ class SelectiveSSMRecurrentCell(torch.nn.Module):
             last_state = last_state * dA[:, i, :, None, None] + dBx_t
             core_out[:, i] = (last_state * C[:, i].unsqueeze(-2)).sum(dim=-1)
 
-        return core_out, last_state
+        if is_openvino_version(">=", "2027.0.0"):
+            return core_out, last_state
+        return torch.cat([core_out.flatten(), last_state.flatten()], dim=0)
 
 
 # OpenVINO has a bug due to which Clamp(-inf, inf) doesn't work correctly: CVS-185473.
