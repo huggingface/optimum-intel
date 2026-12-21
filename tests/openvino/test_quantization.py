@@ -1333,6 +1333,14 @@ class OVWeightCompressionTest(unittest.TestCase):
                     "audio_vae_decoder": {},
                     "vocoder": {},
                     "duration_head": {},
+                    # The OpenVINO models of the prompt enhancer, compressed with its entry in the config
+                    "prompt_enhancer": {
+                        "lm_model": {"int8": 20},
+                        "text_embeddings_model": {"int8": 2},
+                        "text_embeddings_per_layer_model": {"int8": 2},
+                        "vision_embeddings_model": {"int8": 2},
+                        "audio_embeddings_model": {"int8": 8, "int4": 6},
+                    },
                 },
             )
         )
@@ -1672,6 +1680,14 @@ class OVWeightCompressionTest(unittest.TestCase):
             clear=False,
         ):
             model = model_cls.from_pretrained(MODEL_NAMES[model_type], export=True, quantization_config={"bits": bits})
+            # The prompt enhancer of LTX-2.5 is not a component of the pipeline but a model with OpenVINO models of
+            # its own, expected under the "prompt_enhancer" key
+            expected_num_weight_nodes_per_model = dict(expected_num_weight_nodes_per_model)
+            prompt_enhancer = getattr(model, "prompt_enhancer", None)
+            if prompt_enhancer is not None:
+                check_compression_state_per_model(
+                    self, prompt_enhancer.ov_models, expected_num_weight_nodes_per_model.pop("prompt_enhancer")
+                )
             check_compression_state_per_model(self, model.ov_models, expected_num_weight_nodes_per_model)
 
             # Check that dynamic quantization group size is correctly set in the runtime info
