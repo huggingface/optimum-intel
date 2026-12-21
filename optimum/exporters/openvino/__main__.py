@@ -791,7 +791,7 @@ def main_export(
         preprocessors = load_preprocessors(
             model_name_or_path, subfolder=subfolder, trust_remote_code=trust_remote_code, model_type=model_type
         )
-        if architecture in DFLASH_ARCHITECTURES:
+        if architecture in DFLASH_ARCHITECTURES or model_type == "gemma4_assistant":
             # These drafts always run with the target model's tokenizer. Most are published without one, and
             # transformers 5 then builds a placeholder tokenizer from the config.
             preprocessors = [p for p in preprocessors if not isinstance(p, PreTrainedTokenizerBase)]
@@ -969,6 +969,8 @@ def _main_quantize(
             ):
                 # a VLM with a sequence classification head is exported as VLM parts
                 model_cls_name = "OVModelForVisualSequenceClassification"
+            elif library_name == "transformers" and model_type == "gemma4_assistant":
+                model_cls_name = "OVAssistantForCausalLM"
             model_cls = getattr(__import__("optimum.intel", fromlist=[model_cls_name]), model_cls_name)
         except (AttributeError, ImportError, KeyError) as e:
             raise RuntimeError(f"Wasn't able to locate OpenVINO class for task {original_task} ({task}).") from e
