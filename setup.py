@@ -27,12 +27,12 @@ except Exception as error:
     assert False, "Error: Could not open '%s' due %s\n" % (filepath, error)
 
 INSTALL_REQUIRE = [
-    "torch>=2.1",
+    "torch>=2.1,<2.16",
     "optimum~=2.3.0",
     "transformers>=4.51,<5.16",
     "setuptools",
     "huggingface-hub>=0.23.2,<2.0",
-    "nncf>=3.3.0",
+    "nncf>=3.5.0",
     "openvino>=2026.0",
     "openvino-tokenizers>=2026.0",
     "requests>=2.33,<3.0",

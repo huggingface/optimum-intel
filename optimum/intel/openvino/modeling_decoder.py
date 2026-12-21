@@ -106,6 +106,13 @@ TEXT_GENERATION_EXAMPLE = r"""
 """
 
 
+def _pop_generation_cache(past_key_values, kwargs):
+    # transformers>=5.24 keeps the cache under `cache` in `generate` (huggingface/transformers#50585): without it the
+    # stateful model is reset and the whole sequence is recomputed at every step
+    cache = kwargs.pop("cache", None)
+    return past_key_values if past_key_values is not None else cache
+
+
 # inheritage from PushToHubMixin added as workaround for transformers>=4.52.0 and nncf<=2.16.0 compatibility
 # during dataset preparatioon nncf checks isinstance(model, PreTrainedModel.__bases__)
 # in transformers 4.52.0 PreTrainedModel does not include GenerationMixin and this check failed for OVModelForCausalLM
@@ -637,6 +644,7 @@ class OVModelForCausalLM(OVBaseDecoderModel, GenerationMixin):
 
     # Adapted from transformers.models.llama.modeling_llama.LlamaForCausalLM.prepare_inputs_for_generation
     def prepare_inputs_for_generation(self, input_ids, past_key_values=None, **kwargs):
+        past_key_values = _pop_generation_cache(past_key_values, kwargs)
         # if model is used as a decoder in encoder-decoder model, the decoder attention mask is created on the fly
         attention_mask = kwargs.get("attention_mask", None)
         use_cache = kwargs.get("use_cache", None)
@@ -973,6 +981,7 @@ class OVPhi3ForCausalLM(OVModelForCausalLM):
     ):
         # Overwritten -- this model may need to switch between short and long rope, invalidating the cache in the
         # process
+        past_key_values = _pop_generation_cache(past_key_values, kwargs)
 
         # When the first time input length reached long and short factor switching point, enforce re-compute cache
         # The downside is slower inference at this single token position, however, this is better than wrong results
@@ -1002,6 +1011,7 @@ class OVPhi3ForCausalLM(OVModelForCausalLM):
 class OVBloomForCausalLM(OVModelForCausalLM):
     # Adapted from transformers.models.bloom.modeling_bloom.BloomForCausalLM.prepare_inputs_for_generation
     def prepare_inputs_for_generation(self, input_ids, past_key_values=None, **kwargs):
+        past_key_values = _pop_generation_cache(past_key_values, kwargs)
         # only last token for input_ids if past is not None
         if past_key_values and not self.stateful:
             # the cache may be in the stardard format (e.g. in contrastive search), convert to bloom's format if needed
