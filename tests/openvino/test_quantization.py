@@ -1267,15 +1267,18 @@ class OVWeightCompressionTest(unittest.TestCase):
                 "text_encoder": {},
             },
         ),
+        # The layers of the tiny LTX-2 models mostly have 32 input channels: those configured with group size 128 stay
+        # uncompressed, as NNCF skips a layer whose input channels the group size does not divide. Only the layers
+        # with group size 32 or per-channel, and the few with 128 input channels, are compressed.
         (
             OVLTX2Pipeline,
             "ltx2.3",
             8,
             _DEFAULT_8BIT_WQ_CONFIGS["diffusers/LTX-2.3-Diffusers"],
             {
-                "transformer": {"int8": 34},
+                "transformer": {"int8": 8},
                 "text_encoder": {"int8": 30},
-                "connectors": {"int8": 14},
+                "connectors": {"int8": 4},
                 "vae_decoder": {},
                 "audio_vae_decoder": {},
                 "vocoder": {},
@@ -1316,15 +1319,16 @@ class OVWeightCompressionTest(unittest.TestCase):
 
     if is_transformers_version(">=", "5.10.0") and is_diffusers_version(">=", "0.40.0"):
         DEFAULT_COMPRESSION_CONFIGURATIONS.append(
+            # As for LTX-2.3 above, the layers with group size 128 stay uncompressed, here the whole text encoder
             (
                 OVLTX2Pipeline,
                 "ltx2.5",
                 8,
                 _DEFAULT_8BIT_WQ_CONFIGS["Lightricks/LTX-2.5-Diffusers"],
                 {
-                    "transformer": {"int8": 68},
-                    "text_encoder": {"int8": 28},
-                    "connectors": {"int8": 14},
+                    "transformer": {"int8": 16},
+                    "text_encoder": {},
+                    "connectors": {"int8": 4},
                     "vae_decoder": {},
                     "audio_vae_decoder": {},
                     "vocoder": {},
