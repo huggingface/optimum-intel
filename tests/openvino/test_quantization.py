@@ -91,6 +91,7 @@ from optimum.intel.openvino.utils import TemporaryDirectory
 from copy import deepcopy
 
 from optimum.intel.openvino.quantization import InferRequestWrapper, OVCalibrationDatasetBuilder
+from optimum.exporters.openvino import main_export
 from optimum.intel.utils.import_utils import (
     is_diffusers_version,
     is_nncf_version,
