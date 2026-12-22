@@ -48,6 +48,7 @@ from optimum.intel.openvino.utils import (
     _print_compiled_model_properties,
     classproperty,
     model_has_dynamic_inputs,
+    save_ov_model,
 )
 from optimum.intel.utils.import_utils import is_huggingface_hub_version, is_nncf_available, is_transformers_version
 from optimum.intel.utils.modeling_utils import _find_files_matching_pattern
@@ -473,7 +474,7 @@ class OVBaseModel(OptimizedModel, OVModelHostMixin):
             )
         for name, model in self.ov_models.items():
             dst_path = os.path.join(save_directory, self._ov_model_paths[name])
-            openvino.save_model(model, dst_path, compress_to_fp16=False)
+            save_ov_model(model, dst_path)
 
         generation_config = getattr(self, "generation_config", None)
         if generation_config is not None:
