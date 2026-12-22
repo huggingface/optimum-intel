@@ -17,6 +17,7 @@ import json
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import openvino as ov
 import torch
@@ -466,6 +467,74 @@ class ExportModelTest(unittest.TestCase):
                 self.assertEqual(
                     ov_model.model.get_rt_info()["optimum"]["transformers_version"], _transformers_version
                 )
+
+    @unittest.skipUnless(is_transformers_version(">=", "5.5"), "gemma4 requires transformers >= 5.5")
+    def test_export_gemma4_moe_16bit_experts(self):
+        # OpenVINO's 16-bit tracing helper copies the parameters of modules other than nn.Linear / nn.Embedding to
+        # f32. The fused Gemma4 MoE expert weights are most of the model, so they have to stay 16-bit during export.
+        from openvino.frontend.pytorch import patch_model
+        from transformers import AutoModelForImageTextToText
+
+        model = AutoModelForImageTextToText.from_pretrained(MODEL_NAMES["gemma4_moe"], dtype=torch.bfloat16)
+        experts = [layer.experts for layer in model.model.language_model.layers if hasattr(layer, "experts")]
+        self.assertTrue(experts)
+        ref_weights = [(module.gate_up_proj.clone(), module.down_proj.clone()) for module in experts]
+
+        make_16bit_traceable = getattr(patch_model, "__make_16bit_traceable")
+        expert_dtypes = set()
+
+        def make_16bit_traceable_and_record_dtypes(module):
+            make_16bit_traceable(module)
+            expert_dtypes.update(param.dtype for expert in experts for param in expert.parameters())
+
+        with patch.object(patch_model, "__make_16bit_traceable", make_16bit_traceable_and_record_dtypes):
+            with TemporaryDirectory() as tmpdirname:
+                export_from_model(
+                    model=model, output=Path(tmpdirname), task="image-text-to-text", patch_16bit_model=True
+                )
+        self.assertEqual(expert_dtypes, {torch.bfloat16})
+
+        # the original weights are restored after the export (`gate_up_proj` on the next forward call)
+        for module, (gate_up_proj, down_proj) in zip(experts, ref_weights):
+            # the mark that makes OpenVINO's 16-bit helper skip the module is removed
+            self.assertNotIn("_openvino_module_extension_patch_orig_forward", module.__dict__)
+            hidden_states = torch.randn(2, gate_up_proj.shape[-1], dtype=torch.bfloat16)
+            module(hidden_states, torch.zeros(2, 1, dtype=torch.long), torch.ones(2, 1, dtype=torch.bfloat16))
+            self.assertFalse(hasattr(module, "ov_gate_proj"))
+            self.assertTrue(torch.equal(module.gate_up_proj, gate_up_proj))
+            self.assertTrue(torch.equal(module.down_proj, down_proj))
+
+    @unittest.skipUnless(is_transformers_version(">=", "5.5"), "gemma4 requires transformers >= 5.5")
+    def test_export_gemma4_moe_16bit_outputs(self):
+        # The tiny model is stored in f32, so the other tests only cover the f32 experts path
+        from transformers import AutoModelForImageTextToText
+
+        model_id = MODEL_NAMES["gemma4_moe"]
+        model = AutoModelForImageTextToText.from_pretrained(model_id, dtype=torch.bfloat16)
+        inputs = AutoTokenizer.from_pretrained(model_id)(["This is a sample input"], return_tensors="pt")
+
+        with TemporaryDirectory() as tmpdirname:
+            export_from_model(model=model, output=Path(tmpdirname), task="image-text-to-text", patch_16bit_model=True)
+            ov_model = OVModelForVisualCausalLM.from_pretrained(
+                tmpdirname, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+            )
+            lm_constant_types = {
+                op.get_element_type()
+                for op in ov_model.language_model.model.get_ops()
+                if op.get_type_name() == "Constant"
+            }
+            self.assertIn(ov.Type.bf16, lm_constant_types)
+            ov_logits = ov_model(**inputs).logits
+            del ov_model
+
+        # reference: the same bf16 weights in f32, from a model the export did not modify
+        ref_model = AutoModelForImageTextToText.from_pretrained(model_id, dtype=torch.bfloat16).float()
+        with torch.no_grad():
+            ref_logits = ref_model(**inputs).logits
+        self.assertTrue(
+            torch.allclose(ov_logits, ref_logits, atol=1e-4),
+            f"Max abs diff {torch.abs(ov_logits - ref_logits).max()}",
+        )
 
     @parameterized.expand(["text-to-audio", "automatic-speech-recognition"])
     @unittest.skipUnless(is_transformers_version(">=", "5.0"), "qwen3_omni_moe requires transformers >= 5.0")

@@ -170,6 +170,7 @@ from optimum.exporters.openvino.model_patcher import (
     Gemma4AssistantModelPatcher,
     Gemma4ImageEmbeddingsModelPatcher,
     Gemma4LMModelPatcher,
+    Gemma4PerLayerInputsModelPatcher,
     Gemma4UnifiedImageEmbeddingsModelPatcher,
     Gemma4UnifiedLMModelPatcher,
     GptJModelPatcher,
@@ -6176,10 +6177,12 @@ class Gemma4OpenVINOConfig(Gemma3OpenVINOConfig):
             class TextEmbeddingsModule(torch.nn.Module):
                 def __init__(self, model):
                     super().__init__()
-                    self.model = model
+                    # only the embeddings, not the whole model: OpenVINO's 16-bit tracing helper casts the 16-bit
+                    # weights of all modules other than nn.Linear / nn.Embedding (MoE experts included) to f32
+                    self.embed_tokens = model.get_input_embeddings()
 
                 def forward(self, input_ids: torch.Tensor):
-                    inputs_embeds = self.model.get_input_embeddings()(input_ids)
+                    inputs_embeds = self.embed_tokens(input_ids)
                     return inputs_embeds
 
             text_embedding = TextEmbeddingsModule(model)
@@ -6191,7 +6194,7 @@ class Gemma4OpenVINOConfig(Gemma3OpenVINOConfig):
     def patch_model_for_export(self, model, model_kwargs=None):
         model_kwargs = model_kwargs or {}
         if self._behavior == Gemma4ConfigBehavior.TEXT_EMBEDDINGS_PER_LAYER:
-            return ModelPatcher(self, model, model_kwargs)
+            return Gemma4PerLayerInputsModelPatcher(self, model, model_kwargs)
         if self._behavior == VLMConfigBehavior.VISION_EMBEDDINGS:
             return Gemma4ImageEmbeddingsModelPatcher(self, model, model_kwargs)
         return super().patch_model_for_export(model, model_kwargs)
