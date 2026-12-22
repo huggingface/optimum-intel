@@ -61,7 +61,7 @@ from optimum.exporters.openvino import main_export
 from optimum.exporters.openvino.stateful import ensure_stateful_is_available, model_has_input_output_name
 from optimum.exporters.openvino.utils import save_config
 from optimum.intel.openvino.configuration import OVConfig, OVQuantizationConfigBase, OVWeightQuantizationConfig
-from optimum.intel.openvino.modeling_base import OVBaseModel, OVModelPart
+from optimum.intel.openvino.modeling_base import OVBaseModel, OVModelPart, _fall_back_from_npu
 from optimum.intel.openvino.modeling_decoder import (
     CausalLMOutputWithPast,
     OVModelForCausalLM,
@@ -165,7 +165,14 @@ class OVModelWithEmbedForCausalLM(OVModelForCausalLM):
     def compile(self):
         if self.request is None:
             logger.info(f"Compiling the Language model to {self._device} ...")
-            super().compile()
+            ov_config = self.ov_config
+            if self._device.startswith("NPU"):
+                # The language model has dynamic shapes; the NPU plugin's NPUW LLM pipeline handles them
+                self.ov_config = {"NPU_USE_NPUW": "YES", "NPUW_LLM": "YES", **ov_config}
+            try:
+                super().compile()
+            finally:
+                self.ov_config = ov_config
         self._compile_text_emb()
 
     def _compile_text_emb(self):
@@ -174,9 +181,11 @@ class OVModelWithEmbedForCausalLM(OVModelForCausalLM):
             if self._compile_only:
                 self.text_emb_request = self.text_emb_model
             else:
-                logger.info(f"Compiling the Text embeddings model to {self._device} ...")
+                device, ov_config = _fall_back_from_npu(
+                    self.text_emb_model, self._device, self.ov_config, "Text embeddings model"
+                )
                 self.text_emb_request = self._compile_model(
-                    self.text_emb_model, self._device, self.ov_config, self.model_save_dir
+                    self.text_emb_model, device, ov_config, self.model_save_dir
                 )
 
     def clear_requests(self):
@@ -946,6 +955,8 @@ class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, OVGemma4MTPTarg
     export_feature = "image-text-to-text"
     additional_parts = []
     auto_model_class = AutoModelForImageTextToText
+    # With device="NPU" only the language model runs on the NPU, the other components fall back to CPU
+    _npu_falls_back_to_cpu = True
 
     @classproperty
     def _all_ov_model_paths(cls) -> Dict[str, str]:
