@@ -22,6 +22,9 @@ import json
 import logging
 import re
 import unittest
+import tempfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 from collections import defaultdict
 from collections.abc import Iterable
 from functools import partial
@@ -1562,7 +1565,9 @@ class OVWeightCompressionTest(unittest.TestCase):
 
     @parameterized.expand(
         SUPPORTED_ARCHITECTURES_WITH_AUTO_COMPRESSION,
-        name_func=lambda testcase_func, param_num, params: f"{testcase_func.__name__}_{parameterized.to_safe_name(params.args[1])}",
+        name_func=lambda testcase_func,
+        param_num,
+        params: f"{testcase_func.__name__}_{parameterized.to_safe_name(params.args[1])}",
     )
     def test_ovmodel_load_with_compressed_weights(self, model_cls, model_type, trust_remote_code):
         model = model_cls.from_pretrained(
@@ -1670,7 +1675,9 @@ class OVWeightCompressionTest(unittest.TestCase):
         # The first parameter is a model class, which would otherwise leave the index as the only
         # name; the model type is added so the cases can be selected by it. The index stays, since
         # a model type can appear more than once and a repeated name would replace the earlier case.
-        name_func=lambda testcase_func, param_num, params: f"{testcase_func.__name__}_{param_num}_{parameterized.to_safe_name(params.args[1])}",
+        name_func=lambda testcase_func,
+        param_num,
+        params: f"{testcase_func.__name__}_{param_num}_{parameterized.to_safe_name(params.args[1])}",
     )
     def test_ovmodel_default_compression(
         self, model_cls, model_type, bits, default_config, expected_num_weight_nodes_per_model
@@ -1814,7 +1821,9 @@ class OVWeightCompressionTest(unittest.TestCase):
 
     @parameterized.expand(
         SUPPORTED_ARCHITECTURES_WITH_AUTO_COMPRESSION,
-        name_func=lambda testcase_func, param_num, params: f"{testcase_func.__name__}_{parameterized.to_safe_name(params.args[1])}",
+        name_func=lambda testcase_func,
+        param_num,
+        params: f"{testcase_func.__name__}_{parameterized.to_safe_name(params.args[1])}",
     )
     def test_ovmodel_load_with_uncompressed_weights(self, model_cls, model_type, trust_remote_code):
         model = model_cls.from_pretrained(
@@ -2082,7 +2091,9 @@ class OVWeightCompressionTest(unittest.TestCase):
         if is_transformers_version(">=", "5.5.0")
         else [],
         skip_on_empty=True,
-        name_func=lambda testcase_func, param_num, params: f"{testcase_func.__name__}_{parameterized.to_safe_name(params.args[0])}",
+        name_func=lambda testcase_func,
+        param_num,
+        params: f"{testcase_func.__name__}_{parameterized.to_safe_name(params.args[0])}",
     )
     def test_build_dataset(self, model_arch):
         model_id = MODEL_NAMES[model_arch]
@@ -2382,6 +2393,62 @@ class OVPipelineQuantizationTest(unittest.TestCase):
                                 self.assertEqual(
                                     config_value, rt_info_value, f"Mismatch in {param_name} for {ov_model_name}"
                                 )
+
+    def test_immediate_save_with_str_save_directory(self):
+        class DummyOVModel:
+            def __init__(self, ov_model):
+                self._compile_only = False
+                self._ov_model_names = ["model"]
+                self._ov_model_paths = {"model": "openvino_model.xml"}
+                self.ov_models = {"model": ov_model}
+                self.unloaded = False
+
+            def forward(self):
+                pass
+
+            def _unload_ov_model(self, model):
+                self.unloaded = True
+
+            def clear_requests(self):
+                pass
+
+            def _set_ov_config_parameters(self):
+                pass
+
+            def save_pretrained(self, save_directory, **kwargs):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            model_dir = Path(tmp_dir) / "model"
+            model_dir.mkdir()
+            xml_path = model_dir / "openvino_model.xml"
+            bin_path = model_dir / "openvino_model.bin"
+
+            op = ov.opset13.parameter([1, 4], dtype=ov.Type.f32, name="input")
+            relu = ov.opset13.relu(op, name="relu")
+            ov_model = ov.Model([relu], [op], "test_model")
+            ov.save_model(ov_model, str(xml_path), compress_to_fp16=False)
+
+            dummy_model = DummyOVModel(ov_model)
+            quantizer = OVQuantizer(dummy_model)
+            ov_config = OVConfig(quantization_config=OVWeightQuantizationConfig(bits=8))
+
+            with (
+                patch(
+                    "optimum.intel.openvino.quantization.isinstance",
+                    side_effect=lambda obj, cls: True if isinstance(obj, DummyOVModel) else isinstance(obj, cls),
+                ),
+                patch("optimum.intel.openvino.quantization._weight_only_quantization", return_value=ov_model),
+            ):
+                quantizer.quantize(
+                    ov_config=ov_config,
+                    save_directory=str(model_dir),
+                    immediate_save=True,
+                )
+
+            self.assertTrue(xml_path.exists())
+            self.assertTrue(bin_path.exists())
+            self.assertTrue(dummy_model.unloaded)
 
 
 class OVQuantizerQATest(unittest.TestCase):
