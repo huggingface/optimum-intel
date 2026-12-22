@@ -730,20 +730,31 @@ class OVModelForCausalLM(OVBaseDecoderModel, GenerationMixin):
         return logits, past_key_values
 
     def _deduplicate_inputs(self, model_inputs: Dict):
-        input_ids = model_inputs["input_ids"]
+        # Identical token IDs can have different padding or explicit positions. Compare whole rows
+        # as bytes to avoid building a NumPy structured dtype with one field per token.
+        key_inputs = [
+            model_inputs[name] for name in ("input_ids", "attention_mask", "position_ids") if name in model_inputs
+        ]
+        row_indices = {}
+        indices = []
+        reverse_indices = np.empty(len(model_inputs["input_ids"]), dtype=np.intp)
+        for i in range(len(reverse_indices)):
+            key = tuple(array[i].tobytes() for array in key_inputs)
+            if key not in row_indices:
+                row_indices[key] = len(indices)
+                indices.append(i)
+            reverse_indices[i] = row_indices[key]
+
         upd_model_inputs = {}
-        unique_input_ids, indicies, reverse_indicies = np.unique(
-            input_ids, axis=0, return_index=True, return_inverse=True
-        )
         export_transformers_version = get_export_transformers_version(self.model, self.config)
         for input_name, input_tensor in model_inputs.items():
-            if input_name not in ["input_ids", "beam_idx"]:
+            if input_name != "beam_idx":
                 if input_name not in self.key_value_input_names:
-                    upd_model_inputs[input_name] = input_tensor[indicies]
+                    upd_model_inputs[input_name] = input_tensor[indices]
                 else:
                     shape = input_tensor.shape if isinstance(input_tensor, Tensor) else list(input_tensor.shape)
                     dtype = input_tensor.element_type if isinstance(input_tensor, Tensor) else Type(input_tensor.dtype)
-                    upd_batch_size = indicies.shape[0]
+                    upd_batch_size = len(indices)
                     if self.config.model_type == "bloom" and compare_versions(
                         export_transformers_version, "<", "4.44"
                     ):
@@ -756,16 +767,15 @@ class OVModelForCausalLM(OVBaseDecoderModel, GenerationMixin):
                         )
                     ] = upd_batch_size
                     upd_model_inputs[input_name] = Tensor(dtype, shape)
-        upd_model_inputs["input_ids"] = unique_input_ids
         if "beam_idx" in model_inputs:
             beam_range = (
-                unique_input_ids.shape[0] * self.config.num_attention_heads
+                len(indices) * self.config.num_attention_heads
                 if (self.config.model_type == "bloom" and compare_versions(export_transformers_version, "<", "4.44"))
-                else unique_input_ids.shape[0]
+                else len(indices)
             )
             beam_idx = np.arange(beam_range, dtype=int)
             upd_model_inputs["beam_idx"] = beam_idx
-        return upd_model_inputs, reverse_indicies
+        return upd_model_inputs, reverse_indices
 
     @torch.no_grad()
     def generate(

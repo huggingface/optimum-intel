@@ -13,6 +13,7 @@ from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
     GenerationConfig,
+    GPT2Config,
     PretrainedConfig,
     pipeline,
     set_seed,
@@ -705,6 +706,32 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         self.assertTrue(torch.allclose(outs_step2.logits, outs_without_attn_mask_step2.logits))
         del model_with_cache
         gc.collect()
+
+    def test_beam_search_distinct_contexts(self):
+        # Make the predicted token depend on both the mask and the position, independently.
+        ops = ov.opset13
+        ids = ops.parameter([-1, -1], ov.Type.i64, name="input_ids")
+        mask = ops.parameter([-1, -1], ov.Type.i64, name="attention_mask")
+        positions = ops.parameter([-1, -1], ov.Type.i64, name="position_ids")
+        token = ops.add(ops.add(ids, positions), ops.reduce_sum(mask, 1, keep_dims=True))
+        logits = ops.one_hot(token, 16, ops.constant(1.0, ov.Type.f32), ops.constant(0.0, ov.Type.f32), -1)
+        logits.output(0).get_tensor().set_names({"logits"})
+        model = OVModelForCausalLM(
+            ov.Model([logits], [ids, mask, positions]),
+            config=GPT2Config(vocab_size=16, bos_token_id=1, pad_token_id=0, eos_token_id=15, use_cache=False),
+            use_cache=False,
+        )
+
+        output = model.generate(
+            input_ids=torch.tensor([[0, 3, 4]] * 3),
+            attention_mask=torch.tensor([[1, 1, 1], [0, 1, 1], [1, 1, 1]]),
+            position_ids=torch.tensor([[0, 1, 2], [0, 1, 2], [1, 2, 3]]),
+            num_beams=2,
+            max_new_tokens=1,
+        )
+        self.assertEqual(output[:, -1].tolist(), [9, 8, 10])
+        # Two beams per prompt should still share one prefill.
+        self.assertEqual(model.request.get_tensor("input_ids").shape[0], 3)
 
     @parameterized.expand(SUPPORTED_ARCHITECTURES)
     @pytest.mark.run_slow
