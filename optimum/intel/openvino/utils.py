@@ -373,6 +373,8 @@ def save_ov_model(model: Model, xml_path: Union[str, Path]):
     with OrigTemporaryDirectory(dir=xml_path.parent) as staging_dir:
         staged_xml_path = Path(staging_dir) / xml_path.name
         save_model(model, staged_xml_path, compress_to_fp16=False)
+        # Windows cannot replace a mapped file, but can delete it.
+        xml_path.with_suffix(".bin").unlink(missing_ok=True)
         os.replace(staged_xml_path.with_suffix(".bin"), xml_path.with_suffix(".bin"))
         os.replace(staged_xml_path, xml_path)
 
