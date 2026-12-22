@@ -113,18 +113,16 @@ def check_transformers_version_compatibility(config: Union["OpenVINOConfig", typ
     )
 
 
-def is_auto_compression_disabled(model: Any) -> bool:
+def does_need_tuned_compression(model: Any) -> bool:
     """
-    Whether `model` is excluded from the automatic, size-based int8 weight compression that
-    `main_export` applies when no weight format is requested and nncf is installed.
+    Whether `model` needs more nuanced configs for the default auto-compression,
+    as the size-based int8 auto-compression costs too much accuracy.
+    Checked in `main_export`: without a weight format, such a model is compressed with the config
+    registered for it in `_DEFAULT_8BIT_WQ_CONFIGS`, whatever the size of its submodels, and
+    keeps its original precision if it has no registered config.
 
-    LTX-2 is the only such family so far: its transformer and text encoder are both far above
-    `_MAX_UNCOMPRESSED_SIZE`, so they would always be compressed, and int8 weights cost too much
-    video quality for a silent default (measured on LTX-2.0: wwb similarity 0.80 for int8 against the
-    fp32 reference). Compression is still applied when asked for explicitly via `--weight-format` /
-    `--quant-mode`, and to the submodels that have an entry in the int8 config registered for the
-    model in `_DEFAULT_8BIT_WQ_CONFIGS` (e.g. LTX-2.3, LTX-2.5), which is tuned to keep the quality,
-    if the installed NNCF version supports it.
+    LTX-2/LTX-2.3/LTX-2.5 are the only such models so far: their transformer and text encoder are
+    both far above `_MAX_UNCOMPRESSED_SIZE`, but default int8 weights cost too much video quality.
 
     Every LTX-2 pipeline this exporter registers (see `_DIFFUSERS_TASKS_TO_MODEL_MAPPINGS` in
     `model_configs.py`) is listed explicitly: `LTX2ImageToVideoPipeline` and `LTX2ConditionPipeline`
