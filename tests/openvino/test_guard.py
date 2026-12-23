@@ -332,6 +332,25 @@ class OVGenerativeGuardTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._load(guard_spec=_spec("Qwen3Guard-Gen"), categories={"S1": "Violent Crimes."})
 
+    def test_plain_string_template_is_supported(self):
+        # Llama Guard 3 8B shares the 1B output format but reads message contents as plain strings.
+        model = OVModelForCausalLM.from_pretrained(
+            MODEL_NAMES["generative_guard"], export=True, device=OPENVINO_DEVICE
+        )
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_NAMES["generative_guard"])
+        tokenizer.chat_template = (
+            "{% for message in messages %}{{ message['role'] + ': ' + message['content'].strip() + '\\n' }}"
+            '{% endfor %}{{ "' + _spec("Llama Guard").template_marker + '" }}'
+        )
+        guard = OVGuard.from_model(model, tokenizer)
+        self.assertFalse(guard.backend.spec.content_as_parts)
+        self.assertIsNotNone(guard.moderate_prompt("hello").verdicts[0].text)
+        # The template ignores the taxonomy variable, which would silently drop custom categories.
+        with self.assertRaises(ValueError):
+            OVGuard.from_model(model, tokenizer, categories={"S1": "Violent Crimes."})
+        del guard, model
+        gc.collect()
+
     def test_token_ids_are_not_supported(self):
         guard = self._load()
         with self.assertRaises(NotImplementedError):

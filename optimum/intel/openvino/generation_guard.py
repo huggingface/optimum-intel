@@ -555,13 +555,34 @@ class OVGenerativeGuard(OVGuardBackend):
             )
         self.spec = spec
         self.chat_template_kwargs = dict(chat_template_kwargs or {})
+
+        # Llama Guard 3 1B takes content parts, while Llama Guard 3 8B shares its output format but takes plain strings.
+        probe = "ov_guard_probe"
+        probe_conversation = [{"role": USER_ROLE, "content": probe}]
+
+        def renders_content(content_as_parts: bool) -> bool:
+            try:
+                return probe in self._render(probe_conversation, content_as_parts)
+            except Exception:
+                return False
+
+        if not renders_content(spec.content_as_parts) and renders_content(not spec.content_as_parts):
+            self.spec = replace(spec, content_as_parts=not spec.content_as_parts)
+
         if categories is not None:
             if spec.categories_template_key is None:
                 raise ValueError(
                     f"The chat template of {spec.name} hardcodes its taxonomy and cannot be given custom "
                     "`categories`."
                 )
+            default_taxonomy = self._render(probe_conversation, self.spec.content_as_parts)
             self.chat_template_kwargs[spec.categories_template_key] = categories
+            # Some templates of a family ignore the taxonomy variable, which would silently drop the custom categories.
+            if self._render(probe_conversation, self.spec.content_as_parts) == default_taxonomy:
+                raise ValueError(
+                    f"The chat template of this {spec.name} model hardcodes its taxonomy and cannot be given custom "
+                    "`categories`."
+                )
 
     @property
     def labels(self) -> Tuple[str, ...]:
@@ -582,7 +603,7 @@ class OVGenerativeGuard(OVGuardBackend):
     def _moderate_conversation(self, conversation, scope, blocking_labels, batch_index):
         tokenizer = self._require_tokenizer()
         inputs = tokenizer.apply_chat_template(
-            self._as_template_messages(conversation),
+            self._as_template_messages(conversation, self.spec.content_as_parts),
             add_generation_prompt=True,
             return_dict=True,
             return_tensors="pt",
@@ -610,8 +631,16 @@ class OVGenerativeGuard(OVGuardBackend):
             text=text,
         )
 
-    def _as_template_messages(self, conversation: Conversation) -> List[Dict[str, Any]]:
-        if not self.spec.content_as_parts:
+    def _render(self, conversation: Conversation, content_as_parts: bool) -> str:
+        return self.tokenizer.apply_chat_template(
+            self._as_template_messages(conversation, content_as_parts),
+            add_generation_prompt=True,
+            tokenize=False,
+            **self.chat_template_kwargs,
+        )
+
+    def _as_template_messages(self, conversation: Conversation, content_as_parts: bool) -> List[Dict[str, Any]]:
+        if not content_as_parts:
             return list(conversation)
         return [
             {**message, "content": [{"type": "text", "text": message["content"]}]}
