@@ -46,6 +46,7 @@ from utils_tests import (
 from optimum.exporters.openvino.__main__ import main_export
 from optimum.exporters.openvino.utils import COMPLEX_CHAT_TEMPLATES
 from optimum.intel import (  # noqa
+    OVAssistantForCausalLM,
     OVFlux2KleinPipeline,
     OVFluxFillPipeline,
     OVFluxPipeline,
@@ -160,6 +161,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         ("text-generation-with-past", "qwen3_eagle3"),
         ("text-generation-with-past", "qwen3_dflash"),
         ("text-generation-with-past", "muse_glimmer_assistant"),
+        ("text-generation", "gemma4_assistant"),
         ("text-generation-with-past", "qwen3_deepspec_dflash"),
         ("text-generation-with-past", "qwen3_dflash2"),
         ("text-generation-with-past", "qwen4_dflash2"),
@@ -270,6 +272,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         "smollm3": 2,
         "ouro": 2,
         "qwen3_vl_eagle3": 0,
+        "gemma4_assistant": 0,
         "qwen3_vl_embedding": 2,
         "muse_glimmer": 2,
         "minicpmv4_6": 2,
@@ -1059,6 +1062,9 @@ class OVCLIExportTestCase(unittest.TestCase):
         # so it must be loaded with OVModelForCausalLM rather than OVModelForVisualCausalLM.
         if model_type == "qwen3_vl_eagle3":
             model_cls_name = "OVModelForCausalLM"
+        # the Gemma4 assistant is a stateless draft model, not a causal LM with a KV cache
+        elif model_type == "gemma4_assistant":
+            model_cls_name = "OVAssistantForCausalLM"
         elif task.replace("-with-past", "") in _HEAD_TO_AUTOMODELS:
             model_cls_name = _HEAD_TO_AUTOMODELS[task.replace("-with-past", "")]
         else:
@@ -1167,7 +1173,11 @@ class OVCLIExportTestCase(unittest.TestCase):
             if number_of_tokenizers == 1:
                 self.assertTrue("Detokenizer is not supported, convert tokenizer only." in output, output)
 
-            if task.startswith("text-generation") and compare_versions("openvino-tokenizers", ">=", "2024.3.0.0"):
+            if (
+                number_of_tokenizers
+                and task.startswith("text-generation")
+                and compare_versions("openvino-tokenizers", ">=", "2024.3.0.0")
+            ):
                 self.assertIn("Set tokenizer padding side to left", output)
 
     def test_t5_tokenizer_is_converted_to_fast_if_needed(self):

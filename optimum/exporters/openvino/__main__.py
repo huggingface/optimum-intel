@@ -57,7 +57,7 @@ from .utils import (
     check_transformers_version_compatibility,
     clear_class_registry,
     deduce_diffusers_dtype,
-    is_auto_compression_disabled,
+    does_need_tuned_compression,
     keep_mixed_precision_parameters,
     load_preprocessors,
     patch_qwenvl_configs,
@@ -795,7 +795,7 @@ def main_export(
         preprocessors = load_preprocessors(
             model_name_or_path, subfolder=subfolder, trust_remote_code=trust_remote_code, model_type=model_type
         )
-        if architecture in DFLASH_ARCHITECTURES:
+        if architecture in DFLASH_ARCHITECTURES or model_type == "gemma4_assistant":
             # These drafts always run with the target model's tokenizer. Most are published without one, and
             # transformers 5 then builds a placeholder tokenizer from the config.
             preprocessors = [p for p in preprocessors if not isinstance(p, PreTrainedTokenizerBase)]
@@ -819,9 +819,9 @@ def main_export(
         if convert_tokenizer:
             maybe_convert_tokenizers(library_name, output, model, preprocessors, task=task)
 
-        # Evaluated before `del model`: the size-based quantization below is skipped for some model
-        # types, and by the time it runs the object is gone.
-        skip_auto_compression = is_auto_compression_disabled(model)
+        # Evaluated before `del model`: the config-based quantization below is used for some model
+        # types instead of size-based quantization. By the time it runs the object is gone.
+        needs_tuned_compression = does_need_tuned_compression(model)
 
         clear_class_registry()
         del model
@@ -830,12 +830,10 @@ def main_export(
         # TODO: Remove GPT-OSS workaround when possible
         quantization_config = None if ov_config is None else ov_config.quantization_config
         if not quantization_config or isinstance(quantization_config, _GPTOSSQuantizationConfig):
-            better_quality_config = (
-                _get_better_quality_config(model_name_or_path, skip_auto_compression) if ov_config is None else None
-            )
-            _apply_model_size_based_quantization(
-                submodel_paths, ov_config, output, skip_auto_compression, better_quality_config
-            )
+            if needs_tuned_compression:
+                _apply_config_based_quantization(model_name_or_path, submodel_paths, ov_config, output)
+            else:
+                _apply_model_size_based_quantization(submodel_paths, ov_config, output)
     finally:
         # Unpatch modules after quantized model export
         if do_quant_patching:
@@ -973,6 +971,8 @@ def _main_quantize(
             ):
                 # a VLM with a sequence classification head is exported as VLM parts
                 model_cls_name = "OVModelForVisualSequenceClassification"
+            elif library_name == "transformers" and model_type == "gemma4_assistant":
+                model_cls_name = "OVAssistantForCausalLM"
             model_cls = getattr(__import__("optimum.intel", fromlist=[model_cls_name]), model_cls_name)
         except (AttributeError, ImportError, KeyError) as e:
             raise RuntimeError(f"Wasn't able to locate OpenVINO class for task {original_task} ({task}).") from e
@@ -1093,53 +1093,54 @@ def maybe_convert_tokenizers(library_name: str, output: Path, model=None, prepro
         logger.warning("Tokenizer won't be converted.")
 
 
-def _get_better_quality_config(model_name_or_path: str, skip_auto_compression: bool) -> Optional[Dict[str, Any]]:
+def _get_better_quality_config(model_name_or_path: str) -> Optional[Dict[str, Any]]:
     """
-    Returns the config to compress the large submodels with when no weight format is given, instead of the generic
-    int8_asym one, which costs too much quality for the models excluded from the automatic int8 compression (LTX-2).
-    Only such models can have it: it is the int8 config registered for the model in `_DEFAULT_8BIT_WQ_CONFIGS`, which
-    is tuned to keep the quality.
+    Returns the config registered for the model in `_DEFAULT_8BIT_WQ_CONFIGS`, or `None`. Without a weight format, it
+    compresses the models for which `does_need_tuned_compression` holds instead of the size-based int8_asym one,
+    which costs them too much quality.
     """
-    if not skip_auto_compression:
-        return None
 
     from optimum.intel.openvino.configuration import _DEFAULT_8BIT_WQ_CONFIGS, _find_model_config
 
     return _find_model_config(model_name_or_path, _DEFAULT_8BIT_WQ_CONFIGS)
 
 
+def _get_submodel_config(pipeline_config: Dict[str, Any], submodel_subpath: Path) -> Optional[Dict[str, Any]]:
+    """
+    Returns the entry of a pipeline config for the OpenVINO model at `submodel_subpath`, relative to the pipeline
+    directory, or `None` if it has none. A component of a diffusers pipeline is matched by its directory name. A
+    directory with several OpenVINO models, e.g. the prompt enhancer of LTX-2.5, has a config per model instead, keyed
+    by the model name in `OVModelForVisualCausalLM`: `lm_model` for `openvino_language_model.xml` and `<name>` for
+    `openvino_<name>.xml`.
+    """
+    from optimum.intel.openvino.utils import OV_LANGUAGE_MODEL_NAME
+
+    config = pipeline_config.get("quantization_configs", {}).get(submodel_subpath.parent.name)
+    if config is None or "quantization_configs" not in config:
+        return config
+    for ov_model_name, ov_model_config in config["quantization_configs"].items():
+        file_name = OV_LANGUAGE_MODEL_NAME if ov_model_name == "lm_model" else f"openvino_{ov_model_name}.xml"
+        if submodel_subpath.name == file_name:
+            return ov_model_config
+    return config.get("default_config")
+
+
 def _apply_model_size_based_quantization(
     submodel_paths: List[str],
     ov_config: "OVConfig",
     output: Union[str, Path],
-    skip_auto_compression: bool = False,
-    better_quality_config: Optional[Dict[str, Any]] = None,
 ):
     """
     Apply weight-only quantization to int8_asym to submodels larger than 1B parameters.
-
-    Models for which `is_auto_compression_disabled` holds are left uncompressed: they are large
-    enough to always cross the threshold, but lose too much quality at int8 for that to be a silent
-    default. If such a model has an int8 config registered in `_DEFAULT_8BIT_WQ_CONFIGS`, given as
-    `better_quality_config`, its submodels larger than 1B parameters that have an entry in it, matched by the
-    submodel directory name, are quantized with that entry, which is tuned to keep the quality.
     An explicitly requested weight format is unaffected -- it does not reach this branch.
     """
-    if skip_auto_compression and ov_config is None and better_quality_config is None:
-        logger.info(
-            "Automatic int8 weight compression is skipped for this model. Export with "
-            "`--weight-format int8` to compress the weights anyway."
-        )
-        return
 
     # TODO: Refactor the code below in the following way:
     #   1. Create a OVPipelineQuantizationConfig based on each submodel size
     #   2. Run _main_quantize() with the created quantization config
     # TODO: Apply default int8 and ignored scope configs from configuration.py if matches
-    #       (not only for skip_auto_compressed models)
-    for submodel_path in submodel_paths:
-        submodel_name = Path(submodel_path).parent.name  # the submodel directory of a diffusers pipeline
-        submodel_path = Path(output) / submodel_path
+    for submodel_subpath in submodel_paths:
+        submodel_path = Path(output) / submodel_subpath
 
         if (not submodel_path.is_file()) or (submodel_path.stat().st_size == 0):
             raise RuntimeError(
@@ -1157,15 +1158,8 @@ def _apply_model_size_based_quantization(
                 del op
             if num_parameters >= _MAX_UNCOMPRESSED_SIZE:
                 if is_nncf_available():
-                    if better_quality_config is None:
-                        quantization_config = {"bits": 8, "sym": False}
-                        logger.info("The model weights will be quantized to int8_asym.")
-                    else:
-                        quantization_config = better_quality_config.get("quantization_configs", {}).get(submodel_name)
-                        if quantization_config is not None:
-                            logger.info(
-                                f"The {submodel_name} weights will be quantized to int8 with config {quantization_config}."
-                            )
+                    quantization_config = {"bits": 8, "sym": False}
+                    logger.info("The model weights will be quantized to int8_asym.")
                 else:
                     logger.warning(
                         "The model will be converted with no weights quantization. Quantization of the weights to int8 "
@@ -1199,6 +1193,65 @@ def _apply_model_size_based_quantization(
             _int8_embedding_table_quantization(submodel)
         else:
             _weight_only_quantization(submodel, quantization_config)
+        compressed_submodel_path = submodel_path.parent / f"{submodel_path.stem}_compressed.xml"
+        save_model(submodel, compressed_submodel_path, compress_to_fp16=False)
+        del submodel
+        gc.collect()
+
+        submodel_path.unlink()
+        submodel_path.with_suffix(".bin").unlink()
+        compressed_submodel_path.rename(submodel_path)
+        compressed_submodel_path.with_suffix(".bin").rename(submodel_path.with_suffix(".bin"))
+
+
+def _apply_config_based_quantization(
+    model_name_or_path: str, submodel_paths: List[str], ov_config: Optional["OVConfig"], output: Union[str, Path]
+):
+    """
+    Apply weight-only quantization to the submodels that have an entry in the config registered for the model in
+    `_DEFAULT_8BIT_WQ_CONFIGS`, whatever their size. The entries are tuned to keep the quality and are not all int8,
+    e.g. the audio tower of the LTX-2.5 prompt enhancer is int4. The other submodels, and all of them if the model
+    has no registered config, keep their original precision.
+
+    Only applied without a weight format, i.e. when `ov_config` is `None`. An `ov_config` without a quantization
+    config keeps the weights uncompressed: it comes from `--weight-format fp16/fp32`, from `load_in_8bit=False`, or
+    from a quantization config that `from_pretrained` applies after the export.
+    """
+    if ov_config is not None:
+        return
+
+    better_quality_config = _get_better_quality_config(model_name_or_path)
+    if better_quality_config is None:
+        logger.info(
+            "Automatic int8 weight compression is skipped for this model. Export with "
+            "`--weight-format int8` to compress the weights anyway."
+        )
+        return
+
+    if not is_nncf_available():
+        logger.warning(
+            "The model will be converted with no weights quantization. Quantization of the weights "
+            "requires nncf. Please install it with `pip install nncf`"
+        )
+        return
+
+    from optimum.intel.openvino.quantization import _weight_only_quantization
+
+    for submodel_subpath in submodel_paths:
+        submodel_path = Path(output) / submodel_subpath
+
+        if (not submodel_path.is_file()) or (submodel_path.stat().st_size == 0):
+            raise RuntimeError(
+                f"An issue happened during export : {submodel_path.name} was not converted and saved as expected."
+            )
+
+        quantization_config = _get_submodel_config(better_quality_config, Path(submodel_subpath))
+        if quantization_config is None:
+            continue
+        logger.info(f"The {submodel_subpath} weights will be quantized with config {quantization_config}.")
+
+        submodel = core.read_model(submodel_path)
+        _weight_only_quantization(submodel, quantization_config)
         compressed_submodel_path = submodel_path.parent / f"{submodel_path.stem}_compressed.xml"
         save_model(submodel, compressed_submodel_path, compress_to_fp16=False)
         del submodel
