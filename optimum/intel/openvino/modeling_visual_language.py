@@ -3019,7 +3019,10 @@ class _OVMiniCPMOForCausalLM(_OVMiniCPMVForCausalLM):
             raise ValueError("Video input is not supported")
         if audio is not None:
             raise ValueError("Audio input is not supported")
-        messages = [{"role": "user", "content": text if image is None else "(<image>./</image>)\n" + text}]
+        # MiniCPM-o 2.6 processors consume the parentheses; 4.5 matches the bare tag and would keep them as text.
+        version = getattr(config, "version", None)
+        image_tag = "<image>./</image>" if version is not None and float(version) >= 4 else "(<image>./</image>)"
+        messages = [{"role": "user", "content": text if image is None else image_tag + "\n" + text}]
         prompt = processor.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = processor([prompt], [image], return_tensors="pt")
         inputs.pop("image_sizes", None)

@@ -19,7 +19,8 @@ import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import openvino
@@ -1044,6 +1045,18 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
 
         del transformers_model, ov_model
         gc.collect()
+
+    @parameterized.expand([(2.6, "(<image>./</image>)\nDescribe"), ("4.5", "<image>./</image>\nDescribe")])
+    def test_minicpmo_image_tag_follows_model_version(self, version, expected_content):
+        processor = Mock(return_value={"input_ids": torch.tensor([[0]])})
+        processor.tokenizer.apply_chat_template.side_effect = lambda messages, **_: messages[-1]["content"]
+
+        MODEL_TYPE_TO_CLS_MAPPING["minicpmo"].preprocess_inputs(
+            "Describe", image=Image.new("RGB", (8, 8)), processor=processor, config=SimpleNamespace(version=version)
+        )
+
+        processor.assert_called_once()
+        self.assertEqual(processor.call_args.args[0], [expected_content])
 
     @parameterized.expand(
         ["llava", "llava_next", "llava_next_video", "llava_next_mistral"]
