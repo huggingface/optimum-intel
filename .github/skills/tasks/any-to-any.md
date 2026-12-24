@@ -124,7 +124,7 @@ sequences, waveform = model.generate(
     return_audio=True,
 )
 prompt_len = inputs["input_ids"].shape[1]
-text = processor.batch_decode(sequences[:, prompt_len:], skip_special_tokens=True)[0]
+text = processor.tokenizer.batch_decode(sequences[:, prompt_len:], skip_special_tokens=True)[0]
 print(text)
 
 if waveform is None:
