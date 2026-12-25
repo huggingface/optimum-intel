@@ -16,12 +16,14 @@ import json
 import logging
 import re
 from collections import Counter, defaultdict
-from typing import Any, Dict, Iterable, Sequence
+from typing import Any, Dict, Iterable, Optional, Sequence
 
 from .model_configs import LMInputEmbedsConfigHelper
 
 
 logger = logging.getLogger(__name__)
+
+MISTRAL5_NEMOCHONK_TEXT_MODEL_TYPE = "mistral5_nemochonk_text"
 
 
 def _is_rank3_hidden_output(output, hidden_size: int) -> bool:
@@ -134,6 +136,20 @@ def _lm_head_input(ops: Iterable[Any], lm_head_scope: str, hidden_size: int):
     return next(iter(candidates.values())) if len(candidates) == 1 else None
 
 
+def _attention_input_module(decoder_config) -> Optional[str]:
+    """
+    Submodule of a decoder block whose output is the hidden-width attention input that drafts read as the hidden state
+    of the preceding block, for the models where several residual streams cross the block boundary.
+    """
+    if getattr(decoder_config, "model_type", None) == MISTRAL5_NEMOCHONK_TEXT_MODEL_TYPE:
+        # the normalized mix of the hc_mult streams
+        return ".input_layernorm"
+    if getattr(decoder_config, "hc_count", 1) > 1:
+        # the mix of the hc_count streams
+        return ".attn_hyper_connection"
+    return None
+
+
 def _discover_locators_for_scope(
     ops: Iterable[Any],
     producer_counts,
@@ -141,17 +157,17 @@ def _discover_locators_for_scope(
     lm_head_module: str,
     hidden_size: int,
     scope_prefix: str,
-    hyper_connections: bool = False,
+    attention_input_module: Optional[str] = None,
 ):
     """Resolve one unambiguous producer/output locator for every decoder hidden state."""
     locators = {}
     for layer_id in range(len(decoder_modules) - 1):
-        if hyper_connections:
-            # The hc_count residual streams cross the block boundary; drafts read the hidden-width mix of them
-            # that the following block passes from its attn_hyper_connection into its attention.
+        if attention_input_module is not None:
+            # Several residual streams cross the block boundary; drafts read the hidden-width attention input that the
+            # following block computes from them.
             next_layer = scope_prefix + decoder_modules[layer_id + 1]
             outputs = [
-                _boundary_output(ops, next_layer + ".attn_hyper_connection", next_layer + attention, hidden_size)
+                _boundary_output(ops, next_layer + attention_input_module, next_layer + attention, hidden_size)
                 for attention in (".self_attn", ".linear_attn")
             ]
             outputs = [output for output in outputs if output is not None]
@@ -193,8 +209,9 @@ def discover_hidden_state_rt_info(source_model, ov_model, decoder_config) -> Dic
     Return hidden-state locator metadata without changing ``ov_model``.
 
     Non-final layers resolve to the hidden-width value crossing into the following
-    decoder block. The final layer resolves to the hidden-width value consumed by
-    the language-model head.
+    decoder block, or to the attention input of that block when several residual
+    streams cross the boundary. The final layer resolves to the hidden-width value
+    consumed by the language-model head.
     """
 
     decoder_modules = _discover_decoder_stack(source_model, decoder_config)
@@ -213,7 +230,7 @@ def discover_hidden_state_rt_info(source_model, ov_model, decoder_config) -> Dic
         lm_heads[0],
         hidden_size,
         scope_prefix,
-        hyper_connections=getattr(decoder_config, "hc_count", 1) > 1,
+        attention_input_module=_attention_input_module(decoder_config),
     )
     if locators is None:
         raise ValueError("Could not resolve unambiguous hidden-state boundaries.")
@@ -258,8 +275,16 @@ def _in_scope(name: str, scope: str) -> bool:
     return f"{scope}." in name or f"{scope}/" in name
 
 
-def discover_mtp_hidden_states_rt_info(ov_model, text_config) -> Dict[str, Any]:
-    """Locator of the MTP head input: the hyper-connection streams entering the final `hyper_connection_mixer`."""
+def discover_mtp_hidden_states_rt_info(source_model, ov_model, text_config) -> Dict[str, Any]:
+    """
+    Locator of the MTP head input: the final normalized hidden state for Mistral 5 Nano, the hyper-connection streams
+    entering the final `hyper_connection_mixer` for Qwen4.
+    """
+    if text_config.model_type == MISTRAL5_NEMOCHONK_TEXT_MODEL_TYPE:
+        layer = int(text_config.num_hidden_layers) - 1
+        locator = discover_hidden_state_rt_info(source_model, ov_model, text_config)["layers"][str(layer)]
+        return {"layer": layer, **locator, "hidden_size": int(text_config.hidden_size)}
+
     scope = "language_model.hyper_connection_mixer"
     hidden_size = int(text_config.hc_count * text_config.hidden_size)
     ops = ov_model.get_ordered_ops()
@@ -294,16 +319,22 @@ def discover_mtp_hidden_states_rt_info(ov_model, text_config) -> Dict[str, Any]:
     }
 
 
-def add_mtp_hidden_states_rt_info(ov_model, config: Any):
+def add_mtp_hidden_states_rt_info(source_model, ov_model, config: Any):
     """Adds the locator of the MTP head input to the rt_info of the language model."""
     # only the language model
     if not isinstance(config, LMInputEmbedsConfigHelper):
         return
     text_config = getattr(config, "_config", None)
-    if text_config is None or getattr(text_config, "mtp_num_hidden_layers", 0) <= 0:
+    if text_config is None:
+        return
+    # the config of Mistral 5 Nano does not tell whether the checkpoint has an MTP head
+    if (
+        text_config.model_type != MISTRAL5_NEMOCHONK_TEXT_MODEL_TYPE
+        and getattr(text_config, "mtp_num_hidden_layers", 0) <= 0
+    ):
         return
     try:
-        annotation = discover_mtp_hidden_states_rt_info(ov_model, text_config)
+        annotation = discover_mtp_hidden_states_rt_info(source_model, ov_model, text_config)
         ov_model.set_rt_info(json.dumps(annotation, separators=(",", ":")), MTP_HIDDEN_STATES_RT_INFO_KEY)
     except Exception as error:
         logger.warning("Skipping MTP hidden-state RT-info annotation: %s", error)

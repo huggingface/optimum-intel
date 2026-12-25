@@ -163,7 +163,7 @@ class DFlashExportTest(unittest.TestCase):
             model_type, AutoModelForCausalLM, "text-generation", "openvino_model.xml"
         )
 
-    @parameterized.expand(("qwen3_5", "qwen3_5_moe", "gemma4", "minicpmv4_7", "qwen4_moe"))
+    @parameterized.expand(("qwen3_5", "qwen3_5_moe", "gemma4", "minicpmv4_7", "qwen4_moe", "mistral5_nemochonk"))
     def test_export_hidden_state_locators_for_representative_multi_modal_models(self, model_type):
         if model_type in {"qwen3_5", "qwen3_5_moe"} and not (
             is_transformers_version(">=", "5.2.0") and is_transformers_version("<=", "5.2.99")
@@ -175,10 +175,66 @@ class DFlashExportTest(unittest.TestCase):
             self.skipTest("MiniCPM-V 4.7 hidden-state locator coverage requires Transformers >= 5.18.0")
         if model_type == "qwen4_moe" and not is_transformers_version(">=", "5.26.0"):
             self.skipTest("Qwen4 hidden-state locator coverage requires Transformers >= 5.26.0")
+        if model_type not in MODEL_NAMES:
+            self.skipTest(f"{model_type} is not supported by the installed Transformers version")
 
         self._export_and_assert_hidden_state_locators(
             model_type, AutoModelForImageTextToText, "image-text-to-text", "openvino_language_model.xml"
         )
+
+    def test_mistral5_nemochonk_annotated_states_match_transformers(self):
+        """The states that DFlash-2 and MTP drafts read, in a prefill and in a step with the cache."""
+        model_type = "mistral5_nemochonk"
+        if model_type not in MODEL_NAMES:
+            self.skipTest(f"{model_type} is not supported by the installed Transformers version")
+        model = AutoModelForImageTextToText.from_pretrained(MODEL_NAMES[model_type], dtype=torch.float32).eval()
+        text_config = model.config.text_config
+        last_layer = text_config.num_hidden_layers - 1
+
+        # the state of a layer is the normalized input of the next one, the last state is the input of lm_head
+        expected = {}
+
+        def record(name):
+            return lambda module, args, output: expected.__setitem__(name, output)
+
+        text_model = model.model.language_model
+        for layer_id in range(last_layer):
+            text_model.layers[layer_id + 1].input_layernorm.register_forward_hook(record(layer_id))
+        text_model.norm.register_forward_hook(record(last_layer))
+        model.lm_head.register_forward_pre_hook(lambda module, args: expected.__setitem__("mtp", args[0]))
+
+        ov_model = OVModelForVisualCausalLM.from_pretrained(
+            MODEL_NAMES[model_type], export=True, compile=False, ov_config=F32_CONFIG
+        )
+        language_model = ov_model.language_model.model
+        locators = {int(i): x for i, x in self._assert_hidden_state_rt_info_is_valid(language_model).items()}
+        self.assertEqual(set(locators), set(range(text_config.num_hidden_layers)))
+        self.assertTrue(language_model.has_rt_info(["mtp_hidden_states"]))
+        locators["mtp"] = json.loads(language_model.get_rt_info()["mtp_hidden_states"].value)
+        self.assertEqual(locators["mtp"]["layer"], last_layer)
+        self.assertEqual(locators["mtp"]["hidden_size"], text_config.hidden_size)
+
+        ops = {op.get_friendly_name(): op for op in language_model.get_ops()}
+        for name, locator in locators.items():
+            added = language_model.add_outputs([ops[locator["producer"]].output(locator["output_index"])])[0]
+            added.get_tensor().add_names({f"state.{name}"})
+        ov_model.compile()
+
+        # longer than the top-k of the attention indexer
+        length = 3 * text_config.index_topk
+        input_ids = torch.randint(40, text_config.vocab_size, (1, length + 1), generator=torch.manual_seed(0))
+        cache, past_key_values = None, None
+        for name, start, end in (("prefill", 0, length), ("cached step", length, length + 1)):
+            inputs = {"input_ids": input_ids[:, start:end], "attention_mask": torch.ones(1, end, dtype=torch.int64)}
+            with torch.no_grad():
+                cache = model(**inputs, cache=cache, use_cache=True).cache
+            past_key_values = ov_model(**inputs, past_key_values=past_key_values).past_key_values
+            self.assertEqual(set(expected), set(locators))
+            for state, reference in expected.items():
+                with self.subTest(step=name, state=state):
+                    value = torch.from_numpy(ov_model.language_model.request.get_tensor(f"state.{state}").data)
+                    self.assertEqual(value.shape, (1, end - start, text_config.hidden_size))
+                    torch.testing.assert_close(value, reference, atol=1e-3, rtol=0)
 
     def test_export_muse_glimmer_assistant_draft_contract(self):
         if not is_transformers_version(">=", "5.15.0"):
@@ -665,6 +721,10 @@ class DFlash2ExportTest(unittest.TestCase):
         zero_softcap_config.dflash_config["final_logit_softcapping"] = 0.0
         self.assertEqual(parse_and_validate_dflash_config(zero_softcap_config).values["final_logit_softcapping"], 0.0)
 
+        unset_options_config = deepcopy(config)
+        unset_options_config.dflash_config.update(tap_mode=None, no_rope_layers=[])
+        self.assertEqual(parse_and_validate_dflash_config(unset_options_config).version, 2)
+
         v1_config = deepcopy(config)
         v1_config.architectures = ["DFlashDraftModel"]
         self.assertEqual(parse_and_validate_dflash_config(v1_config).version, 1)
@@ -681,6 +741,8 @@ class DFlash2ExportTest(unittest.TestCase):
             ("mask_token_id", {}, {"mask_token_id": 151936}, "mask_token_id"),
             ("flat_conflict", {"selector_rank": 9}, {}, "conflicting nested and flat"),
             ("model_type", {"model_type": "muse_glimmer"}, {}, "only Qwen3"),
+            ("tap_mode", {}, {"tap_mode": "block_readout"}, "does not support.*tap_mode='block_readout'"),
+            ("no_rope_layers", {"no_rope_layers": [1]}, {}, r"does not support.*no_rope_layers=\[1\]"),
             ("architectures", {"architectures": ["Qwen3ForCausalLM", "DFlash2DraftModel"]}, {}, "architectures"),
         )
     )

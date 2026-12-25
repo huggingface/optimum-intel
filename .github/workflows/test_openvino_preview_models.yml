@@ -118,4 +118,4 @@ jobs:
           uv pip install "transformers>=5.28" && python -c "import transformers.models.mistral5_nemochonk" || uv pip install "transformers @ https://github.com/huggingface/transformers/archive/793e698992c59d7ccf369ae999b24f2d3244f957.zip"
           uv pip install "mistral-common[opencv]"
           uv pip install --pre -U "openvino==2027.0.0.dev20261204" "openvino-tokenizers==2027.0.0.0.dev20261204" --extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly
-          pytest tests/openvino/test_{export,exporters_cli,quantization,seq2seq,transformations}.py -k "mistral5_nemochonk" --durations=0
+          pytest tests/openvino/test_{dflash,export,exporters_cli,quantization,seq2seq,transformations}.py -k "mistral5_nemochonk" --durations=0
