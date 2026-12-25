@@ -1533,6 +1533,17 @@ class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, OVGemma4MTPTarg
         )
         return model_inputs
 
+    def _update_model_kwargs_for_generation(self, outputs, model_kwargs, *args, **kwargs):
+        # the state is kept whatever `use_cache` is, so `generate` must only pass the new token
+        model_kwargs["use_cache"] = True
+        model_kwargs = super()._update_model_kwargs_for_generation(outputs, model_kwargs, *args, **kwargs)
+        if is_transformers_version(">=", "5.24"):
+            # `generate` looks for the cache under `cache` to reorder it in beam search, the
+            # `prepare_inputs_for_generation` of the subclasses read `past_key_values`, see `_pop_generation_cache`.
+            # The language model is stateful: reordering returns the same object, so both names stay in sync.
+            model_kwargs["cache"] = model_kwargs["past_key_values"] = outputs.past_key_values
+        return model_kwargs
+
     def can_generate(self):
         """Returns True to validate the check that the model using `GenerationMixin.generate()` can indeed generate."""
         return True
@@ -1724,17 +1735,21 @@ class _OVLlavaForCausalLM(OVModelForVisualCausalLM):
         return inputs_embeds, attention_mask, position_ids
 
     def _filter_unattended_tokens(self, input_ids, attention_mask, past_key_values):
+        if attention_mask is None:
+            # `generate` drops a mask of ones since transformers 5.18
+            attention_mask = torch.ones_like(input_ids)
         # Get the target length
         target_length = input_ids.shape[1]
         past_length = self.language_model._get_past_length(past_key_values)
 
-        extended_attention_mask = torch.ones(
-            (attention_mask.shape[0], past_length),
-            dtype=attention_mask.dtype,
-            device=attention_mask.device,
-        )
-
-        attention_mask = torch.cat((extended_attention_mask, attention_mask[:, -target_length:]), dim=1)
+        # a mask of the whole sequence already tells which past tokens are padding
+        if attention_mask.shape[1] != past_length + target_length:
+            extended_attention_mask = torch.ones(
+                (attention_mask.shape[0], past_length),
+                dtype=attention_mask.dtype,
+                device=attention_mask.device,
+            )
+            attention_mask = torch.cat((extended_attention_mask, attention_mask[:, -target_length:]), dim=1)
         position_ids = torch.cumsum(attention_mask, axis=1) - 1
         position_ids[attention_mask == 0] = 1
         return attention_mask, position_ids
