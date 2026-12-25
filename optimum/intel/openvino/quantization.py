@@ -1750,6 +1750,21 @@ class OVQuantizer(OptimumQuantizer):
         return pipeline_quantization_config
 
 
+def _ignore_rotary_table(model: openvino.Model, nncf_kwargs: Dict[str, Any]):
+    """
+    Adds the lookups in the table of rotary angles of the Pixtral vision tower to the ignored scope. The table holds
+    angles up to about 100 radians next to very small ones: 8 bits per value would round them by up to 0.4 radian.
+    """
+    lookups = [
+        op.get_friendly_name()
+        for op in model.get_ops()
+        if op.get_type_name() == "Gather" and "patch_positional_embedding" in op.get_friendly_name()
+    ]
+    if lookups:
+        ignored_scope = nncf_kwargs.get("ignored_scope") or nncf.IgnoredScope()
+        nncf_kwargs["ignored_scope"] = dataclasses.replace(ignored_scope, names=[*ignored_scope.names, *lookups])
+
+
 def _weight_only_quantization(
     model: openvino.Model,
     quantization_config: Union[OVWeightQuantizationConfig, Dict],
@@ -1800,6 +1815,7 @@ def _weight_only_quantization(
         # Graceful handling of unnecessary statistics_path
         wc_kwargs["advanced_parameters"] = dataclasses.replace(advanced_parameters, statistics_path=None)
 
+    _ignore_rotary_table(model, wc_kwargs)
     compressed_model = nncf.compress_weights(
         model,
         dataset=dataset,
@@ -1899,6 +1915,7 @@ def _full_quantization(
     q_kwargs.update(kwargs)
     q_kwargs.pop("weight_only", None)
 
+    _ignore_rotary_table(model, q_kwargs)
     quantized_model = nncf.quantize(model, calibration_dataset=calibration_dataset, **q_kwargs)
 
     _remove_f16_kv_cache_precision_flag(quantized_model)
