@@ -183,6 +183,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         ("text-generation-with-past", "falcon_mamba"),
         ("text-to-image", "flux.2-klein"),
         ("image-text-to-text", "mistral3"),
+        ("image-text-to-text", "mistral5_nemochonk"),
         ("image-text-to-text", "ministral3"),
         ("text-to-image", "z-image"),
         ("image-text-to-text", "muse_glimmer"),
@@ -247,6 +248,7 @@ class OVCLIExportTestCase(unittest.TestCase):
         "lfm3_omni": 2,
         "llava": 2,
         "mistral3": 2,
+        "mistral5_nemochonk": 0,  # tekken.json only, openvino_tokenizers does not convert it
         "ministral3": 2,
         "sana": 2,
         "ltx-video": 2,
@@ -967,6 +969,17 @@ class OVCLIExportTestCase(unittest.TestCase):
                 "vision_embeddings_model": {"int8": 22},
             },
         ),
+        (
+            "image-text-to-text",
+            "mistral5_nemochonk",
+            "int4 --group-size 8 --ratio 0.8",
+            {
+                "lm_model": {"int8": 66, "int4": 48},
+                "text_embeddings_model": {"int8": 1},
+                "vision_embeddings_model": {"int8": 15},
+                "multi_modal_projector_model": {"int8": 3},
+            },
+        ),
     ]
 
     # Pre-quantized compressed-tensors (AWQ pack-quantized) model. It is already quantized, so
@@ -1083,6 +1096,7 @@ class OVCLIExportTestCase(unittest.TestCase):
                 "qwen3_vl",
                 "minicpmv4_7",
                 "minicpm_ocr",
+                "mistral5_nemochonk",
             )
             if not is_model_type_transformers_compatible(model_type)
         }

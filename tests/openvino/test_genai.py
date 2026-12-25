@@ -363,6 +363,7 @@ _GENAI_VLM_UNSUPPORTED_ARCHITECTURES = (
     "qwen3_omni_moe",
     "mistral3",
     "ministral3",
+    "mistral5_nemochonk",
     "muse_glimmer",
 )
 
