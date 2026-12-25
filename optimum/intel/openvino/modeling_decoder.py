@@ -1469,6 +1469,8 @@ class OVModelWithMambaForCausalLM(OVModelForCausalLM):
             if self.request is not None:
                 self.request.reset_state()
             self._past_length = 0
+            # updated by `_reorder_cache` between the steps of beam search
+            self.next_beam_idx = np.arange(input_ids.shape[0], dtype=int)
         elif not self.stateful and use_cache:
             if cache_params is None:
                 cache_params = OVCacheWithMambaStates(self.config, input_ids.shape[0])
@@ -1485,8 +1487,9 @@ class OVModelWithMambaForCausalLM(OVModelForCausalLM):
 
         # prepare beam_idx input that is required for hybrid models with both KV cache and Mamba states
         if "beam_idx" in self.input_names:
-            batch_size = input_ids.shape[0]
-            inputs["beam_idx"] = np.arange(batch_size, dtype=int)
+            inputs["beam_idx"] = (
+                self.next_beam_idx if self.next_beam_idx is not None else np.arange(input_ids.shape[0], dtype=int)
+            )
 
         return inputs
 
