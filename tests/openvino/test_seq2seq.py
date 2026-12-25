@@ -1279,6 +1279,31 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         gc.collect()
 
     @pytest.mark.skipif(is_transformers_version("<", "5.0"), reason="qwen3_omni_moe requires transformers >= 5.0")
+    def test_qwen3_omni_moe_text_matches_transformers(self):
+        model_id = MODEL_NAMES["qwen3_omni_moe"]
+        set_seed(SEED)
+        transformers_model = (
+            self.get_transformer_model_class("qwen3_omni_moe").from_pretrained(model_id, dtype=torch.float32).eval()
+        )
+        ov_model = self.OVMODEL_CLASS.from_pretrained(
+            model_id, export=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
+        inputs = ov_model.preprocess_inputs(**self.get_preprocessors("qwen3_omni_moe"), text="Hello")
+        gen_kwargs = {"max_new_tokens": 10, "min_new_tokens": 10, "do_sample": False}
+        with torch.no_grad():
+            expected_tokens = transformers_model.thinker.generate(**inputs, **gen_kwargs)
+            inputs_embeds = transformers_model.thinker.get_input_embeddings()(inputs["input_ids"])
+
+        self.assertTrue(torch.equal(ov_model.generate(**inputs, **gen_kwargs), expected_tokens))
+        # only the new tokens are returned
+        embeds_inputs = {"inputs_embeds": inputs_embeds, "attention_mask": inputs["attention_mask"]}
+        tokens = ov_model.generate(**embeds_inputs, **gen_kwargs)
+        self.assertTrue(torch.equal(tokens, expected_tokens[:, inputs["input_ids"].shape[1] :]))
+
+        del transformers_model, ov_model
+        gc.collect()
+
+    @pytest.mark.skipif(is_transformers_version("<", "5.0"), reason="qwen3_omni_moe requires transformers >= 5.0")
     def test_qwen3_omni_moe_sequential_generation(self):
         model_id = MODEL_NAMES["qwen3_omni_moe"]
         model = self.OVMODEL_CLASS.from_pretrained(model_id, export=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG)
