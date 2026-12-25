@@ -128,6 +128,7 @@ from optimum.exporters.openvino.input_generators import (
     LTXVaeDummyInputGenerator,
     LTXVaeEncoderDummyInputGenerator,
     MambaCacheDummyInputGenerator,
+    Mistral5NemochonkDummyPastKeyValuesGenerator,
     NemotronHDummyPastKeyValuesGenerator,
     OVFalconDummyPastKeyValuesGenerator,
     OVMiniCPM3DummyPastKeyValuesGenerator,
@@ -220,6 +221,7 @@ from optimum.exporters.openvino.model_patcher import (
     MiniCPMVResamplerModelPatcher,
     Mistral3ImageEmbeddingModelPatcher,
     Mistral3MultiModalProjectorPatcher,
+    Mistral5NemochonkLanguageModelPatcher,
     MistralModelPatcher,
     MixtralModelPatcher,
     ModelPatcher,
@@ -9425,3 +9427,56 @@ class Qwen3TTSCodecDecoderOpenVINOConfig(Qwen3TTSComponentOpenVINOConfig):
     @property
     def outputs(self) -> Dict[str, Dict[int, str]]:
         return {"waveform": {0: "batch_size", 2: "audio_length"}}
+
+
+@register_in_tasks_manager(
+    "mistral5_nemochonk_text",
+    *["text-generation-with-past"],
+    library_name="transformers",
+)
+class Mistral5NemochonkTextOpenVINOConfig(Qwen3_5TextOpenVINOConfig):
+    """Language model of `mistral5_nemochonk`."""
+
+    DUMMY_INPUT_GENERATOR_CLASSES = (DummyQwen4ExpLMInputGenerator, Mistral5NemochonkDummyPastKeyValuesGenerator)
+    DUMMY_PKV_GENERATOR_CLASS = Mistral5NemochonkDummyPastKeyValuesGenerator
+    MIN_TRANSFORMERS_VERSION = "5.28.0"
+    _MODEL_PATCHER = Mistral5NemochonkLanguageModelPatcher
+
+    def add_past_key_values(self, inputs_or_outputs: Dict[str, Dict[int, str]], direction: str):
+        if direction not in ["inputs", "outputs"]:
+            raise ValueError(f'direction must either be "inputs" or "outputs", but {direction} was given')
+
+        if direction == "inputs":
+            decoder_sequence_name = "past_sequence_length"
+            cache_name_prefix = "cache_params.past"
+        else:
+            decoder_sequence_name = "past_sequence_length + sequence_length"
+            cache_name_prefix = "cache_params.present"
+
+        num_linear_attn_layers = self._normalized_config.layer_types.count("linear_attention")
+        num_attn_layers = len(self._normalized_config.layer_types) - num_linear_attn_layers
+        for i in range(num_linear_attn_layers):
+            inputs_or_outputs[f"{cache_name_prefix}.conv.{i}"] = {0: "batch_size"}
+            inputs_or_outputs[f"{cache_name_prefix}.ssm.{i}"] = {0: "batch_size"}
+        for i in range(num_attn_layers):
+            inputs_or_outputs[f"{cache_name_prefix}.key.{i}"] = {0: "batch_size", 2: decoder_sequence_name}
+            inputs_or_outputs[f"{cache_name_prefix}.value.{i}"] = {0: "batch_size", 2: decoder_sequence_name}
+        for i in range(num_attn_layers):
+            # keys of the indexer that selects the attended tokens
+            inputs_or_outputs[f"{cache_name_prefix}.index_key.{i}"] = {0: "batch_size", 1: decoder_sequence_name}
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        # no `position_ids`, the model has no positional encoding
+        common_inputs = {
+            "input_ids": {0: "batch_size", 1: "sequence_length"},
+            "attention_mask": {0: "batch_size", 1: "past_sequence_length + sequence_length"},
+        }
+        if self.use_past_in_inputs:
+            self.add_past_key_values(common_inputs, direction="inputs")
+        return common_inputs
+
+
+@register_in_tasks_manager("mistral5_nemochonk", *["image-text-to-text"], library_name="transformers")
+class Mistral5NemochonkOpenVINOConfig(Mistral3OpenVINOConfig):
+    MIN_TRANSFORMERS_VERSION = "5.28.0"

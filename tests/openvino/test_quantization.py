@@ -1209,6 +1209,7 @@ class OVWeightCompressionTest(unittest.TestCase):
         (OVModelForVisualCausalLM, "deepseek_ocr2", False),
         (OVModelForVisualCausalLM, "minicpmv4_6", False),
         (OVModelForVisualCausalLM, "mistral3", False),
+        (OVModelForVisualCausalLM, "mistral5_nemochonk", False),
         (OVModelForVisualCausalLM, "ministral3", False),
         (OVModelForVisualCausalLM, "minicpmv4_7", False),
         (OVModelForVisualCausalLM, "minicpm_ocr", False),

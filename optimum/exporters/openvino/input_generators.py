@@ -3552,6 +3552,30 @@ class Qwen4ExpDummyPastKeyValuesGenerator(DummyPastKeyValuesGenerator):
         return cache_params
 
 
+class Mistral5NemochonkDummyPastKeyValuesGenerator(Qwen4ExpDummyPastKeyValuesGenerator):
+    """`cache_params` in the order of Mistral5NemochonkTextOpenVINOConfig.add_past_key_values."""
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        config = self.config
+        num_linear = config.layer_types.count("linear_attention")
+        num_attn = len(config.layer_types) - num_linear
+        num_v_heads, head_k_dim, head_v_dim = (
+            config.linear_num_value_heads,
+            config.linear_key_head_dim,
+            config.linear_value_head_dim,
+        )
+        key_dim = config.linear_num_key_heads * head_k_dim
+        conv_dim = key_dim + config.linear_num_householder * (key_dim + num_v_heads * head_v_dim)
+
+        conv_shape = (self.batch_size, conv_dim, config.linear_conv_kernel_dim)
+        recurrent_shape = (self.batch_size, num_v_heads, head_k_dim, head_v_dim)
+        kv_shape = (self.batch_size, config.num_key_value_heads, self.sequence_length, config.head_dim)
+        index_key_shape = (self.batch_size, self.sequence_length, config.index_head_dim)
+        shapes = [conv_shape, recurrent_shape] * num_linear + [kv_shape, kv_shape] * num_attn
+        shapes += [index_key_shape] * num_attn
+        return [self.random_float_tensor(shape, framework=framework, dtype=float_dtype) for shape in shapes]
+
+
 class Qwen4ExpMTPDummyInputGenerator(DummyInputGenerator):
     """Inputs of the MTP head, `cache_params` in the order of Qwen4ExpMTPOpenVINOConfig.add_past_key_values."""
 
