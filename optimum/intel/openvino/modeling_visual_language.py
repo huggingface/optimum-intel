@@ -942,6 +942,22 @@ MODEL_PARTS_CLS_MAPPING = {
 }
 
 
+def _get_expanded_image_order(
+    input_ids: torch.LongTensor, token_id: int, num_tokens: torch.LongTensor, expand_size: int
+) -> torch.LongTensor:
+    """
+    Order of the images (or videos) of a batch when every prompt is repeated `expand_size` times in place, as `generate`
+    does for beam search and `num_return_sequences`: the images of a prompt are repeated as a group.
+
+    `num_tokens` is the number of placeholder tokens (`token_id`) of every image, which are assigned to the prompts in order.
+    """
+    prompt_ends = (input_ids == token_id).sum(dim=-1).cumsum(0)
+    first_tokens = num_tokens.cumsum(0) - num_tokens
+    # images without tokens go to the last prompt
+    prompt_ids = torch.searchsorted(prompt_ends, first_tokens, right=True).clamp(max=input_ids.shape[0] - 1)
+    return torch.cat([(prompt_ids == i).nonzero().flatten().repeat(expand_size) for i in range(input_ids.shape[0])])
+
+
 class OVModelForVisualCausalLM(OVBaseModel, OVDFlashTargetMixin, OVGemma4MTPTargetMixin, GenerationMixin):
     export_feature = "image-text-to-text"
     additional_parts = []
@@ -3144,6 +3160,32 @@ class _OVMiniCPMV4_6ForCausalLM(OVModelForVisualCausalLM):
         model_inputs["target_sizes"] = kwargs.get("target_sizes")
         return model_inputs
 
+    def _expand_inputs_for_generation(self, expand_size=1, is_encoder_decoder=False, input_ids=None, **model_kwargs):
+        # `pixel_values` packs the patches of all the images of the batch along the last dimension, `target_sizes` has one
+        # row per image.
+        vision_inputs = {}
+        if (
+            expand_size > 1
+            and input_ids is not None
+            and model_kwargs.get("pixel_values") is not None
+            and model_kwargs.get("target_sizes") is not None
+        ):
+            pixel_values = model_kwargs.pop("pixel_values")
+            target_sizes = torch.as_tensor(model_kwargs.pop("target_sizes")).reshape(-1, 2)
+            vision_config = self.config.vision_config
+            num_patches = target_sizes.prod(dim=-1)
+            patches_per_token = math.prod(vision_config.window_kernel_size) * math.prod(self.config.merge_kernel_size)
+            order = _get_expanded_image_order(
+                input_ids, self.config.image_token_id, num_patches // patches_per_token, expand_size
+            )
+            images = torch.split(pixel_values, (num_patches * vision_config.patch_size).tolist(), dim=-1)
+            vision_inputs["pixel_values"] = torch.cat([images[i] for i in order.tolist()], dim=-1)
+            vision_inputs["target_sizes"] = target_sizes[order]
+        input_ids, model_kwargs = super()._expand_inputs_for_generation(
+            expand_size=expand_size, is_encoder_decoder=is_encoder_decoder, input_ids=input_ids, **model_kwargs
+        )
+        return input_ids, {**model_kwargs, **vision_inputs}
+
     @staticmethod
     def preprocess_inputs(
         text: str,
@@ -3552,7 +3594,43 @@ class QWen2VLModelOutputWithPast(ModelOutput):
     second_per_grid_ts: Optional[torch.FloatTensor] = None
 
 
-class _OVQwen2VLForCausalLM(OVModelForVisualCausalLM):
+class _OVQwenVLInputsExpansionMixin:
+    """Beam search and `num_return_sequences` for the models that take one row per patch and a grid per image or video."""
+
+    def _expand_inputs_for_generation(self, expand_size=1, is_encoder_decoder=False, input_ids=None, **model_kwargs):
+        # The rows of these inputs are not prompts, so `GenerationMixin` cannot repeat them: it would repeat every patch in
+        # place, or the M-RoPE axes of 3D `position_ids` (transformers < 5.18).
+        expanded_inputs = {}
+        if expand_size > 1 and input_ids is not None:
+            for pixels_name, grid_name, token_id in (
+                ("pixel_values", "image_grid_thw", self.config.image_token_id),
+                ("pixel_values_videos", "video_grid_thw", self.config.video_token_id),
+            ):
+                if model_kwargs.get(pixels_name) is None or model_kwargs.get(grid_name) is None:
+                    continue
+                pixels, grid = model_kwargs.pop(pixels_name), model_kwargs.pop(grid_name)
+                num_patches = grid.prod(dim=-1)
+                num_tokens = num_patches // self.config.vision_config.spatial_merge_size**2
+                order = _get_expanded_image_order(input_ids, token_id, num_tokens, expand_size)
+                patches = torch.split(pixels, num_patches.tolist())
+                expanded_inputs[pixels_name] = torch.cat([patches[i] for i in order.tolist()])
+                expanded_inputs[grid_name] = grid[order]
+                if grid_name == "video_grid_thw" and model_kwargs.get("second_per_grid_ts") is not None:
+                    expanded_inputs["second_per_grid_ts"] = torch.as_tensor(model_kwargs.pop("second_per_grid_ts"))[
+                        order
+                    ]
+            position_ids = model_kwargs.get("position_ids")
+            if position_ids is not None and position_ids.ndim == 3:
+                expanded_inputs["position_ids"] = model_kwargs.pop("position_ids").repeat_interleave(
+                    expand_size, dim=1
+                )
+        input_ids, model_kwargs = super()._expand_inputs_for_generation(
+            expand_size=expand_size, is_encoder_decoder=is_encoder_decoder, input_ids=input_ids, **model_kwargs
+        )
+        return input_ids, {**model_kwargs, **expanded_inputs}
+
+
+class _OVQwen2VLForCausalLM(_OVQwenVLInputsExpansionMixin, OVModelForVisualCausalLM):
     additional_parts = ["vision_embeddings_merger"]
 
     def __init__(
@@ -3866,7 +3944,7 @@ class _OVQwen2VLForCausalLM(OVModelForVisualCausalLM):
         return inputs
 
 
-class _OVQwen2_5_VLForCausalLM(OVModelForVisualCausalLM):
+class _OVQwen2_5_VLForCausalLM(_OVQwenVLInputsExpansionMixin, OVModelForVisualCausalLM):
     additional_parts = ["vision_embeddings_merger"]
 
     def __init__(
@@ -4239,7 +4317,7 @@ if is_transformers_version(">=", "4.57"):
     _OVQwen2_5_VLForCausalLM.get_vision_position_ids = getattr(Qwen2_5_VLModel, "get_vision_position_ids", None)
 
 
-class _OVQwen3VLForCausalLM(OVModelForVisualCausalLM):
+class _OVQwen3VLForCausalLM(_OVQwenVLInputsExpansionMixin, OVModelForVisualCausalLM):
     additional_parts = ["vision_embeddings_merger", "vision_embeddings_pos"]
 
     def __init__(
@@ -7894,7 +7972,7 @@ class _OVVideoChatFlashQwenForCausalLM(OVModelForVisualCausalLM):
         return model_inputs
 
 
-class _OVQwen3_5ForCausalLM(OVModelForVisualCausalLM):
+class _OVQwen3_5ForCausalLM(_OVQwenVLInputsExpansionMixin, OVModelForVisualCausalLM):
     # `mtp` is optional: only present for checkpoints exported with an MTP head
     # (e.g. Qwen3.6-35B-A3B). It is loaded/saved/compressed like any other part; if
     # the openvino_mtp_model.xml file is absent it is skipped gracefully.
@@ -8619,35 +8697,6 @@ class _OVQwen4ExpForCausalLM(_OVQwen3_5ForCausalLM):
         if self.ngram_history is not None:
             self.ngram_history = self.ngram_history[np.asarray(beam_idx)]
         return super()._reorder_cache(past_key_values, beam_idx)
-
-    def _expand_inputs_for_generation(self, expand_size=1, is_encoder_decoder=False, input_ids=None, **model_kwargs):
-        # Analogue of GenerationMixin._expand_multimodal_outputs:
-        # https://github.com/huggingface/transformers/blob/9cfce971372b4c4f6696a638620e4f8859876979/src/transformers/generation/utils.py#L1147
-        # Why: transformers expands the encoded images and videos, here they are encoded in `forward`.
-        vision_inputs = {}
-        if expand_size > 1:
-            merge_size = self.config.vision_config.spatial_merge_size
-            for pixels_name, grid_name, token_id in (
-                ("pixel_values", "image_grid_thw", self.config.image_token_id),
-                ("pixel_values_videos", "video_grid_thw", self.config.video_token_id),
-            ):
-                pixels, grid = model_kwargs.pop(pixels_name, None), model_kwargs.pop(grid_name, None)
-                if pixels is None or grid is None:
-                    continue
-                # number of images / videos per prompt
-                num_tokens = (grid.prod(dim=-1) // merge_size**2).cumsum(0)
-                ends = torch.searchsorted(num_tokens, (input_ids == token_id).sum(dim=-1).cumsum(0))
-                # no placeholders: an empty group
-                ends = torch.where((input_ids == token_id).any(dim=-1), ends + 1, -1).cummax(0).values.clamp(min=0)
-                counts = torch.diff(ends, prepend=ends.new_zeros(1)).tolist()
-                grids = torch.split(grid, counts)
-                patches = torch.split(pixels, [int(g.prod(dim=-1).sum()) for g in grids])
-                vision_inputs[pixels_name] = torch.cat([p.repeat(expand_size, 1) for p in patches])
-                vision_inputs[grid_name] = torch.cat([g.repeat(expand_size, 1) for g in grids])
-        input_ids, model_kwargs = super()._expand_inputs_for_generation(
-            expand_size=expand_size, is_encoder_decoder=is_encoder_decoder, input_ids=input_ids, **model_kwargs
-        )
-        return input_ids, {**model_kwargs, **vision_inputs}
 
     def generate(self, *args, **kwargs):
         self.ngram_history = None

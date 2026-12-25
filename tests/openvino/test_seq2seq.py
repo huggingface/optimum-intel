@@ -1045,6 +1045,109 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         del transformers_model, ov_model
         gc.collect()
 
+    @parameterized.expand(["qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_5", "minicpmv4_6"])
+    def test_beam_search_with_images(self, model_arch):
+        """Every beam gets all the images or videos of its prompt."""
+        if model_arch not in self.SUPPORTED_ARCHITECTURES:
+            self.skipTest(f"{model_arch} is not supported by the installed transformers version")
+        model_id = MODEL_NAMES[model_arch]
+        transformers_model = self.get_transformer_model_class(model_arch).from_pretrained(model_id).float().eval()
+        ov_model = self.OVMODEL_CLASS.from_pretrained(
+            model_id, export=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
+        config = transformers_model.config
+        vision_config = config.vision_config
+        patch_size = vision_config.patch_size
+        num_tokens = 4
+        set_seed(SEED)
+
+        def get_images(count):
+            if model_arch == "minicpmv4_6":
+                # patches are merged 4 x 4
+                height, width = 8, 8
+                pixel_values = torch.randn(1, 3, patch_size, patch_size * height * width * count)
+                return {"pixel_values": pixel_values, "target_sizes": torch.tensor([[height, width]] * count)}
+            # patches are merged 2 x 2, the images have different sizes
+            grid = torch.tensor([[1, 4, 4], [1, 2, 8], [1, 8, 2]][:count])
+            patch_dim = 3 * vision_config.temporal_patch_size * patch_size**2
+            return {"pixel_values": torch.randn(int(grid.prod(-1).sum()), patch_dim), "image_grid_thw": grid}
+
+        def get_text(prompts):
+            input_ids = torch.tensor(prompts)
+            inputs = {"input_ids": input_ids, "attention_mask": (input_ids != 0).long()}
+            if model_arch != "minicpmv4_6" and is_transformers_version(">=", "5.3"):
+                inputs["mm_token_type_ids"] = (input_ids == config.image_token_id).int()
+            return inputs
+
+        start = [] if model_arch == "minicpmv4_6" else [config.vision_start_token_id]
+        image = [*start, *[config.image_token_id] * num_tokens]
+        num_beams = 2
+
+        with self.subTest("generate"):
+            inputs = {**get_text([[1, 100, *image, 101, *image, 102]]), **get_images(2)}
+            for model in (ov_model, transformers_model):
+                model.generation_config.eos_token_id = None
+                model.config.eos_token_id = None
+            gen_config = GenerationConfig(
+                max_new_tokens=8,
+                min_new_tokens=8,
+                num_beams=num_beams,
+                do_sample=False,
+                eos_token_id=None,
+                pad_token_id=0,
+                output_scores=True,
+                return_dict_in_generate=True,
+            )
+            with torch.no_grad():
+                expected = transformers_model.generate(**copy.deepcopy(inputs), generation_config=gen_config)
+            outputs = ov_model.generate(**copy.deepcopy(inputs), generation_config=gen_config)
+            self.assertTrue(torch.equal(outputs.sequences, expected.sequences))
+            # wrong images can give the right tokens, but not the right scores
+            torch.testing.assert_close(outputs.sequences_scores, expected.sequences_scores, atol=1e-4, rtol=0)
+
+        with self.subTest("batch with 2, 1 and 0 images"):
+            prompts = [[1, 100, *image, 101, *image, 102], [1, 100, *image, 103], [1, 100, 104]]
+            length = len(prompts[0])
+            inputs = {**get_text([[0] * (length - len(p)) + p for p in prompts]), **get_images(3)}
+            with torch.no_grad():
+                expected_logits = transformers_model(**inputs).logits.repeat_interleave(num_beams, dim=0)
+            input_ids, model_kwargs = ov_model._expand_inputs_for_generation(num_beams, **copy.deepcopy(inputs))
+            ov_model.rope_deltas = None
+            logits = ov_model(input_ids=input_ids, **model_kwargs).logits
+            visible = model_kwargs["attention_mask"].bool()
+            torch.testing.assert_close(logits[visible], expected_logits[visible], atol=1e-4, rtol=0)
+
+        # transformers < 5 cannot repeat the videos of Qwen3-VL
+        if model_arch != "minicpmv4_6" and (model_arch != "qwen3_vl" or is_transformers_version(">=", "5")):
+            with self.subTest("2 videos"):
+                grid = torch.tensor([[2, 4, 4], [2, 2, 4]])
+                tokens = [1, 100]
+                for num_frames, height, width in grid.tolist():
+                    frame = [config.video_token_id] * (height * width // 4)
+                    if model_arch in ("qwen3_vl", "qwen3_5"):
+                        # every frame is a separate group of placeholder tokens
+                        tokens += [*start, *frame, config.vision_end_token_id] * num_frames
+                    else:
+                        tokens += [*start, *frame * num_frames, config.vision_end_token_id]
+                inputs = get_text([[*tokens, 102]])
+                if "mm_token_type_ids" in inputs:
+                    inputs["mm_token_type_ids"] = 2 * (inputs["input_ids"] == config.video_token_id).int()
+                patch_dim = 3 * vision_config.temporal_patch_size * patch_size**2
+                inputs["pixel_values_videos"] = torch.randn(int(grid.prod(-1).sum()), patch_dim)
+                inputs["video_grid_thw"] = grid
+                if model_arch == "qwen2_5_vl":
+                    inputs["second_per_grid_ts"] = torch.tensor([1.0, 3.0])
+                    _, model_kwargs = ov_model._expand_inputs_for_generation(num_beams, **copy.deepcopy(inputs))
+                    self.assertEqual(model_kwargs["second_per_grid_ts"].tolist(), [1.0, 3.0, 1.0, 3.0])
+                with torch.no_grad():
+                    expected = transformers_model.generate(**copy.deepcopy(inputs), generation_config=gen_config)
+                outputs = ov_model.generate(**copy.deepcopy(inputs), generation_config=gen_config)
+                self.assertTrue(torch.equal(outputs.sequences, expected.sequences))
+                torch.testing.assert_close(outputs.sequences_scores, expected.sequences_scores, atol=1e-4, rtol=0)
+
+        del transformers_model, ov_model
+        gc.collect()
+
     @parameterized.expand(
         ["llava", "llava_next", "llava_next_video", "llava_next_mistral"]
         if is_transformers_version("<", "5")
