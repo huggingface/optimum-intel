@@ -2443,6 +2443,22 @@ class _OVMistral3ForCausalLM(OVModelForVisualCausalLM):
         return inputs
 
 
+class _OVMistral5NemochonkForCausalLM(_OVMistral3ForCausalLM):
+    def get_multimodal_embeddings(
+        self, input_ids, pixel_values=None, attention_mask=None, position_ids=None, **kwargs
+    ):
+        # the attended tokens are selected among the last `attention_mask.sum()` ones
+        if attention_mask is not None and (attention_mask[:, 1:] < attention_mask[:, :-1]).any():
+            raise ValueError("Only left padding is supported: `attention_mask` has zeros after ones.")
+        return super().get_multimodal_embeddings(
+            input_ids, pixel_values, attention_mask=attention_mask, position_ids=position_ids, **kwargs
+        )
+
+    def prepare_inputs_for_generation(self, input_ids, past_key_values=None, **kwargs):
+        past_key_values = _pop_generation_cache(past_key_values, kwargs)
+        return super().prepare_inputs_for_generation(input_ids, past_key_values=past_key_values, **kwargs)
+
+
 class _OVInternVLForCausalLM(OVModelForVisualCausalLM):
     def get_vision_embeddings(self, pixel_values, input_ids=None, **kwargs):
         if input_ids is not None and input_ids.shape[1] == 1:
@@ -9608,6 +9624,7 @@ MODEL_TYPE_TO_CLS_MAPPING = {
     "llava_next": _OVLlavaNextForCausalLM,
     "llava_next_video": _OVLlavaNextVideoForCausalLM,
     "mistral3": _OVMistral3ForCausalLM,
+    "mistral5_nemochonk": _OVMistral5NemochonkForCausalLM,
     "minicpmv": _OVMiniCPMVForCausalLM,
     "minicpmv4_6": _OVMiniCPMV4_6ForCausalLM,
     "minicpmv4_7": _OVMiniCPMV4_7ForCausalLM,

@@ -61,6 +61,12 @@ DFLASH2_OPTIONAL_CONFIG_FIELDS = (
     "input_embedding_scale",
     "output_multiplier",
 )
+# These options change the target states that the draft reads (`tap_mode`) or its position embeddings
+# (`no_rope_layers`). The exported draft ignores them, so it would propose wrong tokens without any error.
+DFLASH2_UNSUPPORTED_CONFIG_FIELDS = (
+    "no_rope_layers",
+    "tap_mode",
+)
 
 
 @dataclass(frozen=True)
@@ -101,7 +107,9 @@ def _normalize_dflash_config(config: PretrainedConfig, version: int) -> Dict[str
 
     config_fields = DFLASH_COMMON_CONFIG_FIELDS
     if version == 2:
-        config_fields += DFLASH2_REQUIRED_CONFIG_FIELDS + DFLASH2_OPTIONAL_CONFIG_FIELDS
+        config_fields += (
+            DFLASH2_REQUIRED_CONFIG_FIELDS + DFLASH2_OPTIONAL_CONFIG_FIELDS + DFLASH2_UNSUPPORTED_CONFIG_FIELDS
+        )
     for name in config_fields:
         flat_value = getattr(config, name, None)
         if name in dflash_config:
@@ -145,6 +153,10 @@ def _validate_dflash2_config(config: PretrainedConfig, dflash_config: Dict[str, 
     missing = [name for name in DFLASH2_REQUIRED_CONFIG_FIELDS if dflash_config.get(name) is None]
     if missing:
         raise ValueError(f"DFlash v2 export requires configuration fields: {', '.join(missing)}.")
+    unsupported = [name for name in DFLASH2_UNSUPPORTED_CONFIG_FIELDS if dflash_config.get(name)]
+    if unsupported:
+        options = ", ".join(f"{name}={dflash_config[name]!r}" for name in unsupported)
+        raise ValueError(f"DFlash v2 export does not support these configuration options: {options}.")
 
     conv_group_size = dflash_config["conv_group_size"]
     conv_kernel_size = dflash_config["conv_kernel_size"]

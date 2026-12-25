@@ -291,7 +291,7 @@ def _qsa_op(name: str):
         return getattr(opset17, name)
     except (ImportError, AttributeError):
         raise RuntimeError(
-            f"Qwen Sparse Attention needs the `{name}` operation of the OpenVINO opset17, which OpenVINO {ov.__version__} "
+            f"Indexed sparse attention needs the `{name}` operation of the OpenVINO opset17, which OpenVINO {ov.__version__} "
             "does not have. Please install OpenVINO nightly: pip install --pre -U openvino openvino-tokenizers "
             "--extra-index-url https://storage.openvinotoolkit.org/simple/wheels/nightly"
         )
