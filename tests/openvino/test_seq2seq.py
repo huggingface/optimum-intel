@@ -1045,6 +1045,32 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         del transformers_model, ov_model
         gc.collect()
 
+    @parameterized.expand(["llava_next", "llava_next_mistral"])
+    def test_llava_next_non_square_patch_grids(self, model_arch):
+        """Logits match transformers for wide, tall and small square images, whose patch grids can be non-square."""
+        if model_arch not in self.SUPPORTED_ARCHITECTURES:
+            self.skipTest(f"{model_arch} is not supported by the installed transformers version")
+        model_id = MODEL_NAMES[model_arch]
+        transformers_model = self.get_transformer_model_class(model_arch).from_pretrained(model_id).eval()
+        ov_model = self.OVMODEL_CLASS.from_pretrained(
+            model_id, export=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
+        processor = AutoProcessor.from_pretrained(
+            model_id,
+            patch_size=ov_model.config.vision_config.patch_size,
+            vision_feature_select_strategy=ov_model.config.vision_feature_select_strategy,
+            num_additional_image_tokens=1,
+        )
+        for size in ((600, 300), (300, 600), (300, 300)):
+            with self.subTest(size=size):
+                inputs = processor(images=self.IMAGE.resize(size), text="<image>\n Describe", return_tensors="pt")
+                with torch.no_grad():
+                    expected_logits = transformers_model(**inputs).logits
+                torch.testing.assert_close(ov_model(**inputs).logits, expected_logits, atol=1e-4, rtol=0)
+
+        del transformers_model, ov_model
+        gc.collect()
+
     @parameterized.expand(
         ["llava", "llava_next", "llava_next_video", "llava_next_mistral"]
         if is_transformers_version("<", "5")
