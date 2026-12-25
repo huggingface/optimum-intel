@@ -1105,6 +1105,33 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         del transformers_model
         gc.collect()
 
+    # architectures whose exporter patches the forward of a module that reads and updates the cache
+    @parameterized.expand(
+        [
+            arch
+            for arch in SUPPORTED_ARCHITECTURES
+            if arch in ("gemma4_unified", "minicpm_ocr", "minicpmv4_7", "qwen3_5", "qwen3_5_moe")
+        ],
+        skip_on_empty=True,
+    )
+    def test_cached_step(self, model_arch):
+        model = self.OVMODEL_CLASS.from_pretrained(
+            MODEL_NAMES[model_arch], export=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+        )
+        language_model = model.language_model
+        input_ids = torch.arange(10, 22).unsqueeze(0)
+        position_ids = torch.arange(input_ids.shape[1]).unsqueeze(0)
+        position_ids_shape = language_model.model.input("position_ids").get_partial_shape()
+        if len(position_ids_shape) == 3:
+            position_ids = position_ids.expand(position_ids_shape[0].get_length(), -1, -1)
+
+        expected_logits = language_model(input_ids, position_ids=position_ids).logits[:, -1]
+        outputs = language_model(input_ids[:, :-1], position_ids=position_ids[..., :-1])
+        outputs = language_model(input_ids, position_ids=position_ids, past_key_values=outputs.past_key_values)
+
+        self.assertEqual(outputs.logits.shape[1], 1)
+        torch.testing.assert_close(outputs.logits[:, -1], expected_logits, atol=1e-3, rtol=1e-3)
+
     @parameterized.expand(SUPPORTED_ARCHITECTURES)
     def test_generate_utils(self, model_arch):
         if model_arch == "gemma4" and is_openvino_version("<", "2026.5"):
