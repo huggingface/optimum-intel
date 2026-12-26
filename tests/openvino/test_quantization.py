@@ -20,6 +20,7 @@ import inspect
 import itertools
 import json
 import logging
+import re
 import unittest
 from collections import defaultdict
 from collections.abc import Iterable
@@ -44,6 +45,7 @@ from transformers.utils.quantization_config import QuantizationMethod
 
 from optimum.intel import (
     OVConfig,
+    OVAssistantForCausalLM,
     OVFluxPipeline,
     OVLTX2Pipeline,
     OVLatentConsistencyModelPipeline,
@@ -79,8 +81,6 @@ from optimum.intel.openvino.configuration import (
     _DEFAULT_4BIT_WQ_CONFIGS,
     _DEFAULT_4BIT_WQ_CONFIG,
     _DEFAULT_8BIT_WQ_CONFIGS,
-    _DEFAULT_8BIT_WQ_CONFIGS_FOR_OLDER_NNCF,
-    _get_missing_nncf_version,
     _quantization_config_from_dict,
     get_default_quantization_config,
     _GPTOSSQuantizationConfig,
@@ -1206,6 +1206,7 @@ class OVWeightCompressionTest(unittest.TestCase):
         (OVModelForVisualCausalLM, "qwen3_5_moe_mtp_legacy_weights", False),
         (OVModelForVisualCausalLM, "gemma4", False),
         (OVModelForVisualCausalLM, "gemma4_moe", False),
+        (OVAssistantForCausalLM, "gemma4_assistant", False),
         (OVModelForVisualCausalLM, "deepseek_ocr2", False),
         (OVModelForVisualCausalLM, "minicpmv4_6", False),
         (OVModelForVisualCausalLM, "mistral3", False),
@@ -1268,16 +1269,18 @@ class OVWeightCompressionTest(unittest.TestCase):
                 "text_encoder": {},
             },
         ),
+        # The layers of the tiny LTX-2 models mostly have 32 input channels: those configured with group size 128 stay
+        # uncompressed, as NNCF skips a layer whose input channels the group size does not divide. Only the layers
+        # with group size 32 or per-channel, and the few with 128 input channels, are compressed.
         (
             OVLTX2Pipeline,
             "ltx2.3",
             8,
-            # The config for older NNCF versions: any NNCF version compresses the tiny model with it
-            _DEFAULT_8BIT_WQ_CONFIGS_FOR_OLDER_NNCF["diffusers/LTX-2.3-Diffusers"],
+            _DEFAULT_8BIT_WQ_CONFIGS["diffusers/LTX-2.3-Diffusers"],
             {
-                "transformer": {"int8": 124},
+                "transformer": {"int8": 8},
                 "text_encoder": {"int8": 30},
-                "connectors": {},
+                "connectors": {"int8": 4},
                 "vae_decoder": {},
                 "audio_vae_decoder": {},
                 "vocoder": {},
@@ -1318,19 +1321,28 @@ class OVWeightCompressionTest(unittest.TestCase):
 
     if is_transformers_version(">=", "5.10.0") and is_diffusers_version(">=", "0.40.0"):
         DEFAULT_COMPRESSION_CONFIGURATIONS.append(
+            # As for LTX-2.3 above, the layers with group size 128 stay uncompressed, here the whole text encoder
             (
                 OVLTX2Pipeline,
                 "ltx2.5",
                 8,
-                _DEFAULT_8BIT_WQ_CONFIGS_FOR_OLDER_NNCF["Lightricks/LTX-2.5-Diffusers"],
+                _DEFAULT_8BIT_WQ_CONFIGS["Lightricks/LTX-2.5-Diffusers"],
                 {
-                    "transformer": {"int8": 192},
-                    "text_encoder": {"int8": 28},
-                    "connectors": {},
+                    "transformer": {"int8": 16},
+                    "text_encoder": {},
+                    "connectors": {"int8": 4},
                     "vae_decoder": {},
                     "audio_vae_decoder": {},
                     "vocoder": {},
                     "duration_head": {},
+                    # The OpenVINO models of the prompt enhancer, compressed with its entry in the config
+                    "prompt_enhancer": {
+                        "lm_model": {"int8": 20},
+                        "text_embeddings_model": {"int8": 2},
+                        "text_embeddings_per_layer_model": {"int8": 2},
+                        "vision_embeddings_model": {"int8": 2},
+                        "audio_embeddings_model": {"int8": 8, "int4": 6},
+                    },
                 },
             )
         )
@@ -1670,6 +1682,14 @@ class OVWeightCompressionTest(unittest.TestCase):
             clear=False,
         ):
             model = model_cls.from_pretrained(MODEL_NAMES[model_type], export=True, quantization_config={"bits": bits})
+            # The prompt enhancer of LTX-2.5 is not a component of the pipeline but a model with OpenVINO models of
+            # its own, expected under the "prompt_enhancer" key
+            expected_num_weight_nodes_per_model = dict(expected_num_weight_nodes_per_model)
+            prompt_enhancer = getattr(model, "prompt_enhancer", None)
+            if prompt_enhancer is not None:
+                check_compression_state_per_model(
+                    self, prompt_enhancer.ov_models, expected_num_weight_nodes_per_model.pop("prompt_enhancer")
+                )
             check_compression_state_per_model(self, model.ov_models, expected_num_weight_nodes_per_model)
 
             # Check that dynamic quantization group size is correctly set in the runtime info
@@ -1770,7 +1790,6 @@ class OVWeightCompressionTest(unittest.TestCase):
             openvino_config = OVConfig.from_pretrained(tmp_dir, device=OPENVINO_DEVICE)
             self.assertEqual(openvino_config.quantization_config.to_dict(), ref_quantization_config.to_dict())
 
-    @unittest.skipIf(is_nncf_version("<", "3.5.0.dev0"), "NNCF version does not support scoped configs")
     def test_ovmodel_4bit_compression_with_scoped_configs(self):
         quantization_config = OVWeightQuantizationConfig(
             bits=4,
@@ -1914,38 +1933,32 @@ class OVWeightCompressionTest(unittest.TestCase):
                 compress_weights_patch.assert_called_with(unittest.mock.ANY, **compression_params)
 
     # The hub ids the default configs of the LTX-2 models are registered under, per tiny test model
-    LTX2_HUB_MODEL_IDS = {"ltx2.3": "diffusers/LTX-2.3-Diffusers"}
+    LTX2_HUB_MODEL_IDS = {"ltx2": "Lightricks/LTX-2", "ltx2.3": "diffusers/LTX-2.3-Diffusers"}
     if is_transformers_version(">=", "5.10.0"):
         LTX2_HUB_MODEL_IDS["ltx2.5"] = "Lightricks/LTX-2.5-Diffusers"
 
     def get_ltx2_default_config_cases(hub_model_ids=LTX2_HUB_MODEL_IDS) -> list:
-        # (model type, installed NNCF version, `quantization_config` given to `from_pretrained`, int8 config registered
-        #  for the model, the config expected to be applied or None if nothing is compressed, whether a warning to
-        #  install the latest NNCF version is expected)
+        # (model type, the export arguments, int8 config registered for the model, the config expected to be applied).
+        # The export arguments are given to `from_pretrained`, except `weight_format`: with it, the model is exported
+        # as `optimum-cli export openvino --weight-format <weight_format>` does.
         cases = []
         for model_type, hub_model_id in hub_model_ids.items():
-            # The configs registered for the model: the int4 one, the default int8 one, tuned to keep the video
-            # quality, and the int8 one used instead with an NNCF version that does not support it
+            # The configs registered for the model: the int4 one and the default int8 one, tuned to keep the video
+            # quality
             int4_config = _DEFAULT_4BIT_WQ_CONFIGS[hub_model_id]
             int8_config = _DEFAULT_8BIT_WQ_CONFIGS[hub_model_id]
-            int8_config_for_older_nncf = _DEFAULT_8BIT_WQ_CONFIGS_FOR_OLDER_NNCF[hub_model_id]
             cases.extend(
                 [
-                    # The tuned config is applied without a weight format, to the large transformer, connectors and
-                    # text encoder, and with an int8 weight format
-                    (model_type, "3.5.0", None, int8_config, int8_config, False),
-                    (model_type, "3.5.0", {"bits": 8}, int8_config, int8_config, False),
-                    # An older NNCF version does not support it: nothing is compressed by default, and the config for
-                    # older NNCF versions is applied with an int8 weight format
-                    (model_type, "3.4.0", None, int8_config, None, True),
-                    (model_type, "3.4.0", {"bits": 8}, int8_config, int8_config_for_older_nncf, True),
-                    # A registered config that any NNCF version supports, e.g. a per-channel one, is applied by
-                    # default too
-                    (model_type, "3.4.0", None, int8_config_for_older_nncf, int8_config_for_older_nncf, False),
-                    # The int4 config is applied with an int4 weight format, whatever the NNCF version: group-wise
-                    # int4 weight compression does not need a newer one
-                    (model_type, "3.5.0", {"bits": 4}, int8_config, int4_config, False),
-                    (model_type, "3.4.0", {"bits": 4}, int8_config, int4_config, False),
+                    # The tuned config is applied without a weight format, to the transformer, connectors, text
+                    # encoder and, for LTX-2.5, the prompt enhancer, whatever their size (the tiny test models are
+                    # below the size threshold), and with an int8 weight format
+                    (model_type, {}, int8_config, int8_config),
+                    (model_type, {"quantization_config": {"bits": 8}}, int8_config, int8_config),
+                    # The int4 config is applied with an int4 weight format
+                    (model_type, {"quantization_config": {"bits": 4}}, int8_config, int4_config),
+                    # The weights stay uncompressed with `load_in_8bit=False` and with the fp16 weight format
+                    (model_type, {"load_in_8bit": False}, int8_config, None),
+                    (model_type, {"weight_format": "fp16"}, int8_config, None),
                 ]
             )
         return cases
@@ -1954,21 +1967,25 @@ class OVWeightCompressionTest(unittest.TestCase):
         get_ltx2_default_config_cases() if is_diffusers_version(">=", "0.40.0") else [],
         skip_on_empty=True,
     )
-    def test_ovmodel_default_ltx2_config(
-        self, model_type, nncf_version, quantization_config, registered_config, applied_config, expect_warning
-    ):
+    def test_ovmodel_default_ltx2_config(self, model_type, export_kwargs, registered_config, applied_config):
         # Note, NNCF is not run, the `compress_weights` function only records the arguments it receives and attaches them to the model.
         def compress_weights(model, **kwargs):
+            scoped_configs = kwargs.get("scoped_configs") or []
+            # NNCF rejects an ignored or scoped pattern that matches no layer, e.g. one of a layer that only some
+            # LTX-2 versions have
+            node_names = [op.get_friendly_name() for op in model.get_ops()]
+            patterns = [*kwargs["ignored_scope"].patterns, *(p for config in scoped_configs for p in config.patterns)]
             arguments = {
                 "mode": kwargs["mode"].value,
                 "group_size": kwargs["group_size"],
                 "ignored_patterns": sorted(kwargs["ignored_scope"].patterns),
+                "scoped_configs": [
+                    [config.mode.value, config.group_size, sorted(config.patterns)] for config in scoped_configs
+                ],
+                "unmatched_patterns": [p for p in patterns if not any(re.search(p, name) for name in node_names)],
             }
             model.set_rt_info(json.dumps(arguments), ["test", "compress_weights"])
             return model
-
-        from optimum.exporters.openvino.__main__ import logger as main_export_logger
-        from optimum.intel.openvino.configuration import logger as configuration_logger
 
         model_id = MODEL_NAMES[model_type]
         hub_model_id = self.LTX2_HUB_MODEL_IDS[model_type]
@@ -1984,45 +2001,65 @@ class OVWeightCompressionTest(unittest.TestCase):
                     "optimum.intel.openvino.configuration._DEFAULT_8BIT_WQ_CONFIGS", {model_id: registered_config}
                 )
             )
-            stack.enter_context(
-                unittest.mock.patch.dict(
-                    "optimum.intel.openvino.configuration._DEFAULT_8BIT_WQ_CONFIGS_FOR_OLDER_NNCF",
-                    {model_id: _DEFAULT_8BIT_WQ_CONFIGS_FOR_OLDER_NNCF[hub_model_id]},
-                )
-            )
-            stack.enter_context(unittest.mock.patch("optimum.intel.utils.import_utils._nncf_version", nncf_version))
-            # The real transformer, connectors and text encoder are above the size threshold, unlike the tiny ones
-            stack.enter_context(unittest.mock.patch("optimum.exporters.openvino.__main__._MAX_UNCOMPRESSED_SIZE", 0))
             compress_weights_patch = stack.enter_context(
                 unittest.mock.patch("nncf.compress_weights", side_effect=compress_weights)
             )
-            warning_patches = [
-                stack.enter_context(unittest.mock.patch.object(logger, "warning"))
-                for logger in (main_export_logger, configuration_logger)
-            ]
-            model = OVLTX2Pipeline.from_pretrained(
-                model_id, export=True, compile=False, device=OPENVINO_DEVICE, quantization_config=quantization_config
-            )
+            export_kwargs = dict(export_kwargs)
+            weight_format = export_kwargs.pop("weight_format", None)
+            if weight_format is None:
+                model = OVLTX2Pipeline.from_pretrained(
+                    model_id, export=True, compile=False, device=OPENVINO_DEVICE, **export_kwargs
+                )
+            else:
+                # `optimum-cli export openvino --weight-format fp16/fp32` exports with an `OVConfig` that has no
+                # quantization config
+                output_dir = TemporaryDirectory()
+                self.addCleanup(output_dir.cleanup)
+                main_export(
+                    model_id,
+                    output_dir.name,
+                    task=OVLTX2Pipeline.export_feature,
+                    ov_config=OVConfig(dtype=weight_format),
+                )
+                model = OVLTX2Pipeline.from_pretrained(output_dir.name, compile=False, device=OPENVINO_DEVICE)
 
+        # The prompt enhancer of LTX-2.5 holds several OpenVINO models, with a config each
+        ov_models = dict(model.ov_models)
+        if model_type == "ltx2.5":
+            self.assertIsNotNone(model.prompt_enhancer)
+            ov_models.update({f"prompt_enhancer/{name}": m for name, m in model.prompt_enhancer.ov_models.items()})
         actual_arguments = {
             ov_model_name: json.loads(ov_model.get_rt_info(["test", "compress_weights"]).value)
-            for ov_model_name, ov_model in model.ov_models.items()
+            for ov_model_name, ov_model in ov_models.items()
             if ov_model.has_rt_info(["test", "compress_weights"])
         }
-        expected_configs = {} if applied_config is None else applied_config["quantization_configs"]
+
+        def get_mode(config):
+            return f"int{config.get('bits', 8)}_{'sym' if config.get('sym') else 'asym'}"
+
+        applied_configs = {} if applied_config is None else applied_config["quantization_configs"]
+        expected_configs = {}
+        for ov_model_name, config in applied_configs.items():
+            if "quantization_configs" in config:
+                expected_configs.update({f"{ov_model_name}/{k}": v for k, v in config["quantization_configs"].items()})
+            else:
+                expected_configs[ov_model_name] = config
         expected_arguments = {
             ov_model_name: {
-                "mode": f"int{config['bits']}_{'sym' if config.get('sym') else 'asym'}",
+                "mode": get_mode(config),
                 "group_size": config.get("group_size"),
                 "ignored_patterns": sorted(config.get("ignored_scope", {}).get("patterns", [])),
+                "scoped_configs": [
+                    [get_mode(scoped_config), scoped_config.get("group_size"), sorted(scoped_config["patterns"])]
+                    for scoped_config in config.get("scoped_configs", [])
+                ],
+                "unmatched_patterns": [],
             }
             for ov_model_name, config in expected_configs.items()
         }
         self.assertEqual(expected_arguments, actual_arguments)
         # Each compressed submodel is compressed once
         self.assertEqual(len(expected_configs), compress_weights_patch.call_count)
-        warnings = [call.args[0] for patch in warning_patches for call in patch.call_args_list]
-        self.assertEqual(int(expect_warning), len([warning for warning in warnings if "nncf>=3.5.0" in warning]))
 
     @parameterized.expand([(MODEL_NAMES["gpt2"],)])
     def test_dataset_seq_len_option(self, model_id):
@@ -2690,7 +2727,6 @@ class OVQuantizationConfigTest(unittest.TestCase):
             loaded_ov_config = OVConfig.from_pretrained(tmp_dir, device=OPENVINO_DEVICE)
             self.compare_objects(ov_config.quantization_config, loaded_ov_config.quantization_config)
 
-    @unittest.skipIf(is_nncf_version("<", "3.5.0.dev0"), "NNCF version does not support scoped configs")
     def test_config_serialization_with_scoped_configs(self):
         quantization_config = OVWeightQuantizationConfig(
             bits=4,
@@ -2727,22 +2763,6 @@ class OVQuantizationConfigTest(unittest.TestCase):
         custom_configuration = _DEFAULT_8BIT_WQ_CONFIGS[config_id]
         prepared_config = _quantization_config_from_dict(custom_configuration)
         self.compare_config_dict_to_config_object(custom_configuration, prepared_config)
-
-    @parameterized.expand(
-        [
-            # (installed NNCF version, quantization config, the NNCF version expected to be missing)
-            # Group-wise int8 weight compression needs the NNCF 3.5.0 release: a development build may predate it
-            ("3.4.0", {"bits": 8, "group_size": 32}, "3.5.0"),
-            ("3.5.0.dev0+74dc78a2f", {"bits": 8, "group_size": 32}, "3.5.0"),
-            ("3.5.0", {"bits": 8, "group_size": 32}, None),
-            # Per-channel int8 and group-wise int4 weight compression do not need it
-            ("3.4.0", {"bits": 8, "group_size": -1}, None),
-            ("3.4.0", {"bits": 4, "group_size": 128}, None),
-        ]
-    )
-    def test_missing_nncf_version(self, nncf_version, quantization_config, expected_version):
-        with unittest.mock.patch("optimum.intel.utils.import_utils._nncf_version", nncf_version):
-            self.assertEqual(expected_version, _get_missing_nncf_version(quantization_config))
 
     def test_for_no_short_id_duplicates(self):
         short_ids = set()
@@ -2803,7 +2823,6 @@ class OVQuantizationConfigTest(unittest.TestCase):
             ("invalid_group_size", [{"patterns": [".*self_attn.*"], "group_size": 0}]),
         ]
     )
-    @unittest.skipIf(is_nncf_version("<", "3.5.0.dev0"), "NNCF version does not support scoped configs")
     def test_invalid_scoped_configs(self, _, scoped_configs):
         with self.assertRaises(ValueError):
             OVWeightQuantizationConfig(bits=4, scoped_configs=scoped_configs)

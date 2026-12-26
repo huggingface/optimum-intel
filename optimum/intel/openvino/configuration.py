@@ -53,6 +53,129 @@ class OVQuantizationMethod(str, Enum):
     AWQ = "awq"
 
 
+# The parts of the LTX-2.5 configs below, used for LTX-2.3 too, whose layers have the same names.
+_LTX2_5_BLOCK = r"__module\.model\.transformer_blocks\.\d+\."
+_LTX2_5_INT8 = {"bits": 8, "sym": False, "group_size": -1}
+# The layers of the transformer to keep in higher precision: the timestep and prompt modulation,
+# the audio-video cross-attention conditioning, the input and output projections and the attention gates
+_LTX2_5_SMALL_LAYERS = [
+    r"__module\.model\.(audio_)?(time_embed|prompt_adaln)\.",
+    r"__module\.model\.av_cross_attn_",
+    r"__module\.model\.(audio_)?proj_(in|out)/",
+    r".*to_gate_logits/",
+]
+
+_LTX2_5_INT4_CONFIGS = {
+    "transformer": {
+        "bits": 4,
+        "sym": False,
+        "group_size": 128,
+        "ratio": 1.0,
+        "weight_only": True,
+        "scoped_configs": [
+            # The output projection of the video self-attention, the most sensitive layers per weight at int4, at int8
+            {"patterns": [_LTX2_5_BLOCK + r"attn1\.to_out\.0/"], **_LTX2_5_INT8},
+            # The video feed-forward at group size 32
+            {"patterns": [_LTX2_5_BLOCK + r"ff\.net\.(0\.proj|2)/"], "bits": 4, "sym": False, "group_size": 32},
+            # The small layers at int8
+            {"patterns": _LTX2_5_SMALL_LAYERS, **_LTX2_5_INT8},
+        ],
+    },
+    "connectors": {
+        "bits": 4,
+        "sym": False,
+        "group_size": 128,
+        "ratio": 1.0,
+        "weight_only": True,
+        "scoped_configs": [{"patterns": [r".*to_gate_logits/"], **_LTX2_5_INT8}],
+    },
+    "text_encoder": {"bits": 4, "sym": False, "group_size": 128, "ratio": 1.0, "weight_only": True},
+}
+
+_LTX2_5_INT8_CONFIGS = {
+    "transformer": {
+        "bits": 8,
+        "sym": False,
+        "group_size": 128,
+        "weight_only": True,
+        "scoped_configs": [
+            # The video self-attention and feed-forward, the layers that cost the most quality at int4 too, at group
+            # size 32
+            {
+                "patterns": [_LTX2_5_BLOCK + r"attn1\.to_(q|k|v|out\.0)/", _LTX2_5_BLOCK + r"ff\.net\.(0\.proj|2)/"],
+                "bits": 8,
+                "sym": True,
+                "group_size": 32,
+            },
+        ],
+        # The small layers keep their original precision
+        "ignored_scope": {"patterns": _LTX2_5_SMALL_LAYERS},
+    },
+    "connectors": {"bits": 8, "sym": False, "group_size": 128, "weight_only": True},
+    "text_encoder": {"bits": 8, "sym": False, "group_size": 128, "weight_only": True},
+}
+
+# The prompt enhancer of LTX-2.5, used only with `enable_prompt_enhancement=True`: a Gemma 4 E2B model.
+# Its language model loses accuracy even at per-channel int8, so its MLPs and lm_head are int8 with group size 32,
+# and its attention and per-layer input projections and gates keep their original precision.
+# The embedding tables, 11 GB of its 17 GB, are lossless at per-channel int8. The enhancer takes 5.9 GB instead
+# of 17.3 GB, and its enhanced prompts stay close to the original model's.
+_LTX2_5_PROMPT_ENHANCER_CONFIG = {
+    "quantization_configs": {
+        "lm_model": {
+            **_LTX2_5_INT8,
+            "weight_only": True,
+            "scoped_configs": [
+                {
+                    "patterns": [
+                        r"__module\.model\.language_model\.layers\.\d+\.mlp\.(gate|up|down)_proj/",
+                        r"__module\.lm_head/",
+                    ],
+                    "bits": 8,
+                    "sym": False,
+                    "group_size": 32,
+                }
+            ],
+            "ignored_scope": {
+                "patterns": [
+                    r"__module\.model\.language_model\.layers\.\d+\.per_layer_(input_gate|projection)/",
+                    r"__module\.model\.language_model\.per_layer_model_projection/",
+                    r"__module\.model\.language_model\.layers\.\d+\.self_attn\.(q|k|v|o)_proj/",
+                ],
+            },
+        },
+        "text_embeddings_model": {**_LTX2_5_INT8, "weight_only": True},
+        "text_embeddings_per_layer_model": {**_LTX2_5_INT8, "weight_only": True},
+        # Used only to enhance the prompts of image-to-video generation
+        "vision_embeddings_model": {"bits": 8, "sym": False, "group_size": 128, "weight_only": True},
+        # Not used by the pipeline
+        "audio_embeddings_model": {"bits": 4, "sym": False, "group_size": 64, "weight_only": True},
+    },
+}
+
+# The LTX-2.3 int8 config: the LTX-2.5 one, with the text encoder at per-channel int8_asym. With this transformer, the
+# per-channel text encoder gives videos closer to the uncompressed model's than group size 128, group size 32 or even
+# BF16 do, although their outputs are closer to the BF16 text encoder's.
+_LTX2_3_INT8_CONFIGS = {
+    **_LTX2_5_INT8_CONFIGS,
+    "text_encoder": {"bits": 8, "sym": False, "group_size": -1, "weight_only": True},
+}
+
+# The small layers of the LTX-2.0 transformer: those of LTX-2.3 without the prompt modulation and the attention gates,
+# which LTX-2.0 does not have (NNCF rejects a pattern that matches no layer)
+_LTX2_0_SMALL_LAYERS = [
+    r"__module\.model\.(audio_)?time_embed\.",
+    r"__module\.model\.av_cross_attn_",
+    r"__module\.model\.(audio_)?proj_(in|out)/",
+]
+
+# The LTX-2.0 int8 config: the LTX-2.3 one, with the small layers of LTX-2.0. The caption projection of the LTX-2.0
+# transformer, which LTX-2.3 does not have, is int8_asym with group size 128 like the rest of the transformer.
+_LTX2_0_INT8_CONFIGS = {
+    **_LTX2_3_INT8_CONFIGS,
+    "transformer": {**_LTX2_3_INT8_CONFIGS["transformer"], "ignored_scope": {"patterns": _LTX2_0_SMALL_LAYERS}},
+}
+
 # Default configs for {2,3,4}-bit weight quantization
 _DEFAULT_2BIT_WQ_CONFIGS = {}
 
@@ -340,11 +463,6 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
                 "dataset": "textvqa",
                 "quant_method": OVQuantizationMethod.AWQ,
                 "scale_estimation": True,
-                "ignored_scope": {
-                    "patterns": [
-                        "__module\\.model\\.layers\\.\\d+\\.(mlp\\.(gate_up_proj|down_proj)|self_attn\\.(qkv_proj|o_proj))\\.lora_B\\.speech/ov_ext::linear/MatMul",
-                    ]
-                },
             },
             "text_embeddings_model": {"bits": 8, "sym": True, "weight_only": True},
             "audio_encoder_model": {"bits": 8, "sym": True, "weight_only": True},
@@ -603,6 +721,32 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
             "vision_embeddings_model": {"bits": 8, "sym": True, "weight_only": True},
         },
     },
+    "Qwen/Qwen4-35B-A3B": {
+        "quantization_configs": {
+            "lm_model": {
+                "config_class": "qwen4",
+                "first_stage": {
+                    "bits": 8,
+                    "sym": False,
+                    "weight_only": True,
+                    "ignored_scope": {"patterns": [".*mlp\\.experts.*"]},
+                },
+                "second_stage": {"bits": 4, "sym": False, "group_size": 64, "ratio": 1.0, "all_layers": True},
+            },
+            "mtp_model": {
+                "config_class": "qwen4",
+                "first_stage": {
+                    "bits": 8,
+                    "sym": False,
+                    "weight_only": True,
+                    "ignored_scope": {"patterns": [".*mlp\\.experts.*"]},
+                },
+                "second_stage": {"bits": 4, "sym": True, "group_size": 128, "ratio": 1.0, "all_layers": True},
+            },
+            "ngram_embeddings_model": {"bits": 4, "sym": True, "group_size": -1, "ratio": 1.0, "all_layers": True},
+        },
+        "default_config": {"bits": 8, "sym": False, "weight_only": True},
+    },
     "openbmb/MiniCPM5-2B": {
         "bits": 4,
         "sym": False,
@@ -657,6 +801,13 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
     # The hidden size, 3136, is not a multiple of 128: with the default group size, about half of the weights would
     # keep their original precision
     "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16": {"bits": 4, "sym": False, "group_size": 64},
+    "Lightricks/LTX-2": {
+        "quantization_configs": {
+            "transformer": {"bits": 4, "sym": True, "group_size": 32, "weight_only": True},
+            "connectors": {"bits": 4, "sym": True, "group_size": 32, "weight_only": True},
+            "text_encoder": {"bits": 4, "sym": False, "weight_only": True},
+        },
+    },
     "diffusers/LTX-2.3-Diffusers": {
         "quantization_configs": {
             "transformer": {"bits": 4, "sym": True, "group_size": 32, "weight_only": True},
@@ -665,85 +816,16 @@ _DEFAULT_4BIT_WQ_CONFIGS = {
         },
     },
     "Lightricks/LTX-2.5-Diffusers": {
-        "quantization_configs": {
-            "transformer": {"bits": 4, "sym": True, "group_size": 32, "weight_only": True},
-            "connectors": {"bits": 4, "sym": True, "group_size": 32, "weight_only": True},
-            "text_encoder": {"bits": 4, "sym": False, "weight_only": True},
-        },
+        "quantization_configs": {**_LTX2_5_INT4_CONFIGS, "prompt_enhancer": _LTX2_5_PROMPT_ENHANCER_CONFIG},
     },
 }
 
 _DEFAULT_8BIT_WQ_CONFIGS = {
     "Qwen/Qwen2.5-Coder-3B-Instruct": {"bits": 8, "sym": False, "dq_group_size": 128},
-    "diffusers/LTX-2.3-Diffusers": {
-        "quantization_configs": {
-            "transformer": {
-                "bits": 8,
-                "sym": True,
-                "group_size": 32,
-                "weight_only": True,
-                "ignored_scope": {
-                    "patterns": [
-                        r".*proj_in.*",  # patchify_proj, audio_patchify_proj
-                        r".*proj_out.*",  # proj_out, audio_proj_out
-                        r".*time_embed.*",  # adaln_single, audio_adaln_single
-                        r".*av_cross_attn_.*",  # av_ca_*_adaln_single
-                        r".*prompt_adaln.*",  # prompt_adaln_single, audio_prompt_adaln_single
-                    ],
-                },
-            },
-            "connectors": {
-                "bits": 8,
-                "sym": True,
-                "group_size": 32,
-                "weight_only": True,
-                "ignored_scope": {"patterns": [r".*text_proj_in"]},
-            },
-            "text_encoder": {"bits": 8, "sym": False, "weight_only": True},
-        },
-    },
+    "Lightricks/LTX-2": {"quantization_configs": _LTX2_0_INT8_CONFIGS},
+    "diffusers/LTX-2.3-Diffusers": {"quantization_configs": _LTX2_3_INT8_CONFIGS},
     "Lightricks/LTX-2.5-Diffusers": {
-        "quantization_configs": {
-            "transformer": {
-                "bits": 8,
-                "sym": True,
-                "group_size": 32,
-                "weight_only": True,
-                "ignored_scope": {
-                    "patterns": [
-                        r".*proj_in.*",  # patchify_proj, audio_patchify_proj
-                        r".*proj_out.*",  # proj_out, audio_proj_out
-                        r".*time_embed.*",  # adaln_single, audio_adaln_single
-                        r".*av_cross_attn_.*",  # av_ca_*_adaln_single
-                        r".*prompt_adaln.*",  # prompt_adaln_single, audio_prompt_adaln_single
-                    ],
-                },
-            },
-            "connectors": {
-                "bits": 8,
-                "sym": True,
-                "group_size": 32,
-                "weight_only": True,
-                "ignored_scope": {"patterns": [r".*text_proj_in"]},
-            },
-            "text_encoder": {"bits": 8, "sym": False, "weight_only": True},
-        },
-    },
-}
-
-# The int8 configs used instead of the ones above that need a newer NNCF version than the installed one
-_DEFAULT_8BIT_WQ_CONFIGS_FOR_OLDER_NNCF = {
-    "diffusers/LTX-2.3-Diffusers": {
-        "quantization_configs": {
-            "transformer": {"bits": 8, "sym": False, "weight_only": True},
-            "text_encoder": {"bits": 8, "sym": False, "weight_only": True},
-        },
-    },
-    "Lightricks/LTX-2.5-Diffusers": {
-        "quantization_configs": {
-            "transformer": {"bits": 8, "sym": False, "weight_only": True},
-            "text_encoder": {"bits": 8, "sym": False, "weight_only": True},
-        },
+        "quantization_configs": {**_LTX2_5_INT8_CONFIGS, "prompt_enhancer": _LTX2_5_PROMPT_ENHANCER_CONFIG},
     },
 }
 
@@ -939,14 +1021,12 @@ def get_default_quantization_config(
         quant_mode (`str`, *optional*):
             The quantization mode. Currently only "int8" value is supported.
     Returns:
-        Default quantization config for the given model if found and `None` otherwise. If the installed NNCF version
-        does not support the default config, the one registered for older NNCF versions is returned instead, if any.
+        Default quantization config for the given model if found and `None` otherwise.
     """
 
     if weight_format is None and quant_mode is None:
         raise ValueError("Either `weight_format` or `quant_mode` must be provided.")
 
-    configs_for_older_nncf = {}
     if weight_format == "int2":
         default_configs_dict = _DEFAULT_2BIT_WQ_CONFIGS
     elif weight_format == "int3":
@@ -955,23 +1035,12 @@ def get_default_quantization_config(
         default_configs_dict = _DEFAULT_4BIT_WQ_CONFIGS
     elif weight_format == "int8":
         default_configs_dict = _DEFAULT_8BIT_WQ_CONFIGS
-        configs_for_older_nncf = _DEFAULT_8BIT_WQ_CONFIGS_FOR_OLDER_NNCF
     elif quant_mode == "int8":
         default_configs_dict = _DEFAULT_INT8_FQ_CONFIGS
     else:
         return None
 
-    config = _find_model_config(model_id_or_path, default_configs_dict)
-    missing_nncf_version = _get_missing_nncf_version(config)
-    if missing_nncf_version is not None:
-        logger.warning(
-            f"The default {weight_format or quant_mode} config of {model_id_or_path} needs "
-            f"nncf>={missing_nncf_version}, so it is replaced with one that the installed nncf version supports, "
-            "which may keep less of the model quality. Please install the latest nncf version, e.g. with "
-            "`pip install -U nncf`."
-        )
-        config = _find_model_config(model_id_or_path, configs_for_older_nncf)
-    return config
+    return _find_model_config(model_id_or_path, default_configs_dict)
 
 
 def _find_model_config(model_id_or_path: str, default_configs_dict: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -991,29 +1060,6 @@ def _find_model_config(model_id_or_path: str, default_configs_dict: Dict[str, An
         if model_path.name == short_id:
             return config
 
-    return None
-
-
-def _get_missing_nncf_version(quantization_config: Optional[Dict[str, Any]]) -> Optional[str]:
-    """
-    Returns the NNCF version that the given quantization config needs if the installed NNCF version is older, and
-    `None` otherwise. So far, only group-wise int8 weight compression needs a newer NNCF version: NNCF supports it
-    since 3.5.0.
-    """
-    if quantization_config is None:
-        return None
-
-    if "quantization_configs" in quantization_config:  # a config per submodel
-        configs = quantization_config["quantization_configs"].values()
-    else:
-        configs = [quantization_config]
-    for config in configs:
-        # The data type of the weights is given either by `dtype` or by `bits`, which is 8 by default
-        is_int8 = (config.get("dtype") or f"int{config.get('bits', 8)}") == "int8"
-        # Only the release counts: a development build of NNCF 3.5.0 (3.5.0.dev0+<commit>) supports group-wise int8
-        # weight compression only if it includes the commit that added it, which its version does not tell
-        if is_int8 and config.get("group_size") not in (None, -1) and not is_nncf_version(">=", "3.5.0"):
-            return "3.5.0"
     return None
 
 
@@ -1855,7 +1901,7 @@ class OVConfig(BaseConfig):
             dtype = "_".join(dtypes)
         elif isinstance(quantization_config, _GPTOSSQuantizationConfig):
             dtype = "int4"
-        elif isinstance(quantization_config, _MiniCPMOCRQuantizationConfig):
+        elif isinstance(quantization_config, _TwoStageQuantizationConfig):
             dtype = quantization_config.first_stage.dtype
         else:
             raise ValueError(f"Unsupported type of quantization config: {type(quantization_config)}")
@@ -2106,22 +2152,9 @@ class _GPTOSSQuantizationConfig(QuantizationConfigMixin):
         return result
 
 
-class _MiniCPMOCRQuantizationConfig(OVQuantizationConfigBase):
-    CONFIG_CLASS = "minicpm_ocr"
-
-    # Settings of the two compression passes for the language model of openbmb/MiniCPM-OCR-1.0
-    DEFAULT_FIRST_STAGE = {
-        "bits": 4,
-        "sym": False,
-        "group_size": 64,
-        "ratio": 1.0,
-        "dataset": "textvqa",
-        "num_samples": 32,
-        "quant_method": OVQuantizationMethod.AWQ,
-        "scale_estimation": True,
-        # MLP weights are kept in original precision at the first stage and quantized to int8 at the second
-        "ignored_scope": {"patterns": [".*mlp\\.(gate_proj|up_proj|down_proj)/.*"]},
-    }
+class _TwoStageQuantizationConfig(OVQuantizationConfigBase):
+    CONFIG_CLASS = None
+    DEFAULT_FIRST_STAGE = None
     DEFAULT_SECOND_STAGE = {"bits": 8, "sym": False, "weight_only": True}
 
     def __init__(
@@ -2130,7 +2163,6 @@ class _MiniCPMOCRQuantizationConfig(OVQuantizationConfigBase):
         second_stage: Optional[Union[Dict, OVWeightQuantizationConfig]] = None,
         **kwargs,
     ):
-        """Two-pass weight compression config for the language model of openbmb/MiniCPM-OCR-1.0."""
         kwargs.pop("config_class", None)
         first_stage = self.DEFAULT_FIRST_STAGE if first_stage is None else first_stage
         second_stage = self.DEFAULT_SECOND_STAGE if second_stage is None else second_stage
@@ -2152,6 +2184,28 @@ class _MiniCPMOCRQuantizationConfig(OVQuantizationConfigBase):
         return result
 
 
+class _MiniCPMOCRQuantizationConfig(_TwoStageQuantizationConfig):
+    CONFIG_CLASS = "minicpm_ocr"
+
+    # Settings of the two compression passes for the language model of openbmb/MiniCPM-OCR-1.0
+    DEFAULT_FIRST_STAGE = {
+        "bits": 4,
+        "sym": False,
+        "group_size": 64,
+        "ratio": 1.0,
+        "dataset": "textvqa",
+        "num_samples": 32,
+        "quant_method": OVQuantizationMethod.AWQ,
+        "scale_estimation": True,
+        # MLP weights are kept in original precision at the first stage and quantized to int8 at the second
+        "ignored_scope": {"patterns": [".*mlp\\.(gate_proj|up_proj|down_proj)/.*"]},
+    }
+
+
+class _Qwen4QuantizationConfig(_TwoStageQuantizationConfig):
+    CONFIG_CLASS = "qwen4"
+
+
 def _quantization_config_from_dict(config_dict: Dict[str, Any]) -> OVQuantizationConfigBase:
     """
     Helper function to create a quantization config from a dictionary.
@@ -2165,9 +2219,9 @@ def _quantization_config_from_dict(config_dict: Dict[str, Any]) -> OVQuantizatio
     if "quantization_configs" in config_dict:
         return OVPipelineQuantizationConfig.from_dict(config_dict)
 
-    # Check for MiniCPM-OCR quantization config
-    if config_dict.get("config_class") == _MiniCPMOCRQuantizationConfig.CONFIG_CLASS:
-        return _MiniCPMOCRQuantizationConfig.from_dict(config_dict)
+    for config_cls in _TwoStageQuantizationConfig.__subclasses__():
+        if config_dict.get("config_class") == config_cls.CONFIG_CLASS:
+            return config_cls.from_dict(config_dict)
 
     # Check for GPT-OSS quantization config
     if "quantization_config1" in config_dict and "quantization_config2" in config_dict:

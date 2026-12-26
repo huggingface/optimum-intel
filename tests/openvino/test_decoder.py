@@ -2,11 +2,14 @@ import copy
 import gc
 import os
 import unittest
+from pathlib import Path
 
+import openvino as ov
 import pytest
 import torch
 from parameterized import parameterized
 from transformers import (
+    AutoConfig,
     AutoModelForCausalLM,
     AutoTokenizer,
     GenerationConfig,
@@ -27,13 +30,21 @@ from utils_tests import (
     get_supported_model_for_library,
     mock_torch_cuda_is_available,
     patch_awq_for_inference,
+    random_gemma4_assistant_inputs,
 )
 
+from optimum.exporters.openvino import main_export
 from optimum.exporters.openvino.model_patcher import patch_update_causal_mask
 from optimum.exporters.openvino.utils import ONNX_SUPPORTED_ARCHITECTURES
 from optimum.exporters.tasks import TasksManager
-from optimum.intel import OVModelForCausalLM, OVModelForSequenceClassification
-from optimum.intel.openvino.utils import _print_compiled_model_properties
+from optimum.intel import OVAssistantForCausalLM, OVConfig, OVModelForCausalLM, OVModelForSequenceClassification
+from optimum.intel.openvino.modeling_mtp_assistant import (
+    ASSISTANT_INPUT_NAMES,
+    ASSISTANT_OUTPUT_NAMES,
+    OVGemma4AssistantForCausalLM,
+    is_gemma4_assistant,
+)
+from optimum.intel.openvino.utils import TemporaryDirectory, _print_compiled_model_properties
 from optimum.intel.pipelines import pipeline as optimum_pipeline
 from optimum.intel.utils.import_utils import (
     is_compressed_tensors_available,
@@ -326,6 +337,10 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         }
         # muse_glimmer_assistant is a DFlash drafter without an lm_head, tested in test_dflash.py and test_genai.py
         supported_architectures.discard("muse_glimmer_assistant")
+        # gemma4 text config is the language model of the Gemma4 VLM, tested in the seq2seq group
+        supported_architectures.discard("gemma4")
+        # gemma4_assistant is a stateless MTP draft model, tested in OVGemma4AssistantIntegrationTest
+        supported_architectures.discard("gemma4_assistant")
 
         supported_architectures -= ONNX_SUPPORTED_ARCHITECTURES
         untested_architectures = supported_architectures - tested_architectures
@@ -1138,3 +1153,133 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         del transformers_model
         del ov_model
         gc.collect()
+
+
+# `global_head_dim` / `num_global_key_value_heads` are read from the text config, which transformers >= 5.9 no longer exposes
+@unittest.skipUnless(
+    is_transformers_version(">=", "5.8") and is_transformers_version("<", "5.9"),
+    "Gemma4 assistant tests are only run with transformers 5.8",
+)
+class OVGemma4AssistantIntegrationTest(unittest.TestCase):
+    """The stateless Gemma4 MTP assistant: export, the exported contract, inference against transformers."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.model_id = MODEL_NAMES["gemma4_assistant"]
+        cls.config = AutoConfig.from_pretrained(cls.model_id)
+        cls.reference = AutoModelForCausalLM.from_pretrained(cls.model_id, dtype=torch.float32).eval()
+
+    def _export(self, tmpdir, **kwargs):
+        # float32 keeps the comparison with transformers tight
+        main_export(self.model_id, output=tmpdir, task="text-generation", ov_config=OVConfig(dtype="fp32"), **kwargs)
+        return Path(tmpdir)
+
+    def test_export_contract(self):
+        text_config = self.config.get_text_config()
+        with TemporaryDirectory() as tmpdir:
+            model = ov.Core().read_model(self._export(tmpdir) / "openvino_model.xml")
+
+            self.assertEqual(tuple(port.get_any_name() for port in model.inputs), ASSISTANT_INPUT_NAMES)
+            self.assertEqual(tuple(port.get_any_name() for port in model.outputs), ASSISTANT_OUTPUT_NAMES)
+            # the key/value states come from the target, so the assistant keeps no state
+            self.assertEqual(len(model.get_variables()), 0)
+
+            shapes = {port.get_any_name(): port.get_partial_shape() for port in model.inputs}
+            shapes.update({port.get_any_name(): port.get_partial_shape() for port in model.outputs})
+            num_global_kv_heads = text_config.num_global_key_value_heads or text_config.num_key_value_heads
+            expected = {
+                "inputs_embeds": [-1, -1, 2 * self.config.backbone_hidden_size],
+                "position_ids": [-1, -1],
+                "attention_mask": [-1, -1],
+                "full_attention_key": [-1, num_global_kv_heads, -1, text_config.global_head_dim],
+                "full_attention_value": [-1, num_global_kv_heads, -1, text_config.global_head_dim],
+                "sliding_attention_key": [-1, text_config.num_key_value_heads, -1, text_config.head_dim],
+                "sliding_attention_value": [-1, text_config.num_key_value_heads, -1, text_config.head_dim],
+                "logits": [-1, -1, text_config.vocab_size],
+                "last_hidden_state": [-1, -1, self.config.backbone_hidden_size],
+            }
+            for name, expected_shape in expected.items():
+                actual = [dim.get_length() if dim.is_static else -1 for dim in shapes[name]]
+                self.assertEqual(actual, expected_shape, name)
+
+    def test_export_has_no_constant_folded_masked_embedder(self):
+        # The logits outside of the clusters selected by the masked embedder are filled with a value computed from
+        # the inputs. Frozen by tracing, it would be a constant of the dummy inputs of the export: the fill must
+        # follow the logits of the selected clusters.
+        with TemporaryDirectory() as tmpdir:
+            model = OVGemma4AssistantForCausalLM.from_pretrained(self._export(tmpdir), ov_config=F32_CONFIG)
+            inputs = random_gemma4_assistant_inputs(self.config, batch_size=1, kv_length=6)
+            scaled = dict(inputs)
+            scaled["inputs_embeds"] = inputs["inputs_embeds"] * 4.0
+            logits = model(**inputs).logits
+            scaled_logits = model(**scaled).logits
+            # not the same fill value for different inputs
+            self.assertNotEqual(logits.min().item(), scaled_logits.min().item())
+
+    def test_loading_dispatches_to_gemma4_assistant(self):
+        self.assertTrue(is_gemma4_assistant(self.model_id))
+        with TemporaryDirectory() as tmpdir, TemporaryDirectory() as saved_dir:
+            self._export(tmpdir)
+            for model_class in (OVGemma4AssistantForCausalLM, OVAssistantForCausalLM):
+                with self.subTest(model_class=model_class.__name__):
+                    model = model_class.from_pretrained(tmpdir, ov_config=F32_CONFIG)
+                    self.assertIsInstance(model, OVGemma4AssistantForCausalLM)
+
+            # export on the fly, save and load again
+            model = OVAssistantForCausalLM.from_pretrained(self.model_id, export=True, ov_config=F32_CONFIG)
+            self.assertIsInstance(model, OVGemma4AssistantForCausalLM)
+            model.save_pretrained(saved_dir)
+            self.assertTrue((Path(saved_dir) / "openvino_model.xml").is_file())
+            reloaded = OVAssistantForCausalLM.from_pretrained(saved_dir, ov_config=F32_CONFIG)
+            self.assertIsInstance(reloaded, OVGemma4AssistantForCausalLM)
+            inputs = random_gemma4_assistant_inputs(self.config, batch_size=1, kv_length=6)
+            self.assertTrue(torch.equal(model(**inputs).logits, reloaded(**inputs).logits))
+
+    def test_rejects_a_model_that_is_not_an_assistant(self):
+        with TemporaryDirectory() as tmpdir:
+            OVModelForCausalLM.from_pretrained(MODEL_NAMES["gpt2"], export=True).save_pretrained(tmpdir)
+            self.assertFalse(is_gemma4_assistant(tmpdir))
+            with self.assertRaisesRegex(ValueError, "not a Gemma4 assistant"):
+                OVGemma4AssistantForCausalLM.from_pretrained(tmpdir)
+
+    def test_inference_matches_transformers(self):
+        # one exported model serves different batch sizes and cache lengths
+        with TemporaryDirectory() as tmpdir:
+            model = OVGemma4AssistantForCausalLM.from_pretrained(self._export(tmpdir), ov_config=F32_CONFIG)
+            for batch_size, kv_length in (
+                (1, 6),
+                (2, 17),  # batch with left padding
+                (1, 64),
+                (3, 11),
+                (1, 6),  # back to the first shapes
+                (1, 600),  # the sliding-attention cache of the target is shorter than the sequence
+            ):
+                with self.subTest(batch_size=batch_size, kv_length=kv_length):
+                    # the assistant drafts from a single position
+                    inputs = random_gemma4_assistant_inputs(self.config, batch_size, kv_length, query_length=1)
+                    with torch.no_grad():
+                        expected = self.reference(**inputs)
+                    result = model(**inputs)
+
+                    self.assertEqual(result.logits.shape, expected.logits.shape)
+                    self.assertEqual(result.last_hidden_state.shape, expected.last_hidden_state.shape)
+                    self.assertTrue(
+                        torch.allclose(result.last_hidden_state, expected.last_hidden_state, atol=1e-4, rtol=1e-3),
+                        f"max |diff| of last_hidden_state: "
+                        f"{(result.last_hidden_state - expected.last_hidden_state).abs().max()}",
+                    )
+                    self.assertTrue(
+                        torch.allclose(result.logits, expected.logits, atol=1e-4, rtol=1e-3),
+                        f"max |diff| of logits: {(result.logits - expected.logits).abs().max()}",
+                    )
+                    # the same tokens are drafted
+                    self.assertTrue(torch.equal(result.logits.argmax(-1), expected.logits.argmax(-1)))
+
+    def test_attention_mask_is_optional(self):
+        inputs = random_gemma4_assistant_inputs(self.config, batch_size=1, kv_length=8)
+        with TemporaryDirectory() as tmpdir:
+            model = OVGemma4AssistantForCausalLM.from_pretrained(self._export(tmpdir), ov_config=F32_CONFIG)
+            with_mask = model(**inputs)
+            inputs.pop("attention_mask")
+            without_mask = model(**inputs)
+        self.assertTrue(torch.equal(with_mask.logits, without_mask.logits))

@@ -6914,10 +6914,14 @@ class Phi4MMLanguageModelPatcher(OVDecoderModelPatcher):
         model: "PreTrainedModel",
         model_kwargs: Optional[Dict[str, Any]] = None,
     ):
-        if hasattr(model.config, "vision_lora") and model.config.vision_lora is not None:
-            model.set_lora_adapter("vision")
-        if hasattr(model.config, "speech_lora") and model.config.speech_lora is not None:
-            model.set_lora_adapter("speech")
+        # The remote-code model wraps the language model with "vision" and "speech" LoRA adapters.
+        # They are disabled, so only the base weights are exported (as the original model does for text-only inputs).
+        # The adapters are expected to be applied at runtime, e.g. with the OpenVINO GenAI LoRA API.
+        if (
+            getattr(model.config, "vision_lora", None) is not None
+            or getattr(model.config, "speech_lora", None) is not None
+        ):
+            model.unset_lora_adapter()
 
         # Adopted from https://github.com/huggingface/transformers/blob/v4.51.3/src/transformers/models/phi4_multimodal/modeling_phi4_multimodal.py#L2156-L2178
         # moved audio and vision features processing outside model
@@ -10946,8 +10950,9 @@ class DFlash2MarkovHeadForExport(MarkovHeadForExport):
         self.config = config
         self.hidden_projection = candidate_selector.hidden_projection
         dflash_config = parse_and_validate_dflash_config(config, expected_version=2).values
-        self.output_multiplier = dflash_config.get("output_multiplier", 1.0)
-        self.final_logit_softcapping = dflash_config.get("final_logit_softcapping", 0.0)
+        # checkpoints may store these fields as null
+        self.output_multiplier = dflash_config.get("output_multiplier") or 1.0
+        self.final_logit_softcapping = dflash_config.get("final_logit_softcapping") or 0.0
         # 16-bit export keeps module weights in checkpoint precision but casts bare parameters to float32.
         self.predecessor_lookup = nn.Embedding.from_pretrained(candidate_selector.predecessor_codebook, freeze=True)
         self.successor_lookup = nn.Embedding.from_pretrained(candidate_selector.successor_codebook, freeze=True)
@@ -11780,6 +11785,45 @@ def gemma4_unified_lm_forward(
         present_key_values = postprocess_past_key_values(key_values)
         outputs_dict["past_key_values"] = present_key_values
     return tuple([value if not isinstance(value, list) else tuple(value) for value in outputs_dict.values()])
+
+
+# The fill value of the logits outside of the selected clusters stays a tensor.
+# `.item()` in the original code freezes the fill value in the traced graph as a constant computed
+# from the dummy inputs, which is wrong for any other input.
+# Original code: https://github.com/huggingface/transformers/blob/v5.8.0/src/transformers/models/gemma4_assistant/modeling_gemma4_assistant.py#L58
+def gemma4_assistant_masked_embedder_forward(self, hidden_states, lm_head_weight):
+    batch, seq_len = hidden_states.shape[:2]
+    centroid_logits = self.centroids(hidden_states)
+
+    _, top_k_indices = torch.topk(centroid_logits, k=self.centroid_intermediate_top_k, dim=-1)
+    canonical_positions_per_cluster = self.token_ordering.long().view(self.num_centroids, self.vocab_size_per_centroid)
+    selected_canonical = canonical_positions_per_cluster[top_k_indices]
+
+    selected_flat = selected_canonical.reshape(-1)
+    selected_embeddings = lm_head_weight[selected_flat].view(
+        batch, seq_len, self.centroid_intermediate_top_k * self.vocab_size_per_centroid, self.hidden_size
+    )
+    selected_logits = (hidden_states.unsqueeze(-2) @ selected_embeddings.transpose(-1, -2)).squeeze(-2)
+    mask_value = selected_logits.min() - 1.0
+
+    output = mask_value.to(hidden_states.dtype).expand(batch, seq_len, self.vocab_size).clone()
+    scatter_idx = selected_canonical.view(batch, seq_len, -1)
+    return output.scatter_(dim=-1, index=scatter_idx, src=selected_logits)
+
+
+class Gemma4AssistantModelPatcher(ModelPatcher):
+    def __enter__(self):
+        super().__enter__()
+        # the masked embedder is only present when the assistant uses ordered embeddings
+        masked_embedding = getattr(self._model, "masked_embedding", None)
+        if masked_embedding is not None:
+            masked_embedding.forward = types.MethodType(gemma4_assistant_masked_embedder_forward, masked_embedding)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        masked_embedding = getattr(self._model, "masked_embedding", None)
+        if masked_embedding is not None:
+            del masked_embedding.forward
 
 
 class Gemma4UnifiedLMModelPatcher(Gemma3LMModelPatcher):
