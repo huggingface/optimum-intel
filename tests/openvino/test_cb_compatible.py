@@ -192,7 +192,9 @@ class OVContinuousBatchingCompatibilityTest(unittest.TestCase):
         attention_layer_types = [layer_type for layer_type in config.layer_types if layer_type != "conv"]
         expected = [config.sliding_window if t == "sliding_attention" else 0 for t in attention_layer_types]
         # the window may be extracted as a constant expression (e.g. Multiply(Convert(-window), -1) for masks built by
-        # transformers), which the plugins fold at compile time: fold it here as well before reading the value
+        # transformers), which the plugins fold at compile time: fold it here as well before reading the value, on a
+        # clone so that the model checked by the other assertions is left unchanged
+        model = model.clone()
         manager = Manager()
         manager.register_pass(ConstantFolding())
         manager.run_passes(model)
