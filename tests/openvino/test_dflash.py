@@ -725,6 +725,17 @@ class DFlash2ExportTest(unittest.TestCase):
         unset_options_config.dflash_config.update(tap_mode=None, no_rope_layers=[])
         self.assertEqual(parse_and_validate_dflash_config(unset_options_config).version, 2)
 
+        # the options of the published Mistral 5 Nano draft: tap_mode is nested and no_rope_layers is flat
+        options_config = deepcopy(config)
+        options_config.no_rope_layers = [1]
+        options_config.dflash_config.update(tap_mode="block_readout")
+        values = parse_and_validate_dflash_config(options_config).values
+        self.assertEqual((values["no_rope_layers"], values["tap_mode"]), ([1], "block_readout"))
+
+        qwen4_config = deepcopy(config)
+        qwen4_config.dflash_config["feature_tap_mode"] = "attn_mix"
+        self.assertEqual(parse_and_validate_dflash_config(qwen4_config).values["feature_tap_mode"], "attn_mix")
+
         v1_config = deepcopy(config)
         v1_config.architectures = ["DFlashDraftModel"]
         self.assertEqual(parse_and_validate_dflash_config(v1_config).version, 1)
@@ -741,8 +752,16 @@ class DFlash2ExportTest(unittest.TestCase):
             ("mask_token_id", {}, {"mask_token_id": 151936}, "mask_token_id"),
             ("flat_conflict", {"selector_rank": 9}, {}, "conflicting nested and flat"),
             ("model_type", {"model_type": "muse_glimmer"}, {}, "only Qwen3"),
-            ("tap_mode", {}, {"tap_mode": "block_readout"}, "does not support.*tap_mode='block_readout'"),
-            ("no_rope_layers", {"no_rope_layers": [1]}, {}, r"does not support.*no_rope_layers=\[1\]"),
+            ("tap_mode", {}, {"tap_mode": "readout"}, "v2 export does not support tap_mode='readout'"),
+            (
+                "tap_mode_v1",
+                {"architectures": ["DFlashDraftModel"]},
+                {"tap_mode": "readout"},
+                "v1 export does not support tap_mode='readout'",
+            ),
+            ("feature_tap_mode", {}, {"feature_tap_mode": "hc_mean"}, "does not support feature_tap_mode='hc_mean'"),
+            ("no_rope_layer_index", {"no_rope_layers": [2]}, {}, r"no_rope_layers must be .*got \[2\]"),
+            ("no_rope_layer_flags", {"no_rope_layers": [1, 1]}, {}, r"no_rope_layers must be .*got \[1, 1\]"),
             ("architectures", {"architectures": ["Qwen3ForCausalLM", "DFlash2DraftModel"]}, {}, "architectures"),
         )
     )
@@ -757,6 +776,39 @@ class DFlash2ExportTest(unittest.TestCase):
                 config.dflash_config[name] = value
         with self.assertRaisesRegex(ValueError, error):
             parse_and_validate_dflash_config(config)
+
+    def test_no_rope_layers_have_no_positions(self):
+        """A layer of no_rope_layers gives the output of a rotary layer whose positions are all 0."""
+        config = self._config()
+        num_layers = config.num_hidden_layers
+        config.no_rope_layers = [num_layers - 1]
+        model = Qwen3DFlash2ForCausalLM.from_pretrained(MODEL_NAMES["qwen3_dflash2"], config=config).eval()
+        self.assertEqual([layer.self_attn.use_rope for layer in model.layers], [True] * (num_layers - 1) + [False])
+
+        context_length, block_length = 5, 4
+        length = context_length + block_length
+        generator = torch.manual_seed(0)
+        num_taps = len(config.dflash_config["target_layer_ids"])
+        inputs = {
+            "inputs_embeds": torch.randn(1, length, config.hidden_size, generator=generator),
+            "hidden_states": torch.randn(1, length, num_taps * config.hidden_size, generator=generator),
+            "position_ids": torch.arange(length)[None],
+            "attention_mask": torch.ones(1, length, dtype=torch.int64),
+            "token_type_ids": torch.tensor([[0] * context_length + [1] * block_length]),
+        }
+
+        def zero_positions(module, args, kwargs):
+            cos, sin = kwargs["position_embeddings"]
+            return args, {**kwargs, "position_embeddings": (torch.ones_like(cos), torch.zeros_like(sin))}
+
+        reference = self._model()
+        with torch.no_grad():
+            with_positions = reference(**inputs, use_cache=False).last_hidden_state
+            reference.layers[-1].self_attn.register_forward_pre_hook(zero_positions, with_kwargs=True)
+            expected = reference(**inputs, use_cache=False).last_hidden_state
+            actual = model(**inputs, use_cache=False).last_hidden_state
+        torch.testing.assert_close(actual, expected)
+        self.assertGreater((with_positions - expected).abs().max(), 1e-3)
 
     def test_grouped_dynamic_convolution_reference_parity(self):
         model = self._model()
@@ -931,17 +983,20 @@ class DFlashPagedAttentionTest(unittest.TestCase):
 
     # A DSpark draft has the DFlash backbone. The DFlash-2 draft has grouped-query attention, as the released drafts,
     # so the converted graph covers the K/V head expansion, and base kernels that reach the previous rows.
-    VARIANTS = (("qwen3_dflash",), ("qwen3_dflash2",))
+    # In the last variant, the full attention layer has no position embeddings, as in the Mistral 5 Nano draft.
+    VARIANTS = (("qwen3_dflash", None), ("qwen3_dflash2", None), ("qwen3_dflash2", [1]))
 
     @staticmethod
-    def _model(model_name):
+    def _model(model_name, no_rope_layers=None):
         model_path = MODEL_NAMES[model_name]
+        config = AutoConfig.from_pretrained(model_path)
         return load_native_draft_model(
-            AutoConfig.from_pretrained(model_path).architectures[0],
+            config.architectures[0],
             model_path,
             layer_types=["sliding_attention", "full_attention"],
             use_sliding_window=True,
             sliding_window=_SLIDING_WINDOW,
+            dflash_config={**config.dflash_config, "no_rope_layers": no_rope_layers},
         ).eval()
 
     @staticmethod
@@ -1048,8 +1103,8 @@ class DFlashPagedAttentionTest(unittest.TestCase):
         }
 
     @parameterized.expand(VARIANTS)
-    def test_per_row_draft_reads_each_input_only_in_its_rows(self, model_name):
-        model = self._model(model_name)
+    def test_per_row_draft_reads_each_input_only_in_its_rows(self, model_name, no_rope_layers):
+        model = self._model(model_name, no_rope_layers)
         torch.manual_seed(2)
         inputs = _per_row_inputs(model.config, context_length=5, block_length=4, committed_length=0)
         is_block = inputs["token_type_ids"][..., None] == 1
@@ -1070,9 +1125,10 @@ class DFlashPagedAttentionTest(unittest.TestCase):
         self.assertFalse(torch.allclose(context_output, reference))
 
     @parameterized.expand(VARIANTS)
-    def test_paged_backend_matches_pytorch(self, model_name):
-        model = self._model(model_name)
+    def test_paged_backend_matches_pytorch(self, model_name, no_rope_layers):
+        model = self._model(model_name, no_rope_layers)
         config = model.config
+        self.assertEqual([i for i, x in enumerate(model.layers) if not x.self_attn.use_rope], no_rope_layers or [])
         torch.manual_seed(3)
         sequences = []
         for steps in _DRAFT_STEPS:

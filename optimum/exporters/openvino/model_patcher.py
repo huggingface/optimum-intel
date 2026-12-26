@@ -10233,6 +10233,7 @@ class Qwen3DFlashAttention(Qwen3Attention):
     def __init__(self, config: "Qwen3Config", layer_idx: int):
         super().__init__(config, layer_idx)
         self.is_causal = False
+        self.use_rope = True
 
     def forward(
         self,
@@ -10255,13 +10256,16 @@ class Qwen3DFlashAttention(Qwen3Attention):
         key_states = self.k_norm(self.k_proj(hidden_states).view(kv_shape)).transpose(1, 2)
         value_states = self.v_proj(hidden_states).view(kv_shape).transpose(1, 2)
         cos, sin = position_embeddings
-        key_states = key_states * cos.unsqueeze(1) + qwen3_rotate_half(key_states) * sin.unsqueeze(1)
+        if self.use_rope:
+            key_states = key_states * cos.unsqueeze(1) + qwen3_rotate_half(key_states) * sin.unsqueeze(1)
 
         # queries for the block rows only, with RoPE at their positions
         query_shape = (1, block_states.shape[0], num_heads, self.head_dim)
         query_states = self.q_norm(self.q_proj(block_states).view(query_shape)).transpose(1, 2)
-        block_cos, block_sin = (t.flatten(0, 1).index_select(0, block_rows)[None] for t in (cos, sin))
-        query_states = query_states * block_cos.unsqueeze(1) + qwen3_rotate_half(query_states) * block_sin.unsqueeze(1)
+        if self.use_rope:
+            block_cos, block_sin = (t.flatten(0, 1).index_select(0, block_rows)[None] for t in (cos, sin))
+            rotated = qwen3_rotate_half(query_states)
+            query_states = query_states * block_cos.unsqueeze(1) + rotated * block_sin.unsqueeze(1)
         # zero queries for the context rows: attention needs one query per key row
         all_queries = query_states.new_zeros(batch_size * seq_len, num_heads, self.head_dim)
         all_queries.index_put_((block_rows,), query_states.transpose(1, 2)[0])
@@ -10365,6 +10369,8 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
         self.layers = nn.ModuleList(
             [self.decoder_layer_class(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
+        for layer_idx in dflash_config.get("no_rope_layers") or []:
+            self.layers[layer_idx].self_attn.use_rope = False
         self.target_layer_ids = dflash_config.get("target_layer_ids", [])
         self.norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = Qwen3RotaryEmbedding(config)
