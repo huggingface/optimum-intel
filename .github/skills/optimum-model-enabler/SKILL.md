@@ -332,7 +332,8 @@ Omni exception: for `any-to-any` models, do not add the local helper or map
 Follow the Hub-fixture default in
 [any-to-any.md](../tasks/any-to-any.md#repository-tests) instead.
 
-Do not upload new tiny models to the Hub. Outside the omni exception, reuse a
+Do not upload new tiny models to the Hub; save them locally as described above.
+Outside the omni exception, reuse a
 Hub fixture only when it predates the support and is already the established
 repository fixture.
 Diffusers pipelines are another exception: their fixtures are Hub repositories

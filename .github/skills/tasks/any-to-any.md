@@ -10,12 +10,13 @@ This guide adds the task-specific steps and links there.
 `any-to-any` is the Hugging Face Hub `pipeline_tag` of omni models, not an
 export task. Export every omni model with `--task image-text-to-text`
 ([Task key and export command](../optimum-model-enabler/omni-speech-output.md#task-key-and-export-command)).
-Do not register an `any-to-any` export task or pass `--task any-to-any`.
-That needs a change in optimum core first (#1700).
+Do not register an `any-to-any` export task or pass `--task any-to-any`;
+pass `--task image-text-to-text`. An `any-to-any` export task needs a change
+in optimum core first.
 
 Classify the speech path as class A (two-stage, thinker then talker, e.g.
-`qwen3_omni_moe`, #1700) or class B (in-stream speech, e.g. `lfm3_omni`,
-#2087), record the items under
+`qwen3_omni_moe`) or class B (in-stream speech, e.g. `lfm3_omni`), record
+the items under
 [Record in the analysis report](../optimum-model-enabler/omni-speech-output.md#record-in-the-analysis-report),
 and implement with [optimum-model-enabler](../optimum-model-enabler/SKILL.md).
 
@@ -27,17 +28,16 @@ before installing anything. Pins for the worked examples:
 
 | Model | `TRANSFORMERS_SPEC` | Source |
 |---|---|---|
-| Qwen3-Omni MoE (`qwen3_omni_moe`) | `transformers==5.1.0` (export works from 5.0, tests need 5.1) | `Qwen3OmniMoeOpenVINOConfig`, openvino.genai #4575 |
+| Qwen3-Omni MoE (`qwen3_omni_moe`) | `transformers==5.1.0` (export works from 5.0, tests need 5.1) | `Qwen3OmniMoeOpenVINOConfig` |
 | LFM3-Omni (`lfm3_omni`) | `transformers==5.20.0` | `LFM3OmniOpenVINOConfig` |
-| dense Qwen3-Omni (`qwen3_omni`) | does not load on 5.1.0; set `OPTIMUM_INTEL_REF` to the #1640 head SHA | #1640 |
 
 - `LFM3OmniOpenVINOConfig` pins MIN = MAX = `"5.20.0"`, so
   `check_transformers_version_compatibility` (`optimum/exporters/openvino/utils.py`)
   rejects 5.20.2. openvino.genai CI uses 5.20.2 for its own tests only.
 - The LFM3 pin exceeds `setup.py`'s `transformers<5.16`; `pip check` failing is expected.
-- For unmerged support, set `OPTIMUM_INTEL_REF` to the PR head commit SHA (fork
-  branch names are not refs in `huggingface/optimum-intel`) and
-  `TRANSFORMERS_SPEC` to that PR's pin. Different pins need separate environments.
+- To use optimum-intel code that is not on `main`, set `OPTIMUM_INTEL_REF` to its
+  commit SHA (fork branch names are not refs in `huggingface/optimum-intel`) and
+  `TRANSFORMERS_SPEC` to that commit's pin. Different pins need separate environments.
 
 ## Repository tests
 
@@ -47,7 +47,8 @@ then add the omni coverage under
 
 The fixture default for omni models is a Hub fixture named
 `optimum-intel-internal-testing/tiny-random-<name>`, as for both existing omni
-fixtures. #1700 rejected a local fixture module under `tests/openvino/models/`.
+fixtures. Do not add a local fixture module under `tests/openvino/models/`;
+register the Hub fixture instead.
 Use a local `_create_tiny_<model_type>_model()` helper only when the
 maintainer requested it in the task. Agents never upload, so:
 
@@ -145,8 +146,8 @@ for i, r in enumerate(ref, 1):
 print(f"duration={len(wave) / 24000:.1f}s WER={row[-1] / max(len(ref), 1):.2f} ASR={heard!r}")
 ```
 
-The snippet follows the #1700 PR-body sample. Take model-specific speech
-kwargs and defaults from the analysis report. WWB speech scoring is a known gap.
+Take model-specific speech kwargs and defaults from the analysis report. WWB
+speech scoring is a known gap.
 
 Accept the run when:
 
@@ -157,4 +158,4 @@ Accept the run when:
 4. HF parity holds per the parity rule for the model's class.
 
 Record the [known gaps](../optimum-model-enabler/omni-speech-output.md#known-gaps)
-in the report. Do not implement them as part of the enablement.
+in the report instead of implementing them as part of the enablement.
