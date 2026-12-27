@@ -197,6 +197,19 @@ Besides weight-only quantization, you can also apply [full model quantization](o
 
 For some models we maintain a set of [default quantization configs](https://github.com/huggingface/optimum-intel/blob/main/optimum/intel/openvino/configuration.py). To apply a default 4-bit weight-only quantization one should provide `--weight-format int4` without any additional arguments. For int8 weight & activation quantization it should be `--quant-mode int8`.
 
+### Export an AutoRound checkpoint
+
+For a symmetric INT4 AutoRound checkpoint packed as `auto_round:auto_gptq`, install
+`gptqmodel` and `accelerate` and use the usual export command. The exporter reads
+the existing packed weights through the GPTQ loader without a calibration dataset.
+
+```bash
+optimum-cli export openvino --model Intel/Qwen3-8B-int4-AutoRound --task text-generation-with-past qwen3-ov/
+```
+
+This path supports uniform weight-only quantization with group sizes of 16, 32, 64 or 128.
+Other packing formats, per-layer overrides, and quantized activations are unsupported.
+
 ## When loading your model
 
 You can also load your PyTorch checkpoint and convert it to the OpenVINO format on-the-fly, by setting `export=True` when loading your model.
