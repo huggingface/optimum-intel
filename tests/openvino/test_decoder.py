@@ -1149,6 +1149,43 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         del ov_model
         gc.collect()
 
+    @parameterized.expand(("llama", "olmo2"))
+    def test_dynamic_ntk_rope_support(self, model_arch):
+        """The frequencies of dynamic NTK RoPE depend on the sequence length once it exceeds max_position_embeddings."""
+        max_position_embeddings = 32
+        config = AutoConfig.for_model(
+            model_arch,
+            vocab_size=99,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=max_position_embeddings,
+            rope_scaling={"type": "dynamic", "factor": 2.0},
+        )
+        set_seed(SEED)
+
+        with TemporaryDirectory() as tmp_dir:
+            AutoModelForCausalLM.from_config(config).save_pretrained(tmp_dir)
+            ov_model = OVModelForCausalLM.from_pretrained(
+                tmp_dir, export=True, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
+            )
+
+            for seq_length in (max_position_embeddings - 8, max_position_embeddings + 1, 4 * max_position_embeddings):
+                with self.subTest(seq_length=seq_length):
+                    # transformers keeps the last computed frequencies in the module, so start from a new model
+                    transformers_model = AutoModelForCausalLM.from_pretrained(tmp_dir).eval()
+                    tokens = torch.randint(high=config.vocab_size, size=(1, seq_length))
+                    with torch.no_grad():
+                        transformers_logits = transformers_model(tokens).logits
+                    ov_logits = ov_model(tokens, attention_mask=torch.ones_like(tokens)).logits
+                    torch.testing.assert_close(ov_logits, transformers_logits, rtol=0, atol=1e-5)
+
+        del transformers_model
+        del ov_model
+        gc.collect()
+
 
 # `global_head_dim` / `num_global_key_value_heads` are read from the text config, which transformers >= 5.9 no longer exposes
 @unittest.skipUnless(

@@ -632,6 +632,44 @@ def _longrope_forward(self, x, position_ids=None, layer_type=None, **kwargs):
     return cos.to(x.dtype), sin.to(x.dtype)
 
 
+def _dynamic_ntk_rope_forward(self, x, position_ids, layer_type=None):
+    # In transformers, `dynamic_rope_update` recomputes `inv_freq` under a python condition on the sequence length.
+    # Tracing keeps only the branch taken for the dummy inputs, so the scaling is computed with tensor operations here.
+    # https://github.com/huggingface/transformers/blob/v5.0.0/src/transformers/modeling_rope_utils.py#L257
+    if layer_type is None:
+        prefix = ""
+        kwargs = {}
+        rope_type = self.rope_type
+        rope_parameters = getattr(self.config, "rope_parameters", None) or self.config.rope_scaling
+    else:
+        prefix = f"{layer_type}_"
+        kwargs = {"layer_type": layer_type}
+        rope_type = self.rope_type[layer_type]
+        rope_parameters = self.config.rope_parameters[layer_type]
+
+    if rope_type != "dynamic":
+        return self._rope_orig_forward(x, position_ids, **kwargs)
+
+    factor = rope_parameters["factor"]
+    max_position_embeddings = self.config.max_position_embeddings
+    seq_len = (torch.max(position_ids) + 1).float().clamp(min=max_position_embeddings)
+    scale = factor * seq_len / max_position_embeddings - (factor - 1)
+
+    # 1 / (theta * scale ** (dim / (dim - 2))) ** (i / dim) == original_inv_freq * scale ** (-i / (dim - 2))
+    original_inv_freq = getattr(self, f"{prefix}original_inv_freq").float().to(x.device)
+    dim = 2 * original_inv_freq.shape[0]
+    exponent = torch.arange(0, dim, 2, dtype=torch.float32, device=x.device) / (dim - 2)
+    scaled_inv_freq = original_inv_freq * scale**-exponent
+
+    # call the forward without the `dynamic_rope_update` decorator, which would overwrite `inv_freq`
+    inv_freq = getattr(self, f"{prefix}inv_freq")
+    setattr(self, f"{prefix}inv_freq", scaled_inv_freq)
+    try:
+        return inspect.unwrap(type(self).forward)(self, x, position_ids, **kwargs)
+    finally:
+        setattr(self, f"{prefix}inv_freq", inv_freq)
+
+
 class OVDecoderModelPatcher(ModelPatcher):
     def __enter__(self):
         super().__enter__()
@@ -662,6 +700,9 @@ class OVDecoderModelPatcher(ModelPatcher):
             ):
                 module._rope_orig_forward = module.forward
                 module.forward = types.MethodType(_longrope_forward, module)
+            elif rope_type == "dynamic" or (isinstance(rope_type, dict) and "dynamic" in rope_type.values()):
+                module._rope_orig_forward = module.forward
+                module.forward = types.MethodType(_dynamic_ntk_rope_forward, module)
 
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
