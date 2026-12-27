@@ -1149,6 +1149,55 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         del ov_model
         gc.collect()
 
+    @parameterized.expand(("mamba", "falcon_mamba"))
+    @unittest.skipUnless(
+        is_transformers_version(">=", "4.57") and is_transformers_version("<", "5.4"),
+        "Mamba and FalconMamba are exported with transformers>=4.57,<=5.3.0",
+    )
+    def test_mamba_long_prompt(self, model_arch):
+        """The selective scan must stay accurate when the state decays to zero along the prompt."""
+        config = AutoConfig.for_model(
+            model_arch,
+            vocab_size=99,
+            hidden_size=32,
+            num_hidden_layers=2,
+            pad_token_id=0,
+            bos_token_id=1,
+            eos_token_id=2,
+        )
+        set_seed(SEED)
+        transformers_model = AutoModelForCausalLM.from_config(config).eval()
+        # with random weights the selective scan has little effect on the logits, make it visible
+        with torch.no_grad():
+            for layer in transformers_model.backbone.layers:
+                layer.mixer.x_proj.weight.mul_(10)
+
+        with TemporaryDirectory() as tmp_dir:
+            transformers_model.save_pretrained(tmp_dir)
+            ov_model = OVModelForCausalLM.from_pretrained(
+                tmp_dir, export=True, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
+            )
+
+            tokens = torch.randint(3, config.vocab_size, size=(2, 200))
+            generation_kwargs = {
+                "attention_mask": torch.ones_like(tokens),
+                "max_new_tokens": 5,
+                "min_new_tokens": 5,
+                "do_sample": False,
+                "output_logits": True,
+                "return_dict_in_generate": True,
+            }
+            transformers_outputs = transformers_model.generate(tokens, **generation_kwargs)
+            ov_outputs = ov_model.generate(tokens, **generation_kwargs)
+
+        self.assertTrue(torch.equal(transformers_outputs.sequences, ov_outputs.sequences))
+        for transformers_logits, ov_logits in zip(transformers_outputs.logits, ov_outputs.logits):
+            torch.testing.assert_close(ov_logits, transformers_logits, rtol=0, atol=1e-4)
+
+        del transformers_model
+        del ov_model
+        gc.collect()
+
 
 # `global_head_dim` / `num_global_key_value_heads` are read from the text config, which transformers >= 5.9 no longer exposes
 @unittest.skipUnless(
