@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   style:
-    uses: huggingface/huggingface_hub/.github/workflows/style-bot-action.yml@905aee877a2e9776b16ff67289a47cbd8d80bfca
+    uses: huggingface/huggingface_hub/.github/workflows/style-bot-action.yml@40865a3ceb3b272de66fc7eea9fe71f9d145281a
     with:
       python_quality_dependencies: "[quality]"
       style_command_type: "style_only"
