@@ -94,13 +94,13 @@ fixture.
 ## Omni models
 
 Apply these checks in Step 3 when the original model is an omni model (text,
-image, audio, or video in; text and speech out). The speech classes are
+image, audio, or video in; text and speech out). The speech paths are
 defined in [omni-speech-output.md](../optimum-model-enabler/omni-speech-output.md),
 and the fixture form in [any-to-any.md](../tasks/any-to-any.md#repository-tests).
 
 Check every placeholder and special token against the tiny tokenizer. Token
-ids sit at the top level of `config.json` (class B) or in a nested sub-config
-such as `thinker_config` (class A), so look them up in both places:
+ids sit at the top level of `config.json` (in-stream models) or in a nested sub-config
+such as `thinker_config` (talker models), so look them up in both places:
 
 ```python
 def find_key(cfg: dict, key: str):
@@ -120,7 +120,7 @@ this check (CVS-194799). The `tiny-random-qwen3-omni` tokenizer encodes it as 26
 
 Keep the vision and speech sub-configs coupled.
 
-Class A (two-stage, e.g. `qwen3_omni_moe`):
+Talker models (two-stage, e.g. `qwen3_omni_moe`):
 
 - Vision patch dim is `in_channels * temporal_patch_size * patch_size**2`, and
   the grid is a multiple of `spatial_merge_size`
@@ -137,7 +137,7 @@ Class A (two-stage, e.g. `qwen3_omni_moe`):
 - Keep `rope_scaling` and `mrope_section` in the tiny config.
 - Export the tiny model with talker and code2wav.
 
-Class B (in-stream, e.g. `lfm3_omni`):
+In-stream models (e.g. `lfm3_omni`):
 
 - The depth decoder's `num_codebooks` equals the codec's quantizer count. The
   codec config lives in the `audio_tokenizer/` subfolder; save that subfolder

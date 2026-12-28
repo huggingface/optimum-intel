@@ -9,7 +9,7 @@ LFM3-Omni are worked examples, not a list of supported models. Replace
 
 ## Classify the speech architecture
 
-| | (A) Two-stage thinker -> talker | (B) In-stream speech |
+| | `talker`: two-stage thinker -> talker | `in-stream`: in-stream speech |
 |---|---|---|
 | Speech producer | separate talker LM, code predictor, vocoder | the LM emits audio slots; a depth decoder samples codebooks |
 | LM extra outputs | `hidden_states`, `intermediate_hidden_states` | `hidden_states` |
@@ -18,7 +18,7 @@ LFM3-Omni are worked examples, not a list of supported models. Replace
 | Exported IRs | `language`, `text_embeddings`, `vision_embeddings`, `vision_embeddings_pos`, `audio_encoder`, `talker`, `talker_text_embeddings`, `talker_projections`, `code_predictor`, `code2wav` | `language`, `text_embeddings`, `vision_embeddings`, `audio_encoder`, `audio_out_embeddings`, `depth_decoder`, `audio_decoder` |
 
 Each behavior becomes `openvino_<behavior>_model.xml`. If a model fits
-neither class, stop and record how speech is produced before copying either
+neither speech path, stop and record how speech is produced before copying either
 worked example.
 
 ## Task key and export command
@@ -104,11 +104,11 @@ class <Model>LMConfigHelper(LMInputEmbedsConfigHelper):
 `_append_hidden_states_output` (`model_configs.py`) inserts `hidden_states`,
 and optionally `intermediate_hidden_states`, right after `logits`.
 
-- Class A: the thinker `language` outputs include `intermediate_hidden_states`
+- Talker models: the thinker `language` outputs include `intermediate_hidden_states`
   when the talker is configured (`Qwen3OmniMoeLMConfigHelper`,
   `Qwen3OmniMoeOpenVINOConfig.outputs`). The talker helper appends
   `hidden_states` only (`Qwen3OmniMoeTalkerLMConfigHelper`).
-- Class B: the `language` helper appends `hidden_states` only
+- In-stream models: the `language` helper appends `hidden_states` only
   (`Lfm3OmniLMConfigHelper`).
 - Match the config output order to the patcher's return tuple, for example
   `(logits, hidden_states, intermediate_hidden_states, pkv)`. A different
@@ -188,7 +188,7 @@ These break LFM3-Omni on GPU:
   first token on image and audio prompts.
 - Pre-chunk audio exactly as the HF processor does.
 - Make `generate(..., return_audio=True)` return `(sequences, waveform)`
-  Class B only: consume the torch RNG in HF order so seeded speech codes
+  In-stream models only: consume the torch RNG in HF order so seeded speech codes
   match HF.
 - Default `INFERENCE_PRECISION_HINT` to `f32` for MoE models. BF16 routing
   error compounds through layers.
@@ -252,11 +252,11 @@ the Qwen3-Omni tests allow `None`. A `None` result validates nothing.
 
 ### HF parity
 
-- **Class B.** Compare greedy text tokens and seeded speech codes with HF
+- **In-stream models.** Compare greedy text tokens and seeded speech codes with HF
   under the same `set_seed`, as `test_lfm3_omni_compare_to_transformers`
   does: logits within `atol=4e-3`, equal greedy sequences, equal
   speech-generation sequences.
-- **Class A.** Compare greedy text tokens with HF. The `code_predictor` IR
+- **Talker models.** Compare greedy text tokens with HF. The `code_predictor` IR
   outputs only `code` and `token_embed`, no logits: run it at fixed inputs
   with `top_k=1` and check that `code` equals the HF argmax of
   `lm_head[step]` on the same hidden states, for every step. Check that the
@@ -272,9 +272,6 @@ Record these and do not fix them as part of a model enablement:
 - No `any-to-any` export task in optimum or optimum-intel.
 - WWB (`whowhatbench` in openvino.genai) has no omni ASR path. Its omni
   support covers speech generation only.
-- WWB speech scoring is broken on the current stack: speechbrain passes
-  `use_auth_token`, which `huggingface_hub` removed (CVS-199281). Use the
-  Whisper round-trip instead.
 - LFM3-Omni has no WWB or llm_bench support. WWB numbers exist only for LFM3
   and LFM3-VL.
 - Qwen3-Omni rejects video input.

@@ -14,8 +14,8 @@ Do not register an `any-to-any` export task or pass `--task any-to-any`;
 pass `--task image-text-to-text`. An `any-to-any` export task needs a change
 in optimum core first.
 
-Classify the speech path as class A (two-stage, thinker then talker, e.g.
-`qwen3_omni_moe`) or class B (in-stream speech, e.g. `lfm3_omni`), record
+Classify the speech path as `talker` (two-stage, thinker then talker, e.g.
+`qwen3_omni_moe`) or `in-stream` (speech in the LM stream, e.g. `lfm3_omni`), record
 the items under
 [Record in the analysis report](../optimum-model-enabler/omni-speech-output.md#record-in-the-analysis-report),
 and implement with [optimum-model-enabler](../optimum-model-enabler/SKILL.md).
@@ -95,67 +95,25 @@ optimum-cli export openvino -m <model_id> --task image-text-to-text \
   [--trust-remote-code] output_dir
 ```
 
-```python
-import numpy as np
-import soundfile as sf
-from PIL import Image
-from transformers import AutoProcessor, pipeline
-from optimum.intel import OVModelForMultimodalLM
+Then run the check script on an image and a 16 kHz mono wav:
 
-model_dir = "output_dir"
-processor = AutoProcessor.from_pretrained(model_dir, trust_remote_code=True)
-model = OVModelForMultimodalLM.from_pretrained(
-    model_dir,
-    device="CPU",
-    trust_remote_code=True,
-)
-image = Image.open("example.jpg").convert("RGB")
-audio, sr = sf.read("example.wav", dtype="float32")
-assert sr == 16000, sr  # the feature extractor expects 16 kHz mono
-
-inputs = model.preprocess_inputs(
-    text="Given the image and the audio, describe what is happening.",
-    image=image,
-    audio=audio,
-    processor=processor,
-)
-sequences, waveform = model.generate(
-    **inputs,
-    max_new_tokens=128,
-    return_audio=True,
-)
-prompt_len = inputs["input_ids"].shape[1]
-text = processor.tokenizer.batch_decode(sequences[:, prompt_len:], skip_special_tokens=True)[0]
-print(text)
-
-if waveform is None:
-    raise RuntimeError("return_audio=True produced no speech")
-wave = waveform.squeeze().cpu().numpy()
-assert wave.size > 0 and np.isfinite(wave).all() and wave.std() > 0
-sf.write("reply.wav", wave, samplerate=24000)
-
-# ASR round-trip; the pipeline resamples 24 kHz input (needs torchaudio)
-asr = pipeline("automatic-speech-recognition", model="openai/whisper-small")
-heard = asr({"raw": wave, "sampling_rate": 24000})["text"]
-ref, hyp = ("".join(c for c in s.lower() if c.isalnum() or c.isspace()).split() for s in (text, heard))
-row = list(range(len(hyp) + 1))  # word-level edit distance
-for i, r in enumerate(ref, 1):
-    prev, row[0] = row[0], i
-    for j, h in enumerate(hyp, 1):
-        prev, row[j] = row[j], min(row[j] + 1, row[j - 1] + 1, prev + (r != h))
-print(f"duration={len(wave) / 24000:.1f}s WER={row[-1] / max(len(ref), 1):.2f} ASR={heard!r}")
+```bash
+python .github/skills/tasks/scripts/check_any_to_any.py --model-dir output_dir --image example.jpg --audio example.wav
 ```
 
-Take model-specific speech kwargs and defaults from the analysis report. WWB
-speech scoring is a known gap.
+It prints the decoded text, writes the speech reply to `reply.wav`, and
+prints the reply duration, the WER, and the Whisper ASR transcript.
+
+Take model-specific speech kwargs and defaults from the analysis report and
+add them to the script's `generate` call.
 
 Accept the run when:
 
 1. The decoded text answers the prompt and refers to the image and the audio.
-2. The waveform passes the snippet checks and its duration fits the answer.
+2. The waveform passes the script checks and its duration fits the answer.
 3. The report records the ASR transcript and WER. No
    threshold applies. Record human listening as "pending (maintainer)".
-4. HF parity holds per the parity rule for the model's class.
+4. HF parity holds per the parity rule for the model's speech path.
 
 Record the [known gaps](../optimum-model-enabler/omni-speech-output.md#known-gaps)
 in the report instead of implementing them as part of the enablement.
