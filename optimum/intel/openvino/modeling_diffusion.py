@@ -1084,8 +1084,9 @@ class OVDiffusionPipeline(OVBaseModel, DiffusionPipeline):
                 tokenizer_max_len,
                 num_frames=num_frames,
             )
+        decoder_batch_size = batch_size * num_images_per_prompt if batch_size > 0 and num_images_per_prompt > 0 else -1
         self.vae_decoder.model = self._reshape_vae_decoder(
-            self.vae_decoder.model, height, width, num_images_per_prompt, num_frames=num_frames
+            self.vae_decoder.model, height, width, decoder_batch_size, num_frames=num_frames
         )
 
         if self.vae_encoder is not None:
