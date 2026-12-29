@@ -2713,8 +2713,7 @@ class MuseGlimmerOpenVINOConfig(BaseVLMOpenVINOConfig):
     NORMALIZED_CONFIG_CLASS = NormalizedVisionConfig
     MIN_TRANSFORMERS_VERSION = "5.15.0"
     # TODO: transformers 5.16+ changed the MuseGlimmer vision RoPE and attention shapes that the vision-embeddings
-    # patcher replicates; port the patcher, then drop this cap. 5.15.1 computes the 1.5 row-major vision position
-    # table, 5.24+ goes back to the 1.0 one (huggingface/transformers#50847), so check that table when porting
+    # patcher replicates; port the patcher, then drop this cap
     MAX_TRANSFORMERS_VERSION = "5.15.1"
 
     def __init__(

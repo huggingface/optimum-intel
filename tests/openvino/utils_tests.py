@@ -174,6 +174,7 @@ HUB_MODEL_NAMES = {
     "mpt": "optimum-intel-internal-testing/tiny-random-MptForCausalLM",
     "mpnet": "optimum-intel-internal-testing/tiny-random-MPNetModel",
     "muse_glimmer": "optimum-intel-internal-testing/tiny-random-muse-glimmer",
+    "muse_glimmer_fractional_q4": "p-wysoki1/tiny-random-muse-glimmer-fractional-q4",
     "muse_glimmer_assistant": "optimum-intel-internal-testing/tiny-random-muse-glimmer-assistant",
     "mt5": "optimum-intel-internal-testing/mt5-tiny-random",
     "llava-qwen2": "optimum-intel-internal-testing/tiny-random-nanollava",
