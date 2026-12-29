@@ -54,7 +54,10 @@ from transformers.models.llama.modeling_llama import (
 from transformers.models.phi3.modeling_phi3 import apply_rotary_pos_emb, repeat_kv
 from transformers.models.speecht5.modeling_speecht5 import SpeechT5EncoderWithSpeechPrenet
 from transformers.processing_utils import Unpack
+from transformers.quantizers import HfQuantizer, register_quantization_config, register_quantizer
+from transformers.quantizers.auto import AUTO_QUANTIZER_MAPPING
 from transformers.utils import ModelOutput
+from transformers.utils.quantization_config import QuantizationConfigMixin
 
 from optimum.exporters.openvino._ov_ops import convert_recurrent_attention_cell, convert_recurrent_selective_ssm_cell
 from optimum.exporters.openvino.base import OpenVINOConfig
@@ -14085,11 +14088,13 @@ class MuseGlimmerVisionEmbeddingsModelPatcher(ModelPatcher):
             position_ids = position_ids[None]
 
             # --- pixel-shuffle gather (merge_size x merge_size block reorder) ---
+            # fmod (Mod) equals % (FloorMod) for these non-negative operands, the GPU plugin computes FloorMod
+            # wrongly for exact multiples
             factor = cfg.merge_size
             blocks_w = per_w // factor
-            ps_in_col = within_frame % factor
-            ps_in_row = (within_frame // factor) % factor
-            ps_block_col = (within_frame // (factor * factor)) % blocks_w
+            ps_in_col = torch.fmod(within_frame, factor)
+            ps_in_row = torch.fmod(within_frame // factor, factor)
+            ps_block_col = torch.fmod(within_frame // (factor * factor), blocks_w)
             ps_block_row = within_frame // (factor * factor * blocks_w)
             ps_src = (ps_block_row * factor + ps_in_row) * per_w + (ps_block_col * factor + ps_in_col)
             pixel_shuffle_index = seg_id + ps_src
@@ -14182,6 +14187,102 @@ class MuseGlimmerLanguageModelPatcher(OVDecoderModelPatcher):
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
         self._model.forward = self._model.__orig_forward
+
+
+class MuseGlimmerFractionalQ4Config(QuantizationConfigMixin):
+    """`quantization_config` of meta-models/Muse-Glimmer-1.5-30B-INT4, which transformers cannot load."""
+
+    def __init__(self, **kwargs):
+        self.quant_method = "fractional_q4"
+
+
+def _muse_glimmer_fractional_q4_weight(module):
+    packed = module.weight_packed
+    codes = torch.stack((torch.bitwise_and(packed, 15), torch.bitwise_right_shift(packed, 4)), dim=-1)
+    codes = codes.reshape(packed.shape[0], module.q_scale.shape[1], -1).to(torch.float16)
+    weight = (codes - module.q_zero_point) * module.q_scale
+    return weight.reshape(packed.shape[0], -1).to(torch.float32)
+
+
+class MuseGlimmerFractionalQ4HfQuantizer(HfQuantizer):
+    """
+    Loads meta-models/Muse-Glimmer-1.5-30B-INT4 for export.
+
+    The language model is `fractional_q4`: w = (q + weight_offset) * weight_scale, with u4 codes q packed two per byte
+    (low nibble first) and fp16 scales and fractional zero points per group. These modules stay packed and their
+    `weight` unpacks them, so that the IR holds the checkpoint codes as u4 constants. The vision tower (int4 affine:
+    q * weight_scale + weight_min, int8 symmetric: weight * weight_scale) is dequantized.
+    """
+
+    requires_calibration = True
+
+    def update_dtype(self, dtype):
+        return torch.float32
+
+    def _process_model_before_weight_loading(self, model, checkpoint_files, **kwargs):
+        shapes = {}
+        for checkpoint_file in checkpoint_files:
+            with safe_open(checkpoint_file, framework="pt") as f:
+                shapes.update({key: f.get_slice(key).get_shape() for key in f.keys()})
+        # give the quantized tensors a place in the model, so that transformers loads them in their own dtype
+        for module_name in [key.removesuffix(".weight_scale") for key in shapes if key.endswith(".weight_scale")]:
+            module = model.get_submodule(module_name)
+            del module._parameters["weight"]
+            module._is_hf_initialized = True
+            for name, dtype in (
+                ("weight", torch.int8),
+                ("weight_packed", torch.uint8),
+                ("weight_scale", torch.float16),
+                ("weight_offset", torch.float16),
+                ("weight_min", torch.float16),
+            ):
+                if f"{module_name}.{name}" in shapes:
+                    shape = shapes[f"{module_name}.{name}"]
+                    module.register_buffer(name, torch.empty(shape, dtype=dtype, device="meta"))
+
+    def _process_model_after_weight_loading(self, model, **kwargs):
+        packed_classes = {}
+        for module in model.modules():
+            if not hasattr(module, "weight_scale"):
+                continue
+            scale = module.weight_scale.unsqueeze(-1)
+            del module.weight_scale
+            if hasattr(module, "weight_offset"):
+                # plain attributes, not buffers: the 16-bit export patch would cast fp16 buffers to fp32
+                module.q_scale = scale
+                module.q_zero_point = -module.weight_offset.unsqueeze(-1)
+                del module.weight_offset
+                cls = type(module)
+                if cls not in packed_classes:
+                    packed_classes[cls] = type(
+                        f"FractionalQ4{cls.__name__}", (cls,), {"weight": property(_muse_glimmer_fractional_q4_weight)}
+                    )
+                module.__class__ = packed_classes[cls]
+                continue
+            scale = scale.float()
+            if hasattr(module, "weight_min"):
+                packed = module.weight_packed
+                codes = torch.stack((packed & 15, packed >> 4), dim=-1).reshape(*scale.shape[:2], -1)
+                weight = codes * scale + module.weight_min.float().unsqueeze(-1)
+                del module.weight_packed, module.weight_min
+            else:
+                weight = module.weight.reshape(*scale.shape[:2], -1) * scale
+                del module.weight
+            module.weight = nn.Parameter(weight.flatten(1), requires_grad=False)
+        self.remove_quantization_config(model)
+        return model
+
+    def is_serializable(self):
+        return False
+
+    @property
+    def is_trainable(self):
+        return False
+
+
+if "fractional_q4" not in AUTO_QUANTIZER_MAPPING:
+    register_quantization_config("fractional_q4")(MuseGlimmerFractionalQ4Config)
+    register_quantizer("fractional_q4")(MuseGlimmerFractionalQ4HfQuantizer)
 
 
 # Caption sequence length of the dummy input used to trace the ZImage transformer.
