@@ -14190,7 +14190,7 @@ class MuseGlimmerLanguageModelPatcher(OVDecoderModelPatcher):
 
 
 class MuseGlimmerFractionalQ4Config(QuantizationConfigMixin):
-    """`quantization_config` of meta-models/Muse-Glimmer-1.5-30B-INT4, which transformers cannot load."""
+    """`quantization_config` of meta-models/Muse-Glimmer-1.5-30B-INT4"""
 
     def __init__(self, **kwargs):
         self.quant_method = "fractional_q4"
@@ -14248,7 +14248,6 @@ class MuseGlimmerFractionalQ4HfQuantizer(HfQuantizer):
             scale = module.weight_scale.unsqueeze(-1)
             del module.weight_scale
             if hasattr(module, "weight_offset"):
-                # plain attributes, not buffers: the 16-bit export patch would cast fp16 buffers to fp32
                 module.q_scale = scale
                 module.q_zero_point = -module.weight_offset.unsqueeze(-1)
                 del module.weight_offset

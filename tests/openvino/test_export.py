@@ -490,7 +490,6 @@ class ExportModelTest(unittest.TestCase):
             for ov_submodel in ov_model.ov_models.values()
             for op in ov_submodel.get_ops()
         )
-        # 4 layers x 8 linears, embed_tokens and lm_head
         self.assertEqual(num_u4, 34)
         vision_model = ov_model.vision_embeddings.model
         self.assertEqual(vision_model.get_rt_info()["runtime_options"]["ACTIVATIONS_SCALE_FACTOR"], "8.0")
