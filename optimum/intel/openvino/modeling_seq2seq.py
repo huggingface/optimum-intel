@@ -1027,8 +1027,15 @@ class OVDecoder(OVModelPart):
         if "encoder_attention_mask" in self.input_names and encoder_attention_mask is not None:
             inputs["encoder_attention_mask"] = encoder_attention_mask
 
-        # Add the encoder_hidden_states inputs when needed
-        if "encoder_hidden_states" in self.input_names and encoder_hidden_states is not None:
+        # Sharing inputs can corrupt scores across successive Whisper beam searches on CPU.
+        # Keep a request-owned copy of the encoder output. Stateful decoders cache its
+        # projections, so we only need to copy it once per generation.
+        copy_inputs = self.stateful and getattr(self.config, "model_type", None) == "whisper"
+        if (
+            "encoder_hidden_states" in self.input_names
+            and encoder_hidden_states is not None
+            and (not copy_inputs or past_key_values is None)
+        ):
             inputs["encoder_hidden_states"] = encoder_hidden_states
 
         if "cache_position" in self.input_names:
@@ -1044,7 +1051,7 @@ class OVDecoder(OVModelPart):
             )
 
         # Run inference
-        self.request.start_async(inputs, share_inputs=True)
+        self.request.start_async(inputs, share_inputs=not copy_inputs)
         self.request.wait()
         logits = torch.from_numpy(self.request.get_tensor("logits").data).clone().to(self.device)
         self._past_length += input_ids.shape[1]
@@ -1091,7 +1098,9 @@ class OVDecoder(OVModelPart):
         return past_key_values[0][0].shape[-2]
 
     def compile(self):
-        super().compile()
+        # In compile_only mode, calling super().compile() again would discard the decoder state.
+        if self.request is None:
+            super().compile()
         if isinstance(self.request, CompiledModel):
             self.request = self.request.create_infer_request()
 
