@@ -85,6 +85,7 @@ from optimum.intel.openvino.modeling_visual_language import (
     MODEL_PARTS_CLS_MAPPING,
     MODEL_TYPE_TO_CLS_MAPPING,
     SEQUENCE_CLASSIFICATION_MODEL_TYPE_TO_CLS_MAPPING,
+    OVModelWithEmbedForCausalLM,
     _OVLfm3OmniForCausalLM,
     _OVQwen3OmniMoeForCausalLM,
 )
@@ -155,6 +156,25 @@ class OVSeq2SeqTestMixin(unittest.TestCase):
             raise ValueError(
                 f"For the task `{self.TASK}`, the OpenVINO exporter supports {untested_architectures} which are not tested"
             )
+
+    def _check_generate_uses_cache(self, model, inputs, **generate_kwargs):
+        """From the second generated token on, the decoder processes only the new token."""
+        if hasattr(model, "language_model"):
+            decoder_class, input_name = OVModelWithEmbedForCausalLM, "inputs_embeds"
+        else:
+            decoder_class, input_name = OVDecoder, "input_ids"
+        forward = decoder_class.forward
+        processed = []
+
+        def counted_forward(decoder, *args, **kwargs):
+            processed.append(kwargs[input_name].shape[1])
+            return forward(decoder, *args, **kwargs)
+
+        with patch.object(decoder_class, "forward", counted_forward):
+            model.generate(
+                **copy.deepcopy(inputs), max_new_tokens=5, min_new_tokens=5, do_sample=False, **generate_kwargs
+            )
+        self.assertEqual(processed[-4:], [1] * 4)
 
 
 class OVModelForSeq2SeqLMIntegrationTest(OVSeq2SeqTestMixin):
@@ -313,6 +333,8 @@ class OVModelForSeq2SeqLMIntegrationTest(OVSeq2SeqTestMixin):
         text = "This is a sample input"
         tokens = tokenizer(text, return_tensors="pt")
 
+        self._check_generate_uses_cache(model, tokens, num_beams=2)
+
         # General case
         outputs = model.generate(**tokens)
         outputs = tokenizer.batch_decode(outputs, skip_special_tokens=True)
@@ -435,6 +457,8 @@ class OVModelForSpeechSeq2SeqIntegrationTest(OVSeq2SeqTestMixin):
 
         self.assertTrue(torch.equal(generated_tokens, ov_generated_tokens))
         self.assertTrue(torch.equal(generated_tokens, ov_stateless_generated_tokens))
+        self._check_generate_uses_cache(ov_model, pt_features, num_beams=2)
+        self._check_generate_uses_cache(ov_model_stateless, pt_features, num_beams=2)
 
         del transformers_model
         del ov_model
@@ -1118,6 +1142,11 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         question = "Describe image"
         preprocessors = self.get_preprocessors(model_arch)
         inputs = model.preprocess_inputs(**preprocessors, text=question, image=self.IMAGE.resize((600, 600)))
+        # LFM3-Omni does not use the generation loop of transformers, Qwen3-Omni has dedicated tests
+        check_cache = model_arch not in ("lfm3_omni", "qwen3_omni_moe")
+        if check_cache:
+            self._check_generate_uses_cache(model, inputs)
+            self._check_generate_uses_cache(model, inputs, use_cache=False)
         # General case
         outputs = model.generate(**inputs, max_new_tokens=10)
         outputs = tokenizer.batch_decode(outputs[:, inputs["input_ids"].shape[1] :], skip_special_tokens=True)
@@ -1128,6 +1157,8 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
             # No input image case
             question = "Hi, how are you?"
             inputs = model.preprocess_inputs(**preprocessors, text=question, image=None)
+            if check_cache:
+                self._check_generate_uses_cache(model, inputs)
             outputs = model.generate(**inputs, max_new_tokens=10)
             # filter out original prompt because it may contain out of tokenizer tokens e.g. in nanollava text separator = -200
             outputs = outputs[:, inputs["input_ids"].shape[1] :]
@@ -1789,6 +1820,7 @@ class OVModelForPix2StructIntegrationTest(OVSeq2SeqTestMixin):
         preprocessor = AutoProcessor.from_pretrained(model_id)
         question = "Who am I?"
         inputs = preprocessor(images=self.IMAGE, text=question, return_tensors="pt")
+        self._check_generate_uses_cache(model, inputs, num_beams=2)
 
         # General case
         outputs = model.generate(**inputs)

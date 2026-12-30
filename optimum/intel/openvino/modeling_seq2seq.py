@@ -48,6 +48,7 @@ from .. import OVConfig
 from ..utils import is_transformers_version
 from .configuration import OVQuantizationConfigBase, OVWeightQuantizationConfig
 from .modeling_base import OVBaseModel, OVModelPart
+from .modeling_decoder import _pop_generation_cache
 from .modeling_visual_language import (
     OVModelWithEmbedForCausalLM,
     OVQwen3AudioEncoder,
@@ -734,6 +735,7 @@ class OVModelForSeq2SeqLM(OVBaseModel, GenerationMixin):
         encoder_outputs=None,
         **kwargs,
     ) -> Dict:
+        past_key_values = _pop_generation_cache(past_key_values, kwargs)
         return {
             "decoder_input_ids": input_ids,
             "past_key_values": past_key_values or kwargs.get("past", None),
@@ -1160,6 +1162,7 @@ class OVModelForImageTextToText(OVModelForSeq2SeqLM):
         encoder_outputs=None,
         **kwargs,
     ) -> Dict:
+        past_key_values = _pop_generation_cache(past_key_values, kwargs)
         if decoder_attention_mask is None:
             decoder_attention_mask = torch.ones_like(input_ids).to(input_ids.device)
 
@@ -1251,6 +1254,7 @@ class OVModelForPix2Struct(OVModelForImageTextToText):
         encoder_outputs=None,
         **kwargs,
     ) -> Dict:
+        past_key_values = _pop_generation_cache(past_key_values, kwargs)
         if decoder_attention_mask is None:
             decoder_attention_mask = torch.ones_like(input_ids).to(input_ids.device)
 
@@ -1392,6 +1396,7 @@ class OVModelForSpeechSeq2Seq(OVModelForSeq2SeqLM):
         decoder_attention_mask=None,
         **kwargs,
     ):
+        past_key_values = _pop_generation_cache(past_key_values, kwargs)
         # cut decoder_input_ids if past is used
         if past_key_values is not None:
             decoder_input_ids = decoder_input_ids[:, -1:]
@@ -1736,6 +1741,7 @@ class _OVModelForQwen3ASR(OVModelForSpeechSeq2Seq):
         use_cache=True,
         **kwargs,
     ):
+        past_key_values = _pop_generation_cache(past_key_values, kwargs)
         if past_key_values is None:
             if position_ids is None:
                 position_ids, computed_rope_deltas = self._get_prefill_positions(attention_mask)
@@ -1757,8 +1763,9 @@ class _OVModelForQwen3ASR(OVModelForSpeechSeq2Seq):
             input_ids = input_ids[:, -cache_position.shape[0] :]
             position_start = cache_position[0]
         else:
+            # `generate` drops a mask of ones since transformers 5.18
+            position_start = (input_ids if attention_mask is None else attention_mask).shape[-1] - 1
             input_ids = input_ids[:, -1:]
-            position_start = attention_mask.shape[-1] - input_ids.shape[-1]
         batch_size, sequence_length = input_ids.shape
         delta = position_start + rope_deltas.to(input_ids.device)
         position_ids = torch.arange(sequence_length, device=input_ids.device).view(1, -1).expand(batch_size, -1)
@@ -1861,6 +1868,7 @@ class _OVModelForWhisper(OVModelForSpeechSeq2Seq, WhisperForConditionalGeneratio
         cache_position=None,
         **kwargs,
     ):
+        past_key_values = _pop_generation_cache(past_key_values, kwargs)
         # Overwritten -- encoder-decoder whisper has custom logic, but it's close to the general function. Next time
         # this function needs to be touched, let's try to sort out the commonalities between the two and remove the
         # overwrite.
