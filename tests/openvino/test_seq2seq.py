@@ -26,7 +26,9 @@ import openvino
 import pytest
 import requests
 import torch
+import transformers
 from huggingface_hub import hf_hub_download
+from packaging.version import parse
 from parameterized import parameterized
 from PIL import Image
 from transformers import (
@@ -69,6 +71,7 @@ from optimum.exporters.tasks import TasksManager
 from optimum.intel import (
     OVAssistantForCausalLM,
     OVConfig,
+    OVModelForCausalLM,
     OVModelForImageTextToText,
     OVModelForMultimodalLM,
     OVModelForSeq2SeqLM,
@@ -631,6 +634,7 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         "qwen3_5_moe_mtp_legacy_weights",
         "qwen3_omni_moe",
         "mistral3",
+        "mistral5_nemochonk",
         "ministral3",
         "muse_glimmer",
         "deepseek_ocr2",
@@ -697,6 +701,7 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
             "llava_next",
             "llava_next_mistral",
             "mistral3",
+            "mistral5_nemochonk",
             "ministral3",
             "qwen2_vl",
             "qwen2_5_vl",
@@ -1117,6 +1122,8 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=trust_remote_code)
         question = "Describe image"
         preprocessors = self.get_preprocessors(model_arch)
+        if model_arch == "mistral5_nemochonk":
+            tokenizer = preprocessors["processor"]
         inputs = model.preprocess_inputs(**preprocessors, text=question, image=self.IMAGE.resize((600, 600)))
         # General case
         outputs = model.generate(**inputs, max_new_tokens=10)
@@ -1201,6 +1208,100 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         # generate pure sine wave at 220 Hz
         audio_data = 0.5 * np.sin(2 * np.pi * 220 * t)
         return (audio_data, sampling_rate)
+
+    @parameterized.expand(
+        [
+            ("default", {}),
+            ("logit_bias", {"router_bias_space": "logit"}),
+            ("decay_lower_bound", {"linear_decay_lower_bound": -0.5}),
+        ]
+    )
+    def test_mistral5_nemochonk_left_padding(self, _, text_config_update):
+        """Batched generation, with sequences shorter and longer than the top-k of the attention indexer."""
+        model_arch = "mistral5_nemochonk"
+        if model_arch not in self.SUPPORTED_ARCHITECTURES:
+            self.skipTest(f"{model_arch} is not supported by the installed transformers version")
+        config = AutoConfig.from_pretrained(MODEL_NAMES[model_arch])
+        for name, value in text_config_update.items():
+            setattr(config.text_config, name, value)
+        transformers_model = AutoModelForImageTextToText.from_pretrained(
+            MODEL_NAMES[model_arch], config=config, dtype=torch.float32
+        ).eval()
+        lengths = (3 * config.text_config.index_topk, config.text_config.index_topk // 2)
+        set_seed(SEED)
+        input_ids = torch.randint(40, config.text_config.vocab_size, (2, lengths[0]))
+        attention_mask = (torch.arange(lengths[0]) >= lengths[0] - torch.tensor(lengths)[:, None]).long()
+        input_ids[attention_mask == 0] = config.text_config.pad_token_id
+        inputs = {"input_ids": input_ids, "attention_mask": attention_mask}
+
+        with TemporaryDirectory() as tmp_dir:
+            transformers_model.save_pretrained(tmp_dir)
+            ov_model = self.OVMODEL_CLASS.from_pretrained(
+                tmp_dir, export=True, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+            )
+        with torch.no_grad():
+            expected_logits = transformers_model(**inputs).logits
+        logits = ov_model(**inputs).logits
+        valid = attention_mask.bool()
+        torch.testing.assert_close(logits[valid], expected_logits[valid], atol=4e-3, rtol=0)
+
+        for num_beams in (1, 2):
+            gen_kwargs = {"max_new_tokens": 15, "min_new_tokens": 15, "do_sample": False, "num_beams": num_beams}
+            expected = transformers_model.generate(**inputs, **gen_kwargs)
+            with patch.object(
+                ov_model.language_model, "forward", side_effect=ov_model.language_model.forward
+            ) as forward:
+                self.assertTrue(torch.equal(ov_model.generate(**inputs, **gen_kwargs), expected))
+            # the prompt is processed once, then the states are used
+            processed = [call.kwargs["inputs_embeds"].shape[1] for call in forward.call_args_list]
+            self.assertEqual(processed, [lengths[0]] + [1] * 14)
+
+        with self.assertRaisesRegex(ValueError, "Only left padding is supported"):
+            ov_model(input_ids=input_ids, attention_mask=attention_mask.flip(-1))
+
+    def test_mistral5_nemochonk_text_only_export(self):
+        """The language model cannot be exported alone, the error names the task to use."""
+        model_arch = "mistral5_nemochonk"
+        if model_arch not in self.SUPPORTED_ARCHITECTURES:
+            self.skipTest(f"{model_arch} is not supported by the installed transformers version")
+        text_config = AutoConfig.from_pretrained(MODEL_NAMES[model_arch]).text_config
+        with TemporaryDirectory() as tmp_dir:
+            AutoModelForCausalLM.from_config(text_config).save_pretrained(tmp_dir)
+            with self.assertRaisesRegex(NotImplementedError, "image-text-to-text"):
+                OVModelForCausalLM.from_pretrained(tmp_dir, export=True)
+
+    def test_mistral5_nemochonk_transformers_pin(self):
+        """The preview workflow installs a revision of transformers as long as no release has this model."""
+        if "mistral5_nemochonk" not in self.SUPPORTED_ARCHITECTURES:
+            self.skipTest("mistral5_nemochonk is not supported by the installed transformers version")
+        if parse(transformers.__version__).is_devrelease:
+            self.skipTest("transformers is not a release")
+        workflow = Path(__file__).parents[2] / ".github" / "workflows" / "test_openvino_preview_models.yml"
+        self.assertNotIn(
+            "transformers/archive/793e698992c59d7ccf369ae999b24f2d3244f957",
+            workflow.read_text(encoding="utf-8"),
+            f"transformers {transformers.__version__} has mistral5_nemochonk: remove the revision from the workflow, "
+            "set MIN_TRANSFORMERS_VERSION of its export configs to the first release with this model, and remove its "
+            "special case from `utils_tests.py`",
+        )
+
+    def test_mistral5_nemochonk_tokenizer_mapping(self):
+        """`load_preprocessors` selects the tokenizer of this model as long as AutoTokenizer does not."""
+        model_arch = "mistral5_nemochonk"
+        if model_arch not in self.SUPPORTED_ARCHITECTURES:
+            self.skipTest(f"{model_arch} is not supported by the installed transformers version")
+        from transformers import MistralCommonBackend
+
+        from optimum.exporters.openvino.utils import load_preprocessors
+
+        model_id = MODEL_NAMES[model_arch]
+        (tokenizer,) = load_preprocessors(model_id, model_type=model_arch)
+        self.assertIsInstance(tokenizer, MistralCommonBackend)
+        self.assertNotIsInstance(
+            AutoTokenizer.from_pretrained(model_id),
+            MistralCommonBackend,
+            "AutoTokenizer supports mistral5_nemochonk: remove its special case from `load_preprocessors`",
+        )
 
     def test_lfm3_omni_compare_to_transformers(self):
         model_arch = "lfm3_omni"
@@ -1354,6 +1455,11 @@ class OVModelForVisualCausalLMIntegrationTest(OVSeq2SeqTestMixin):
         elif model_arch in ["internvl_chat", "videochat_flash_qwen"]:
             tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=model_arch in REMOTE_CODE_MODELS)
             preprocessors = {"processor": None, "tokenizer": tokenizer, "config": config}
+        elif model_arch == "mistral5_nemochonk":
+            from transformers import MistralCommonBackend
+
+            processor = MistralCommonBackend.from_pretrained(model_id)
+            preprocessors = {"processor": processor, "tokenizer": None, "config": config}
         else:
             processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=model_arch in REMOTE_CODE_MODELS)
             preprocessors = {"processor": processor, "tokenizer": None, "config": config}

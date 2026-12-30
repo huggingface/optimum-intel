@@ -11,10 +11,17 @@
 #  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
+import base64
+import importlib.util
+import json
 import os
+import shutil
+import tempfile
 import time
 import unittest
+import warnings
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Dict, Optional
 
 import numpy as np
@@ -24,7 +31,7 @@ from huggingface_hub import constants, scan_cache_dir
 
 import optimum.exporters.openvino  # noqa: F401 (registers OpenVINO export configs in TasksManager)
 from optimum.exporters.tasks import TasksManager
-from optimum.intel.utils.import_utils import is_transformers_version
+from optimum.intel.utils.import_utils import _transformers_version, is_transformers_version
 
 
 SEED = 42
@@ -326,7 +333,197 @@ def _resolve_cached_model_paths(model_names: dict) -> dict:
         return model_names
 
 
+# Changes to the construction below need a new version, so that the cached model is rebuilt.
+_TINY_MISTRAL5_NEMOCHONK_VERSION = "1"
+
+
+def _write_tiny_tekken_tokenizer(path: Path):
+    """A byte-level `tekken.json` with the special tokens and the image settings of Mistral 5 Nano."""
+    special_tokens = {
+        0: "<unk>",
+        1: "<s>",
+        2: "</s>",
+        3: "[INST]",
+        4: "[/INST]",
+        5: "[AVAILABLE_TOOLS]",
+        6: "[/AVAILABLE_TOOLS]",
+        7: "[TOOL_RESULTS]",
+        8: "[/TOOL_RESULTS]",
+        9: "[TOOL_CALLS]",
+        10: "[IMG]",
+        11: "<pad>",
+        12: "[IMG_BREAK]",
+        13: "[IMG_END]",
+        14: "[PREFIX]",
+        15: "[MIDDLE]",
+        16: "[SUFFIX]",
+        17: "[SYSTEM_PROMPT]",
+        18: "[/SYSTEM_PROMPT]",
+        19: "[TOOL_CONTENT]",
+        32: "[ARGS]",
+        33: "[CALL_ID]",
+        34: "[THINK]",
+        35: "[/THINK]",
+        36: "[MODEL_SETTINGS]",
+        37: "[/MODEL_SETTINGS]",
+    }
+    num_special_tokens = 40
+    tokenizer = {
+        "config": {
+            "pattern": r"[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s+",
+            "num_vocab_tokens": 256,
+            "default_vocab_size": 256 + num_special_tokens,
+            "default_num_special_tokens": num_special_tokens,
+            "version": "v15",
+        },
+        "vocab": [
+            {"rank": i, "token_bytes": base64.b64encode(bytes([i])).decode(), "token_str": None} for i in range(256)
+        ],
+        "special_tokens": [
+            {
+                "rank": i,
+                "token_str": special_tokens.get(i, f"<SPECIAL_{i}>"),
+                "is_control": special_tokens.get(i) not in ("[THINK]", "[/THINK]"),
+            }
+            for i in range(num_special_tokens)
+        ],
+        "image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 2},
+        "model_settings_builder": {
+            "reasoning_effort": {
+                "type": "enum",
+                "accepts_none": True,
+                "default": "high",
+                "values": ["low", "high", "max"],
+            },
+        },
+    }
+    path.write_text(json.dumps(tokenizer), encoding="utf-8")
+    return tokenizer["config"]["default_vocab_size"]
+
+
+def _create_tiny_mistral5_nemochonk_model() -> str:
+    """
+    Random Mistral 5 Nano (`mistral5_nemochonk`) with every kind of layer of the original model, cached on disk.
+
+    The initialization of transformers scales the output of each layer by 0.01 and keeps the residual streams equal,
+    which hides errors, so the weights are drawn here. The first index head gives positive scores, so that they differ
+    between tokens: ReLU makes the negative ones equal to zero, and the selection among equal scores is unspecified. The
+    second index head also gives negative scores.
+    """
+    from transformers import Mistral5NemochonkConfig, Mistral5NemochonkForConditionalGeneration
+
+    # one directory per user: the temporary directory can be shared
+    user_id = os.getuid() if hasattr(os, "getuid") else "user"
+    cache_dir = Path(tempfile.gettempdir()) / f"optimum-intel-tiny-models-{user_id}"
+    model_dir = cache_dir / f"mistral5_nemochonk-v{_TINY_MISTRAL5_NEMOCHONK_VERSION}-{_transformers_version}"
+    if all((model_dir / name).is_file() for name in ("config.json", "model.safetensors", "tekken.json")):
+        return str(model_dir)
+
+    # files can be missing after a cleanup of the temporary directory
+    shutil.rmtree(model_dir, ignore_errors=True)
+    cache_dir.mkdir(exist_ok=True)
+    build_dir = Path(tempfile.mkdtemp(dir=cache_dir))
+    vocab_size = _write_tiny_tekken_tokenizer(build_dir / "tekken.json")
+
+    config = Mistral5NemochonkConfig(
+        text_config={
+            "model_type": "mistral5_nemochonk_text",
+            "vocab_size": vocab_size,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 6,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 1,
+            "head_dim": 32,
+            "layer_types": ["linear_attention"] * 3 + ["indexed_attention", "linear_attention", "indexed_attention"],
+            "mlp_layer_types": ["dense", "sparse", "none", "sparse", "none", "dense"],
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 32,
+            "linear_value_head_dim": 16,
+            "index_n_heads": 2,
+            "index_head_dim": 32,
+            "index_topk": 8,
+            "n_routed_experts": 8,
+            "num_experts_per_tok": 3,
+            "moe_intermediate_size": 64,
+            "moe_latent_size": 32,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "pad_token_id": 11,
+        },
+        vision_config={
+            "model_type": "pixtral",
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "image_size": 1540,
+            "patch_size": 14,
+            "hidden_act": "gelu",
+        },
+        image_token_index=10,
+        spatial_merge_size=2,
+        vision_feature_layer=-1,
+        architectures=["Mistral5NemochonkForConditionalGeneration"],
+    )
+    model = Mistral5NemochonkForConditionalGeneration(config).float().eval()
+
+    generator = torch.Generator().manual_seed(SEED)
+    with torch.no_grad():
+        for name, tensor in [*model.named_parameters(), *model.named_buffers()]:
+            normal = torch.randn(tensor.shape, generator=generator)
+            uniform = torch.rand(tensor.shape, generator=generator)
+            if name.endswith(("hc_pre", "hc_post")):
+                values = 0.3 + 0.5 * uniform
+            elif name.endswith("hc_res"):
+                values = 0.6 + 0.4 * uniform
+            elif name.endswith("A_log"):
+                values = (0.05 + uniform).log()
+            elif name.endswith("dt_bias"):
+                values = normal
+            elif name.endswith("e_score_correction_bias"):
+                values = 0.2 * normal
+            elif name.endswith(("indexer.q_norm.bias", "indexer.k_norm.bias")):
+                values = 3 + 0.5 * normal
+            elif name.endswith(("indexer.wq_b.weight", "indexer.selector.weights_proj.weight")):
+                values = 0.1 * uniform
+                if name.endswith("wq_b.weight"):
+                    values[tensor.shape[0] // 2 :] = 0.15 * normal[tensor.shape[0] // 2 :]
+            elif name.endswith(("up_proj", "up_proj.weight")):
+                # some of the activations reach the soft cap
+                values = 0.7 * normal
+            elif "norm" in name and name.endswith("weight"):
+                values = 0.8 + 0.4 * uniform
+            elif tensor.dim() > 1:
+                values = 0.15 * normal
+            else:
+                continue
+            tensor.copy_(values)
+    model.generation_config.bos_token_id = 1
+    model.generation_config.eos_token_id = 2
+    model.generation_config.pad_token_id = 11
+    model.save_pretrained(build_dir)
+    # the rename is atomic: other test processes see a complete model or none
+    try:
+        build_dir.rename(model_dir)
+    except OSError:
+        # created by another process in the meantime
+        shutil.rmtree(build_dir)
+    return str(model_dir)
+
+
 MODEL_NAMES = _resolve_cached_model_paths(HUB_MODEL_NAMES)
+
+_HAS_MISTRAL5_NEMOCHONK = importlib.util.find_spec("transformers.models.mistral5_nemochonk") is not None
+if _HAS_MISTRAL5_NEMOCHONK:
+    try:
+        MODEL_NAMES["mistral5_nemochonk"] = _create_tiny_mistral5_nemochonk_model()
+    except Exception as error:
+        # only the tests of this model fail, not the import of this module
+        warnings.warn(f"The tiny mistral5_nemochonk model cannot be built: {error!r}")
+        # the name appears in the error of the tests that load the model
+        MODEL_NAMES["mistral5_nemochonk"] = f"tiny mistral5_nemochonk model not built: {error!r}"
 
 EAGLE3_MODELS = {"qwen3_eagle3": ("qwen3_eagle3", "qwen3_eagle3_target")}
 
@@ -494,6 +691,12 @@ _ARCHITECTURES_TO_EXPECTED_INT8 = {
         "lm_model": 30,
         "text_embeddings_model": 1,
         "vision_embeddings_model": 16,
+        "multi_modal_projector_model": 3,
+    },
+    "mistral5_nemochonk": {
+        "lm_model": 140,
+        "text_embeddings_model": 1,
+        "vision_embeddings_model": 15,
         "multi_modal_projector_model": 3,
     },
     "ministral3": {
@@ -947,6 +1150,7 @@ ARCH_TO_MODEL_CLASS = {
     "llava_next": "OVModelForVisualCausalLM",
     "llava_next_mistral": "OVModelForVisualCausalLM",
     "mistral3": "OVModelForVisualCausalLM",
+    "mistral5_nemochonk": "OVModelForVisualCausalLM",
     "pix2struct": "OVModelForPix2Struct",
     "trocr": "OVModelForVision2Seq",
     "vision-encoder-decoder": "OVModelForVision2Seq",
@@ -1202,6 +1406,9 @@ def get_transformers_versions(model_type, library_name="transformers", task=None
 
 
 def is_model_type_transformers_compatible(model_type, library_name="transformers", task=None):
+    if model_type.startswith("mistral5_nemochonk") and not _HAS_MISTRAL5_NEMOCHONK:
+        # the first release with this model is not known yet
+        return False
     min_transformers, max_transformers = get_transformers_versions(model_type, library_name, task)
     return is_transformers_version(">=", min_transformers) and is_transformers_version("<=", max_transformers)
 

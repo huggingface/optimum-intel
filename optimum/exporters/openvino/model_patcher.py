@@ -35,6 +35,7 @@ from huggingface_hub.utils import EntryNotFoundError
 from safetensors import safe_open
 from torch import nn
 from transformers import PreTrainedModel
+from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache, EncoderDecoderCache
 from transformers.configuration_utils import PretrainedConfig
 from transformers.generation import GenerationMixin
@@ -15724,3 +15725,214 @@ class Qwen4ExpMTPModelPatcher(ModelPatcher):
         for decoder_layer in self._model.layers:
             if hasattr(decoder_layer.mlp, "experts"):
                 _unpatch_qwen4_exp_experts(decoder_layer.mlp.experts)
+
+
+# Mistral 5 Nano (`mistral5_nemochonk`)
+class _Mistral5NemochonkStates:
+    """The cache tensors of each decoder layer, passed as `cache` through the decoder layers of transformers."""
+
+    def __init__(self, layers, key_length):
+        self.layers = layers
+        # number of valid tokens of each sequence
+        self.key_length = key_length
+
+
+def _mistral5_nemochonk_gated_delta_product_forward(
+    self, hidden_states: torch.Tensor, cache: _Mistral5NemochonkStates, attention_mask: torch.Tensor, **kwargs
+):
+    """
+    Patched Mistral5NemochonkTextGatedDeltaProduct.forward:
+    https://github.com/huggingface/transformers/blob/793e698992c59d7ccf369ae999b24f2d3244f957/src/transformers/models/mistral5_nemochonk/modeling_mistral5_nemochonk.py#L981
+    Why: the recurrence is converted by `convert_recurrent_attention_cell`, the states are explicit.
+
+    Each token makes `num_householder` steps of the recurrence. The state decays at the first one and is read after the
+    last one, so the other steps have a zero decay exponent and a zero query.
+    """
+    steps = self.num_householder
+    batch_size, seq_len, _ = hidden_states.shape
+    conv_state, recurrent_state = cache.layers[self.layer_idx]
+    hidden_states = hidden_states * attention_mask[:, :, None].to(hidden_states.dtype)
+
+    mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
+    mixed_qkv, conv_state = ov_causal_conv1d(conv_state, mixed_qkv, self.conv1d.weight, self.conv1d.bias)
+    mixed_qkv = ACT2FN[self.activation](mixed_qkv).transpose(1, 2)
+    query, key, value = torch.split(mixed_qkv, [self.key_dim, steps * self.key_dim, steps * self.value_dim], dim=-1)
+
+    # static numbers of heads: the recurrence is not fused into GatedDeltaNet otherwise
+    def split_steps(x, num_heads, head_dim):
+        x = x.reshape(batch_size, seq_len, num_heads, steps, head_dim)
+        return x.transpose(2, 3).reshape(batch_size, seq_len * steps, num_heads, head_dim)
+
+    key = split_steps(key, self.num_k_heads, self.head_k_dim)
+    value = split_steps(value, self.num_v_heads, self.head_v_dim)
+    beta = split_steps(self.in_proj_b(hidden_states).float().sigmoid(), self.num_v_heads, 1).squeeze(-1)
+
+    decay = -self.A_log.float().exp() * F.softplus(self.in_proj_a(hidden_states).float() + self.dt_bias)
+    if self.decay_lower_bound is not None:
+        decay = decay.clamp_min(self.decay_lower_bound)
+    decay = decay.unsqueeze(2)
+    decay = torch.cat([decay] + [torch.zeros_like(decay)] * (steps - 1), dim=2)
+    decay = decay.reshape(batch_size, seq_len * steps, self.num_v_heads)
+
+    query = query.reshape(batch_size, seq_len, 1, self.num_k_heads, self.head_k_dim)
+    query = torch.cat([torch.zeros_like(query)] * (steps - 1) + [query], dim=2)
+    query = query.reshape(batch_size, seq_len * steps, self.num_k_heads, self.head_k_dim)
+
+    if self.num_v_heads != self.num_k_heads:
+        query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
+        key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
+
+    attn_output, recurrent_state = patched_recurrent_gated_delta_rule(
+        self, query, key, value, decay, beta, recurrent_state, True, use_qk_l2norm_in_kernel=True
+    )
+    cache.layers[self.layer_idx] = (conv_state, recurrent_state)
+
+    attn_output = attn_output.reshape(batch_size, seq_len, steps, self.value_dim)[:, :, -1]
+    attn_output = self.norm(attn_output, self.in_proj_z(hidden_states))
+    return self.out_proj(attn_output)
+
+
+def _mistral5_nemochonk_attention_forward(
+    self, hidden_states: torch.Tensor, cache: _Mistral5NemochonkStates, **kwargs
+):
+    """
+    Patched Mistral5NemochonkTextAttention.forward and Mistral5NemochonkTextIndexer.forward:
+    https://github.com/huggingface/transformers/blob/793e698992c59d7ccf369ae999b24f2d3244f957/src/transformers/models/mistral5_nemochonk/modeling_mistral5_nemochonk.py#L545
+    https://github.com/huggingface/transformers/blob/793e698992c59d7ccf369ae999b24f2d3244f957/src/transformers/models/mistral5_nemochonk/modeling_mistral5_nemochonk.py#L444
+    Why: the attention over the selected tokens is an OpenVINO operation, the states are explicit.
+
+    The top-k is computed here because the CPU plugin does not run a separate `SparseAttentionIndexer`: it only runs the
+    one that follows `QSAPrepare`. The index keys are stored at the positions of the keys, padding included. The padding
+    must be on the left.
+    """
+    indexer, selector = self.indexer, self.indexer.selector
+    key_cache, value_cache, index_key_cache = cache.layers[self.layer_idx]
+    batch_size, seq_len, _ = hidden_states.shape
+
+    index_query = indexer.wq_b(indexer.q_norm(hidden_states))
+    index_query = index_query.reshape(batch_size, seq_len, indexer.n_heads, indexer.head_dim).transpose(1, 2)
+    index_key = torch.cat([index_key_cache, indexer.k_norm(indexer.wk(hidden_states))], dim=1)
+    scores = torch.matmul(index_query.float(), index_key.float().unsqueeze(1).transpose(2, 3))
+    scores = F.relu(scores * selector.softmax_scale)
+    weights = selector.weights_proj(hidden_states).float() * indexer.n_heads**-0.5
+    scores = (scores * weights.transpose(1, 2).unsqueeze(-1)).sum(dim=1, keepdim=True)  # [B, 1, L, S]
+
+    # positions among the valid tokens, negative for the padding
+    kv_len = index_key.shape[1]
+    padding = (kv_len - cache.key_length)[:, None, None, None]
+    query_positions = torch.arange(seq_len)[None, None, :, None] + kv_len - seq_len - padding
+    key_positions = torch.arange(kv_len)[None, None, None, :] - padding
+    visible = (key_positions >= 0) & (key_positions <= query_positions)
+    min_score = torch.finfo(torch.float16).min
+    scores = torch.where(visible, scores, torch.full_like(scores, min_score))
+    # extra columns for a static k when there are fewer than `index_topk` tokens
+    extra_scores = torch.full((batch_size, 1, seq_len, indexer.index_topk), min_score, dtype=scores.dtype)
+    indices = torch.topk(torch.cat([scores, extra_scores], dim=-1), indexer.index_topk, dim=-1).indices - padding
+    selected = (indices >= 0) & (indices <= query_positions)
+    indices = torch.where(selected, indices, torch.full_like(indices, -1)).to(torch.int32)
+    count = selected.to(torch.int32).sum(dim=-1).to(torch.int32)
+
+    hidden_shape = (batch_size, seq_len, -1, self.head_dim)
+    query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+    key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+    value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+    key_states = torch.cat([key_cache, key_states], dim=2)
+    value_states = torch.cat([value_cache, value_states], dim=2)
+    cache.layers[self.layer_idx] = (key_states, value_states, index_key)
+
+    attn_output = self.sparse_attention(query_states, key_states, value_states, indices, count, cache.key_length)
+    attn_output = attn_output.transpose(1, 2).reshape(batch_size, seq_len, -1)
+    return self.o_proj(attn_output), None
+
+
+class Mistral5NemochonkLanguageModelPatcher(OVDecoderModelPatcher):
+    def __init__(
+        self,
+        config: "OpenVINOConfig",
+        model: "PreTrainedModel",
+        model_kwargs: Optional[Dict[str, Any]] = None,
+    ):
+        from openvino.frontend.pytorch import ConversionExtension, ModuleExtension
+
+        from ._ov_ops import SparseAttention, get_openvino_extensions
+
+        super().__init__(config, model, model_kwargs)
+
+        if not hasattr(model.model, "language_model"):
+            raise NotImplementedError(
+                "The export of `mistral5_nemochonk_text` alone is not supported. Export the complete "
+                "`mistral5_nemochonk` model with the task `image-text-to-text`, it also accepts text without images."
+            )
+        self._text_model = model.model.language_model
+        layers = self._text_model.layers
+        linear_layers = [i for i, layer in enumerate(layers) if layer.layer_type == "linear_attention"]
+        attn_layers = [i for i, layer in enumerate(layers) if layer.layer_type != "linear_attention"]
+
+        self._sparse_attention = {layer_idx: SparseAttention(key_block_size=1) for layer_idx in attn_layers}
+        self.module_extensions, self.conversion_extensions = get_openvino_extensions(self._sparse_attention.values())
+        self.module_extensions[RecurrentAttentionCell] = ModuleExtension(
+            RecurrentAttentionCell, "RecurrentAttentionCellOp"
+        )
+        self.conversion_extensions.append(
+            ConversionExtension("RecurrentAttentionCellOp", convert_recurrent_attention_cell)
+        )
+
+        # Patched Mistral5NemochonkTextModel.forward:
+        # https://github.com/huggingface/transformers/blob/793e698992c59d7ccf369ae999b24f2d3244f957/src/transformers/models/mistral5_nemochonk/modeling_mistral5_nemochonk.py#L1290
+        # Why: explicit states, `cache_params` is in the order of Mistral5NemochonkTextOpenVINOConfig.add_past_key_values.
+        def patched_forward(inputs_embeds, attention_mask=None, cache_params=None):
+            text_model = self._text_model
+            num_linear, num_attn = len(linear_layers), len(attn_layers)
+            index_keys = cache_params[2 * (num_linear + num_attn) :]
+            states = {}
+            for i, layer_idx in enumerate(linear_layers + attn_layers):
+                states[layer_idx] = (cache_params[2 * i], cache_params[2 * i + 1])
+                if i >= num_linear:
+                    states[layer_idx] += (index_keys[i - num_linear],)
+            cache = _Mistral5NemochonkStates(states, attention_mask.sum(dim=-1))
+            current_mask = attention_mask[:, -inputs_embeds.shape[1] :]
+
+            hidden_states = inputs_embeds.unsqueeze(2).repeat(1, 1, text_model.config.hc_mult, 1)
+            for decoder_layer in text_model.layers:
+                hidden_states = decoder_layer(hidden_states, attention_mask=current_mask, cache=cache)
+            hidden_states = text_model.norm(text_model.hc_head(hidden_states))
+            logits = self._model.lm_head(hidden_states.to(self._model.lm_head.weight.dtype))
+
+            present_key_values = [state for i in linear_layers + attn_layers for state in states[i][:2]]
+            present_key_values += [states[i][2] for i in attn_layers]
+            return {"logits": logits, "present_key_values": present_key_values}
+
+        self.patched_forward = patched_forward
+        self.model_orig_forward = self.orig_forward
+        self.orig_forward = patched_forward
+
+    def __enter__(self):
+        super().__enter__()
+        setattr(self._model, self.orig_forward_name, self.patched_forward)
+        self._orig_experts_implementation = self._text_model.config._experts_implementation
+        if SUPPORT_GROUPED_MM:
+            register_ov_grouped_mm(self)
+        else:
+            register_ov_batched_mm(self)
+
+        for layer_idx, decoder_layer in enumerate(self._text_model.layers):
+            attn = decoder_layer.self_attn
+            attn._orig_forward = attn.forward
+            if layer_idx in self._sparse_attention:
+                attn.sparse_attention = self._sparse_attention[layer_idx]
+                attn.forward = types.MethodType(_mistral5_nemochonk_attention_forward, attn)
+            else:
+                attn.recurrent_attention_cell = RecurrentAttentionCell()
+                attn.forward = types.MethodType(_mistral5_nemochonk_gated_delta_product_forward, attn)
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        setattr(self._model, self.orig_forward_name, self.model_orig_forward)
+        self._model.set_experts_implementation(self._orig_experts_implementation)
+        for layer_idx, decoder_layer in enumerate(self._text_model.layers):
+            attn = decoder_layer.self_attn
+            attn.forward = attn._orig_forward
+            if layer_idx in self._sparse_attention:
+                del attn.sparse_attention
+            else:
+                del attn.recurrent_attention_cell

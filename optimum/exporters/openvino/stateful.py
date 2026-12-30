@@ -296,7 +296,7 @@ def patch_stateful_hybrid_ssm(ov_model: ov.Model):
                 other_tensors.append(ov_tensor)
         return kv_names, ssm_names, other_tensors
 
-    # the last four are the QSA and PLE states of qwen4
+    # after `conv`: the QSA and PLE states of qwen4, then the indexer keys of mistral5_nemochonk
     ssm_prefix_input_names = [
         "cache_params.past.ssm",
         "cache_params.past.conv",
@@ -304,6 +304,7 @@ def patch_stateful_hybrid_ssm(ov_model: ov.Model):
         "cache_params.past.block_index_key",
         "cache_params.past.incomplete_index_rope",
         "cache_params.past.ple_conv",
+        "cache_params.past.index_key",
     ]
     kv_prefix_input_names = ["cache_params.past.key", "cache_params.past.value"]
     kv_input_names, ssm_input_names, not_cache_inputs = get_kv_ssm_tensor_names(
@@ -318,6 +319,7 @@ def patch_stateful_hybrid_ssm(ov_model: ov.Model):
         "cache_params.present.block_index_key",
         "cache_params.present.incomplete_index_rope",
         "cache_params.present.ple_conv",
+        "cache_params.present.index_key",
     ]
     kv_prefix_output_names = ["cache_params.present.key", "cache_params.present.value"]
     kv_output_names, ssm_output_names, _ = get_kv_ssm_tensor_names(
