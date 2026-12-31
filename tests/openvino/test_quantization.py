@@ -1192,6 +1192,7 @@ class OVWeightCompressionTest(unittest.TestCase):
         (OVModelForVisualCausalLM, "llava_next_video", False),
         (OVModelForVisualCausalLM, "minicpmv", True),
         (OVModelForSpeechSeq2Seq, "qwen3_asr", True),
+        (OVModelForSpeechSeq2Seq, "voxtral_realtime", True),
         (OVModelForSpeechSeq2Seq, "fun_asr", True),
         (OVModelForSpeechSeq2Seq, "sense_voice", False),
         (OVModelForVisualCausalLM, "videochat_flash_qwen", True),

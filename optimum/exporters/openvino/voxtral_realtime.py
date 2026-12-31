@@ -1,0 +1,341 @@
+#  Copyright 2026 The HuggingFace Team. All rights reserved.
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+
+
+"""OpenVINO export helpers for streaming Voxtral Realtime components."""
+
+from pathlib import Path
+from shutil import copyfile
+from typing import Any
+
+import torch
+from torch import nn
+from transformers.cache_utils import DynamicCache, DynamicLayer
+from transformers.models.voxtral_realtime.modeling_voxtral_realtime import (
+    VoxtralRealtimeConv1dCacheLayer,
+    VoxtralRealtimeConv1dPaddingCache,
+    VoxtralRealtimeTextModel,
+    VoxtralRealtimeTimeEmbedding,
+)
+
+from optimum.exporters.openvino.base import OpenVINOConfig
+from optimum.utils.normalized_config import NormalizedConfig
+
+
+def _padding_cache(embedder, conv1_cache, conv2_cache):
+    padding_cache = VoxtralRealtimeConv1dPaddingCache()
+    for cache_key, cache, conv in (
+        ("conv1", conv1_cache, embedder.conv1),
+        ("conv2", conv2_cache, embedder.conv2),
+    ):
+        cache_layer = VoxtralRealtimeConv1dCacheLayer()
+        cache_layer.cache = cache.clone()
+        cache_layer.is_initialized = True
+        cache_layer.left_pad = conv.left_pad
+        cache_layer.in_channels = conv.in_channels
+        padding_cache.layers[cache_key] = cache_layer
+    return padding_cache
+
+
+def _dynamic_cache(past_key_values):
+    cache = DynamicCache()
+    cache.layers = []
+    for layer_data in past_key_values:
+        key, value = layer_data[:2]
+        cache_layer = DynamicLayer()
+        cache_layer.keys = key
+        cache_layer.values = value
+        cache_layer.is_initialized = True
+        cache.layers.append(cache_layer)
+    return cache
+
+
+class VoxtralRealtimeStreamingTextDecoder(nn.Module):
+    """Expose Voxtral's text decoder with combined embeddings and explicit KV state."""
+
+    def __init__(
+        self,
+        language_model: VoxtralRealtimeTextModel,
+        time_embedding: VoxtralRealtimeTimeEmbedding,
+        lm_head: nn.Module,
+    ):
+        super().__init__()
+        self.language_model = language_model
+        self.time_embedding = time_embedding
+        self.lm_head = lm_head
+        self.config = language_model.config
+
+    def forward(self, inputs_embeds, attention_mask, position_ids, num_delay_tokens, past_key_values):
+        from optimum.exporters.openvino.model_patcher import _paged_attention_masks
+
+        cache = _dynamic_cache(past_key_values)
+        full_mask, sliding_mask = _paged_attention_masks(
+            attention_mask, inputs_embeds.shape[1], self.config.sliding_window, inputs_embeds.dtype
+        )
+
+        t_cond = self.time_embedding(num_delay_tokens.to(dtype=inputs_embeds.dtype))[None, ...]
+        result = self.language_model(
+            inputs_embeds=inputs_embeds,
+            attention_mask=sliding_mask if sliding_mask is not None else full_mask,
+            position_ids=position_ids,
+            past_key_values=cache,
+            use_cache=True,
+            t_cond=t_cond,
+        )
+
+        outputs = {"logits": self.lm_head(result.last_hidden_state)}
+        for layer_index, layer in enumerate(result.past_key_values.layers):
+            outputs[f"present.{layer_index}.key"] = layer.keys
+            outputs[f"present.{layer_index}.value"] = layer.values
+        return outputs
+
+
+class VoxtralRealtimeStreamingTextDecoderOpenVINOConfig(OpenVINOConfig):
+    """Export config for one time-conditioned Voxtral text-decoder step."""
+
+    NORMALIZED_CONFIG_CLASS = NormalizedConfig
+    MIN_TRANSFORMERS_VERSION = "5.2.0"
+
+    def __init__(self, config, **kwargs):
+        self.chunk_tokens = kwargs.pop("chunk_tokens", 8)
+        self.past_tokens = kwargs.pop("past_tokens", 8)
+        super().__init__(config=config, task="text-generation", **kwargs)
+
+    @property
+    def inputs(self) -> dict[str, dict[int, str]]:
+        inputs = {
+            "inputs_embeds": {0: "batch_size", 1: "sequence_length"},
+            "attention_mask": {0: "batch_size", 1: "past_sequence_length + sequence_length"},
+            "position_ids": {0: "batch_size", 1: "sequence_length"},
+            "num_delay_tokens": {},
+        }
+        for layer_index in range(self._config.num_hidden_layers):
+            inputs[f"past_key_values.{layer_index}.key"] = {0: "batch_size", 2: "past_sequence_length"}
+            inputs[f"past_key_values.{layer_index}.value"] = {0: "batch_size", 2: "past_sequence_length"}
+        return inputs
+
+    @property
+    def outputs(self) -> dict[str, dict[int, str]]:
+        outputs = {"logits": {0: "batch_size", 1: "sequence_length"}}
+        for layer_index in range(self._config.num_hidden_layers):
+            outputs[f"present.{layer_index}.key"] = {
+                0: "batch_size",
+                2: "past_sequence_length + sequence_length",
+            }
+            outputs[f"present.{layer_index}.value"] = {
+                0: "batch_size",
+                2: "past_sequence_length + sequence_length",
+            }
+        return outputs
+
+    def generate_dummy_inputs(self, framework: str = "pt", **kwargs: Any) -> dict[str, Any]:
+        if framework != "pt":
+            raise ValueError(f"Unsupported framework: {framework}")
+
+        batch_size = kwargs.get("batch_size", 1)
+        sequence_length = kwargs.get("sequence_length", self.chunk_tokens)
+        past_sequence_length = kwargs.get("past_sequence_length", self.past_tokens)
+        config = self._config
+        key_value_heads = getattr(config, "num_key_value_heads", config.num_attention_heads)
+        head_dim = config.head_dim or config.hidden_size // config.num_attention_heads
+        past_key_values = tuple(
+            (
+                torch.zeros(batch_size, key_value_heads, past_sequence_length, head_dim),
+                torch.zeros(batch_size, key_value_heads, past_sequence_length, head_dim),
+            )
+            for _ in range(config.num_hidden_layers)
+        )
+        return {
+            "inputs_embeds": torch.zeros(batch_size, sequence_length, config.hidden_size),
+            "attention_mask": torch.ones(batch_size, past_sequence_length + sequence_length, dtype=torch.long),
+            "position_ids": torch.arange(past_sequence_length, past_sequence_length + sequence_length)
+            .unsqueeze(0)
+            .expand(batch_size, -1),
+            "num_delay_tokens": torch.full((1,), 6.0),
+            "past_key_values": past_key_values,
+        }
+
+
+class VoxtralRealtimeAudioConv(nn.Module):
+    def __init__(self, encoder):
+        super().__init__()
+        self.embedder = encoder.embedder
+        self.config = encoder.config
+
+    def forward(self, input_features, conv1_cache, conv2_cache):
+        cache = _padding_cache(self.embedder, conv1_cache, conv2_cache)
+        inputs_embeds = self.embedder(input_features, cache)
+        return {
+            "inputs_embeds": inputs_embeds,
+            "conv1_cache": cache.layers["conv1"].cache,
+            "conv2_cache": cache.layers["conv2"].cache,
+        }
+
+
+class VoxtralRealtimeAudioTransformer(nn.Module):
+    def __init__(self, encoder):
+        super().__init__()
+        self.encoder = encoder
+        self.config = encoder.config
+
+    def forward(self, inputs_embeds, attention_mask, position_ids, past_key_values):
+        from optimum.exporters.openvino.model_patcher import _paged_attention_masks
+
+        full_mask, sliding_mask = _paged_attention_masks(
+            attention_mask, inputs_embeds.shape[1], self.config.sliding_window, inputs_embeds.dtype
+        )
+        result = self.encoder(
+            inputs_embeds=inputs_embeds,
+            attention_mask=sliding_mask if sliding_mask is not None else full_mask,
+            position_ids=position_ids,
+            past_key_values=_dynamic_cache(past_key_values),
+            use_cache=True,
+        )
+        outputs = {"last_hidden_state": result.last_hidden_state}
+        for layer_index, layer in enumerate(result.past_key_values.layers):
+            outputs[f"present.{layer_index}.key"] = layer.keys
+            outputs[f"present.{layer_index}.value"] = layer.values
+        return outputs
+
+
+class VoxtralRealtimeAudioAdapter(nn.Module):
+    def __init__(self, encoder, projector, downsample_factor):
+        super().__init__()
+        self.projector = projector
+        self.config = encoder.config
+        self.downsample_factor = downsample_factor
+
+    def forward(self, hidden_states):
+        hidden_states = hidden_states.reshape(
+            hidden_states.shape[0], -1, self.config.hidden_size * self.downsample_factor
+        )
+        return {"audio_embeddings": self.projector(hidden_states)}
+
+
+class VoxtralRealtimeAudioConvOpenVINOConfig(OpenVINOConfig):
+    NORMALIZED_CONFIG_CLASS = NormalizedConfig
+    MIN_TRANSFORMERS_VERSION = "5.2.0"
+
+    def __init__(self, config, task: str = "feature-extraction", **kwargs):
+        self.chunk_frames = kwargs.pop("chunk_frames", 16)
+        super().__init__(config=config, task=task, **kwargs)
+
+    @property
+    def inputs(self):
+        return {
+            "input_features": {0: "batch_size", 2: "audio_chunk_frames"},
+            "conv1_cache": {0: "batch_size"},
+            "conv2_cache": {0: "batch_size"},
+        }
+
+    @property
+    def outputs(self):
+        return {
+            "inputs_embeds": {0: "batch_size", 1: "audio_chunk_tokens"},
+            "conv1_cache": {0: "batch_size"},
+            "conv2_cache": {0: "batch_size"},
+        }
+
+    def generate_dummy_inputs(self, framework="pt", **kwargs):
+        if framework != "pt":
+            raise ValueError(f"Unsupported framework: {framework}")
+        batch_size = kwargs.get("batch_size", 1)
+        chunk_frames = kwargs.get("sequence_length", self.chunk_frames)
+        return {
+            "input_features": torch.zeros(batch_size, self._config.num_mel_bins, chunk_frames),
+            "conv1_cache": torch.zeros(batch_size, self._config.num_mel_bins, 2),
+            "conv2_cache": torch.zeros(batch_size, self._config.hidden_size, 1),
+        }
+
+
+class VoxtralRealtimeAudioTransformerOpenVINOConfig(VoxtralRealtimeStreamingTextDecoderOpenVINOConfig):
+    @property
+    def inputs(self):
+        return {key: value for key, value in super().inputs.items() if key != "num_delay_tokens"}
+
+    @property
+    def outputs(self):
+        outputs = super().outputs
+        hidden_states = outputs.pop("logits")
+        return {"last_hidden_state": hidden_states, **outputs}
+
+    def generate_dummy_inputs(self, framework="pt", **kwargs):
+        inputs = super().generate_dummy_inputs(framework, **kwargs)
+        del inputs["num_delay_tokens"]
+        return inputs
+
+
+class VoxtralRealtimeAudioAdapterOpenVINOConfig(OpenVINOConfig):
+    NORMALIZED_CONFIG_CLASS = NormalizedConfig
+    MIN_TRANSFORMERS_VERSION = "5.2.0"
+
+    def __init__(self, config, downsample_factor, **kwargs):
+        self.downsample_factor = downsample_factor
+        super().__init__(config=config, task="feature-extraction", **kwargs)
+
+    @property
+    def inputs(self):
+        return {"hidden_states": {0: "batch_size", 1: "audio_chunk_tokens"}}
+
+    @property
+    def outputs(self):
+        return {"audio_embeddings": {0: "batch_size", 1: "audio_output_tokens"}}
+
+    def generate_dummy_inputs(self, framework="pt", **kwargs):
+        if framework != "pt":
+            raise ValueError(f"Unsupported framework: {framework}")
+        return {
+            "hidden_states": torch.zeros(
+                kwargs.get("batch_size", 1), self.downsample_factor * 2, self._config.hidden_size
+            )
+        }
+
+
+def _voxtral_audio_parts(model):
+    encoder = model.model.audio_tower
+    factor = model.config.downsample_factor
+    return {
+        "audio_conv": (VoxtralRealtimeAudioConv(encoder), VoxtralRealtimeAudioConvOpenVINOConfig(encoder.config)),
+        "audio_transformer": (
+            VoxtralRealtimeAudioTransformer(encoder),
+            VoxtralRealtimeAudioTransformerOpenVINOConfig(encoder.config),
+        ),
+        "audio_adapter": (
+            VoxtralRealtimeAudioAdapter(encoder, model.model.multi_modal_projector, factor),
+            VoxtralRealtimeAudioAdapterOpenVINOConfig(encoder.config, factor),
+        ),
+    }
+
+
+def _save_voxtral_realtime_assets(model, output):
+    from transformers.models.voxtral_realtime.feature_extraction_voxtral_realtime import (
+        VoxtralRealtimeFeatureExtractor,
+    )
+    from transformers.utils.hub import cached_file
+
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    model.config.save_pretrained(output)
+    if getattr(model, "generation_config", None) is not None:
+        model.generation_config.save_pretrained(output)
+    source = model.config._name_or_path
+    if not source:
+        return
+    VoxtralRealtimeFeatureExtractor.from_pretrained(source).save_pretrained(output)
+    for name in ("tekken.json", "processor_config.json"):
+        asset = cached_file(source, name, _raise_exceptions_for_missing_entries=name == "tekken.json")
+        if asset is not None and Path(asset).resolve() != (output / name).resolve():
+            copyfile(asset, output / name)
+
+
