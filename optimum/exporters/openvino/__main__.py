@@ -305,6 +305,38 @@ def infer_library_name(
     return library_name
 
 
+def _autoround_to_gptq_config(config: Dict[str, Any]) -> Dict[str, Any]:
+    # AutoRound is the calibration algorithm. Only its AutoGPTQ layout can use
+    # the GPTQ v1 loader (including the packed zero-point conversion).
+    if (
+        config.get("packing_format") != "auto_round:auto_gptq"
+        or config.get("bits") != 4
+        or config.get("data_type", "int") != "int"
+        or config.get("act_bits", 16) not in (16, 32)
+        or config.get("sym") is not True
+        or config.get("layer_config")
+        or config.get("extra_config")
+        or config.get("desc_act")
+        or config.get("group_size") not in (16, 32, 64, 128)
+    ):
+        raise ValueError(
+            "OpenVINO export requires a uniformly quantized symmetric INT4 AutoRound checkpoint "
+            "with group_size 16, 32, 64 or 128, floating-point activations and packing_format='auto_round:auto_gptq'."
+        )
+
+    # Do not forward calibration fields such as dataset. GPTQConfig validates
+    # them against GPTQ-specific choices even for a pre-quantized checkpoint.
+    return {
+        "quant_method": "gptq",
+        "bits": 4,
+        "group_size": config["group_size"],
+        "sym": True,
+        "desc_act": False,
+        "backend": "torch_fused",
+        "block_name_to_quantize": config.get("block_name_to_quantize"),
+    }
+
+
 def main_export(
     model_name_or_path: str,
     output: Union[str, Path],
@@ -460,6 +492,13 @@ def main_export(
             dtype = torch.bfloat16
             loading_kwargs["quantization_config"] = Mxfp4Config(dequantize=True)
 
+        if quant_method == "auto-round":
+            config.quantization_config = _autoround_to_gptq_config(quantization_config)
+            quant_method = config.quantization_config["quant_method"]
+            # Pass the normalized checkpoint config to from_pretrained so it
+            # selects GPTQ before Transformers dispatches to AutoRound.
+            loading_kwargs["config"] = config
+
         supported_quant_methods = ["gptq", "awq", "bitnet", "compressed-tensors"]
         do_quant_patching = quant_method in supported_quant_methods
         do_gptq_patching = quant_method == "gptq"
@@ -583,12 +622,13 @@ def main_export(
             loading_kwargs["torch_dtype"] = dtype
         # Patch the modules to export of GPTQ models w/o GPU
         if do_quant_patching:
+            if do_gptq_patching:
+                from optimum.gptq import GPTQQuantizer
+
             orig_cuda_check = torch.cuda.is_available
             torch.cuda.is_available = lambda: True
 
             if do_gptq_patching:
-                from optimum.gptq import GPTQQuantizer
-
                 orig_post_init_model = GPTQQuantizer.post_init_model
 
                 def post_init_model(self, model):
