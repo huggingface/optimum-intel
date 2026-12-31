@@ -83,6 +83,27 @@ logger = logging.getLogger(__name__)
 core = Core()
 
 
+def _infer_task_from_config(config, library_name: Optional[str] = None) -> str:
+    """
+    Infers the task of a model from its config, used when the model is not on the Hub (e.g. a local directory).
+    Returns "auto" when no supported task matches the architectures declared in the config.
+    """
+    architectures = getattr(config, "architectures", None) or []
+    model_type = getattr(config, "export_model_type", config.model_type)
+    if model_type not in TasksManager._SUPPORTED_MODEL_TYPE:
+        return "auto"
+
+    supported_tasks = TasksManager.get_supported_tasks_for_model_type(
+        model_type, exporter="openvino", library_name=library_name
+    )
+    for task in supported_tasks:
+        if task.endswith("-with-past"):
+            continue
+        if TasksManager._TRANSFORMERS_TASKS_TO_MODEL_MAPPINGS.get(task, {}).get(model_type) in architectures:
+            return task
+    return "auto"
+
+
 def infer_task(
     task,
     model_name_or_path,
@@ -143,6 +164,10 @@ def infer_task(
                             task = "image-text-to-text"
                         else:
                             task = "text-generation-with-past"
+                    else:
+                        task = _infer_task_from_config(config, library_name)
+                    if task == "auto":
+                        raise KeyError(f"No supported task matches the architectures {config.architectures}.")
                 except Exception:
                     raise KeyError(
                         f"The task could not be automatically inferred. Please provide the argument --task with the relevant task from {', '.join(TasksManager.get_all_tasks())}. Detailed error: {e}"
