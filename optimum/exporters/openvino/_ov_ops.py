@@ -273,6 +273,65 @@ def convert_recurrent_selective_ssm_cell(context):
     return [final_output.output(0)]
 
 
+# Conversion rule for the `SelectiveScanOp` operation in a Torch graph, the selective scan of Mamba-1.
+# It is represented by an `ov::Loop` with one iteration per token:
+#   state_t = state_{t-1} * exp(A * dt_t) + dt_t * u_t * B_t
+#   y_t     = sum_n(state_t * C_t)
+# The outputs are concatenated by the loop, so the cost is linear in the sequence length.
+# The `SelectiveScanOp` appears in the Torch graph as a result of replacing the `SelectiveScan` `torch.nn.Module`
+# via a registered `ModuleExtension` in the OpenVINO PyTorch frontend.
+def convert_selective_scan(context):
+    A = context.get_input(0)  # [D, N]
+    dt = context.get_input(1)  # [B, T, D]
+    B = context.get_input(2)  # [B, T, N]
+    u = context.get_input(3)  # [B, T, D]
+    C = context.get_input(4)  # [B, T, N]
+    state = context.get_input(5)  # [B, D, N]
+
+    axis_time = ops.constant(1, dtype=np.int32)
+    axis_last = ops.constant(-1, dtype=np.int32)
+    seq_len = ops.gather(ops.shape_of(u, "i32"), axis_time, ops.constant(0, dtype=np.int32))
+
+    # Body parameters, `*_t` are the slices of one time step
+    A_param = ops.parameter([-1, -1], np.float32, "A")
+    dt_t = ops.parameter([-1, 1, -1], np.float32, "dt_t")
+    B_t = ops.parameter([-1, 1, -1], np.float32, "B_t")
+    dt_u_t = ops.parameter([-1, 1, -1], np.float32, "dt_u_t")
+    C_t = ops.parameter([-1, 1, -1], np.float32, "C_t")
+    state_param = ops.parameter([-1, -1, -1], np.float32, "state")
+
+    dt_col = ops.transpose(dt_t, ops.constant([0, 2, 1], dtype=np.int32))  # [B, D, 1]
+    dt_u_col = ops.transpose(dt_u_t, ops.constant([0, 2, 1], dtype=np.int32))  # [B, D, 1]
+    dA = ops.exp(ops.multiply(dt_col, A_param))  # [B, D, N]
+    new_state = ops.add(ops.multiply(state_param, dA), ops.multiply(dt_u_col, B_t))  # [B, D, N]
+    y_t = ops.reduce_sum(ops.multiply(new_state, C_t), axis_last, False)  # [B, D]
+    y_t = ops.unsqueeze(y_t, axis_time)  # [B, 1, D]
+
+    body = ov.Model(
+        [ops.constant([True], dtype=bool), new_state, y_t],
+        [A_param, dt_t, B_t, dt_u_t, C_t, state_param],
+        "selective_scan_body_model",
+    )
+
+    loop = ops.loop(seq_len, ops.constant(True, dtype="bool"))
+    loop.set_function(body)
+    loop.set_invariant_input(A_param, A)
+    loop.set_sliced_input(dt_t, dt, 0, 1, 1, -1, 1)
+    loop.set_sliced_input(B_t, B, 0, 1, 1, -1, 1)
+    loop.set_sliced_input(dt_u_t, ops.multiply(dt, u).output(0), 0, 1, 1, -1, 1)
+    loop.set_sliced_input(C_t, C, 0, 1, 1, -1, 1)
+    loop.set_merged_input(state_param, state, new_state.output(0))
+    loop.set_special_body_ports([-1, 0])
+
+    last_state = loop.get_iter_value(new_state.output(0), -1)
+    y = loop.get_concatenated_slices(y_t.output(0), 0, 1, 1, -1, 1)
+
+    # ModuleExtension supports a single output only
+    flatten_shape = ops.constant([-1], dtype=np.int32)
+    output = ops.concat([ops.reshape(y, flatten_shape, False), ops.reshape(last_state, flatten_shape, False)], 0)
+    return [output.output(0)]
+
+
 # ----------------------------------------------------------------------------------------------------------------------
 # Qwen Sparse Attention (QSA): modules converted into the operations of `openvino.opset17` (OpenVINO nightly). `forward`
 # returns a placeholder for tracing. ModuleExtension has a single output: several outputs are packed and then unpacked.

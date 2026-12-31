@@ -56,7 +56,11 @@ from transformers.models.speecht5.modeling_speecht5 import SpeechT5EncoderWithSp
 from transformers.processing_utils import Unpack
 from transformers.utils import ModelOutput
 
-from optimum.exporters.openvino._ov_ops import convert_recurrent_attention_cell, convert_recurrent_selective_ssm_cell
+from optimum.exporters.openvino._ov_ops import (
+    convert_recurrent_attention_cell,
+    convert_recurrent_selective_ssm_cell,
+    convert_selective_scan,
+)
 from optimum.exporters.openvino.base import OpenVINOConfig
 from optimum.exporters.openvino.dflash_utils import (
     DFLASH_ARCHITECTURES,
@@ -7554,26 +7558,28 @@ class ConvSequenceTransform(torch.nn.Module):
         return hidden_states, upd_conv_state
 
 
-# Vectorized implementation of the selective scan to compute SSM states and scan outputs at each time step
+# Selective scan of Mamba-1 in recurrent form. It is replaced with an `ov::Loop` via `convert_selective_scan`, since
+# tracing unrolls the python loop. The closed form with cumulative sums is not usable instead: it divides by
+# exp(cumsum(A * dt)), which underflows after a few dozen tokens.
 class SelectiveScan(torch.nn.Module):
-    def forward(self, ssm, u, dt, A, B, C, D):
-        # dt - [batch, seq_len, intermediate_size]
+    def forward(self, A, dt, B, u, C, ssm):
         # A - [intermediate_size, ssm_state_size]
-        # B [batch, seq_len, ssm_state_size]
+        # dt - [batch, seq_len, intermediate_size]
+        # B, C - [batch, seq_len, ssm_state_size]
         # u, hidden states - [batch, seq_len, intermediate_size]
-        dA = dt.unsqueeze(-1) * A
-        dB_u = dt * u  # shape: (b, l, d)
-        dB_u = dB_u.unsqueeze(-1) * B.unsqueeze(2)  # (b, l, d, 1) * (b, l, 1, n) => (b, l, d, n)
-        dA_cumsum = torch.nn.functional.pad(dA[:, 1:], (0, 0, 0, 0, 0, 1)).flip(1).cumsum(1).exp().flip(1)
-        x = dB_u * dA_cumsum + (ssm.unsqueeze(1) * dA[:, :1].exp())
-        x = x.cumsum(1) / (dA_cumsum + 1e-12)
-        y = (x * C.unsqueeze(2)).sum(dim=-1)
-        return y + u * D, x[:, -1, :, :]
+        # ssm - [batch, intermediate_size, ssm_state_size]
+        scan_outputs = []
+        for i in range(u.shape[1]):
+            dt_i = dt[:, i, :, None]
+            ssm = ssm * torch.exp(dt_i * A) + dt_i * u[:, i, :, None] * B[:, i, None]
+            scan_outputs.append((ssm * C[:, i, None]).sum(dim=-1))
+        # ModuleExtension supports a single output only
+        return torch.cat([torch.stack(scan_outputs, dim=1).flatten(), ssm.flatten()], dim=0)
 
 
 # The original implementation of this forward method can be found at:
 # https://github.com/huggingface/transformers/blob/v4.53.2/src/transformers/models/mamba/modeling_mamba.py#L233
-# This patch modifies the method to vectorize the selective scan procedure, enabling correct graph tracing
+# This patch modifies the method to run the selective scan in `SelectiveScan`, enabling correct graph tracing
 def mamba_mixer_forward(
     self,
     input_states,
@@ -7632,9 +7638,11 @@ def mamba_mixer_forward(
     B = B.float()
     D = self.D.float()
 
-    scan_output, ssm_state = self.selective_scan(
-        ssm_state, hidden_states.float().transpose(1, 2), discrete_time_step, A, B, C, D
-    )
+    hidden_states = hidden_states.float().transpose(1, 2)  # [batch, seq_len, intermediate_size]
+    output = self.selective_scan(A, discrete_time_step.float(), B, hidden_states, C.float(), ssm_state.float())
+    num_scan_elements = batch_size * seq_len * self.intermediate_size
+    scan_output = output[:num_scan_elements].reshape(batch_size, seq_len, self.intermediate_size) + hidden_states * D
+    ssm_state = output[num_scan_elements:].reshape(batch_size, self.intermediate_size, self.ssm_state_size)
     scan_output = scan_output.transpose(1, 2)
     scan_output = scan_output * self.act(gate)
 
@@ -7649,7 +7657,7 @@ def mamba_mixer_forward(
 # This patcher class serves the following purposes:
 # 1. Inject a MambaCache structure into the original model to simplify input and output handling related to SSM states
 # 2. Patch ConvSequenceTransform module to avoid if-else branching
-# 3. Vectorize the selective scan operation to ensure correct behavior during JIT tracing
+# 3. Move the selective scan loop to a separate module to ensure correct behavior during JIT tracing
 class MambaPatcher(ModelPatcher):
     def __init__(
         self,
@@ -7657,6 +7665,8 @@ class MambaPatcher(ModelPatcher):
         model: "PreTrainedModel",
         model_kwargs: Optional[Dict[str, Any]] = None,
     ):
+        from openvino.frontend.pytorch import ConversionExtension, ModuleExtension
+
         try:
             from transformers.models.mamba.modeling_mamba import MambaCache
         except ImportError:
@@ -7772,6 +7782,13 @@ class MambaPatcher(ModelPatcher):
             from transformers.models.falcon_mamba.modeling_falcon_mamba import rms_forward
 
             self.ssm_rms_normalization = rms_forward
+
+        self.module_extensions = {
+            SelectiveScan: ModuleExtension(SelectiveScan, "SelectiveScanOp"),
+        }
+        self.conversion_extensions = [
+            ConversionExtension("SelectiveScanOp", convert_selective_scan),
+        ]
 
     def __enter__(self):
         super().__enter__()
