@@ -6283,6 +6283,9 @@ def gemma4_text_attention_forward(
 ) -> tuple:
     from transformers.models.gemma4.modeling_gemma4 import apply_rotary_pos_emb as apply_rotary_pos_emb_gemma4
 
+    # the decoder layers of transformers >= 5.24 pass the cache as `cache`
+    past_key_values = kwargs.pop("cache", past_key_values)
+
     # since transformers >= v5.8 (PR #45788) `shared_kv_states` dict passed and `kv_shared_layer_index` removed
     shared_kv_states = kwargs.pop("shared_kv_states", None)
     legacy_shared_kv_states = is_transformers_version("<", "5.8")
@@ -11623,6 +11626,9 @@ def gemma4_unified_text_attention_forward(
 ) -> tuple:
     from transformers.models.gemma4_unified.modeling_gemma4_unified import apply_rotary_pos_emb
 
+    # the decoder layers of transformers >= 5.24 pass the cache as `cache`
+    past_key_values = kwargs.pop("cache", past_key_values)
+
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
 
@@ -12120,6 +12126,8 @@ def qwen3_5_gated_delta_net_forward(
     Original Qwen3_5GatedDeltaNet.forward:
     https://github.com/huggingface/transformers/blob/v5.22.1/src/transformers/models/qwen3_5/modeling_qwen3_5.py#L536
     """
+    # the decoder layers of transformers >= 5.24 pass the cache as `cache`
+    cache_params = kwargs.pop("cache", cache_params)
 
     def apply_mask_to_padding_states(hidden_states, attention_mask):
         """
