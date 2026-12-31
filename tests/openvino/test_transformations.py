@@ -647,6 +647,26 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
             "ConvertToSwishCPU",
         ],
     },
+    "olmo3": {
+        # dense decoder (Olmo2 attention with q/k RMSNorm) with interleaved sliding window / full attention layers
+        "convert": [
+            "SDPAFusion",
+            "MakeStateful",
+            "DecompressionHandling",
+        ],
+        "compile": [
+            "StatefulSDPAFusion",
+            "SDPASubgraphFusion",
+            "CommonDecompositions",
+            "RoPEFusionGPTNEOX",
+            "RoPEFusionPreprocess",
+            "RoPEFusion",
+            "ConvertBroadcast3",
+            "ConvertMatMulToFC",
+            "ConvertToPowerStatic",
+            "ConvertToSwishCPU",
+        ],
+    },
     "qwen4_exp": {
         # Gated DeltaNet + QSA language model with MoE
         "model_class": "OVModelForVisualCausalLM",
