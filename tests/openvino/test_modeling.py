@@ -1109,6 +1109,7 @@ class OVModelForFeatureExtractionIntegrationTest(unittest.TestCase):
         "roberta",
         "sentence-transformers-bert",
         "qwen3",
+        "xlm-roberta",
     )
     if is_model_type_transformers_compatible("eurobert"):
         SUPPORTED_ARCHITECTURES += ("eurobert",)
