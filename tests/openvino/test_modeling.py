@@ -831,6 +831,7 @@ class OVModelForSequenceClassificationIntegrationTest(unittest.TestCase):
         "roberta",
         "roformer",
         "squeezebert",
+        "xlm-roberta",
     )
 
     if is_model_type_transformers_compatible("eurobert"):
