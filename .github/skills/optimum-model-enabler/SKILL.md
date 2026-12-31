@@ -14,6 +14,8 @@ smallest complete model-support implementation.
   data-dependent control flow, and vectorized MoE reference.
 - [inference-validation.md](inference-validation.md) — common accuracy-diagnosis
   guidance for end-to-end validation.
+- [omni-speech-output.md](omni-speech-output.md) — omni and speech-output
+  export reference; see [Omni and speech-output models](#omni-and-speech-output-models).
 
 Use `.model_analysis/<model_type>_analysis.md` from the model-analysis agent as
 the architecture source of truth. Do not replace real-model evidence with
@@ -29,6 +31,8 @@ optimum-cli export openvino \
   --task <task> \
   <output_dir>
 ```
+
+For `any-to-any`, pass `--task image-text-to-text`.
 
 Add `--trust-remote-code` only when required. Record the command, installed
 package versions, first actionable traceback, and exact failing class or
@@ -265,6 +269,8 @@ Source support without tests is incomplete. Update the applicable files:
 - `tests/openvino/test_decoder.py` for decoder-only generation;
 - `tests/openvino/test_seq2seq.py` for seq2seq and VLM integration;
 - `tests/openvino/test_tts.py` for text-to-speech integration;
+- `tests/openvino/test_diffusion.py` for diffusers pipelines (image and video
+  generation);
 - `tests/openvino/test_export.py` for model/API export coverage;
 - `tests/openvino/test_exporters_cli.py` for CLI export coverage;
 - `tests/openvino/test_quantization.py` for compression and quantization;
@@ -321,8 +327,19 @@ Kokoro pattern in `tests/openvino/utils_tests.py`:
 4. Reuse the completed directory on repeated calls.
 5. Map `"<model_type>"` to the helper instead of adding a new Hub model ID.
 
-Do not upload new tiny models to the Hub. Reuse a Hub fixture only when it
-predates the support and is already the established repository fixture.
+Omni exception: for `any-to-any` models, do not add the local helper or map
+`"<model_type>"` to it unless the maintainer requested that in the task.
+Follow the Hub-fixture default in
+[any-to-any.md](../tasks/any-to-any.md#repository-tests) instead.
+
+Do not upload new tiny models to the Hub; save them locally as described above.
+Outside the omni exception, reuse a
+Hub fixture only when it predates the support and is already the established
+repository fixture.
+Diffusers pipelines are another exception: their fixtures are Hub repositories
+under `optimum-intel-internal-testing` mapped in `utils_tests.py`, with
+reference IRs on an `ov` revision. Follow the task-specific instructions for
+them.
 
 Follow the task-specific repository-test requirements supplied for `<task>`.
 
@@ -401,3 +418,11 @@ never add a broad `except Exception` fallback merely to make this model's
 environment importable. Then remove scratch files, debug prints, absolute local
 paths, and unrelated edits. Do not commit, push, or open a pull request unless
 explicitly requested.
+
+## Omni and speech-output models
+
+Apply this section when the model takes text plus image, audio, or video and
+returns speech beside text (Hugging Face Hub `pipeline_tag: any-to-any`).
+Classify the speech path during Step 2, then follow
+[omni-speech-output.md](omni-speech-output.md), the single source of the omni
+rules, and the task guide [any-to-any.md](../tasks/any-to-any.md).

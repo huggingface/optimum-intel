@@ -27,7 +27,7 @@ except Exception as error:
     assert False, "Error: Could not open '%s' due %s\n" % (filepath, error)
 
 INSTALL_REQUIRE = [
-    "torch>=2.1",
+    "torch>=2.1,<2.16",
     "optimum~=2.3.0",
     "transformers>=4.51,<5.16",
     "setuptools",

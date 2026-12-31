@@ -141,17 +141,29 @@ def _discover_locators_for_scope(
     lm_head_module: str,
     hidden_size: int,
     scope_prefix: str,
+    hyper_connections: bool = False,
 ):
     """Resolve one unambiguous producer/output locator for every decoder hidden state."""
     locators = {}
     for layer_id in range(len(decoder_modules) - 1):
-        # Each non-final hidden state crosses from this block into the following block.
-        output = _boundary_output(
-            ops,
-            scope_prefix + decoder_modules[layer_id],
-            scope_prefix + decoder_modules[layer_id + 1],
-            hidden_size,
-        )
+        if hyper_connections:
+            # The hc_count residual streams cross the block boundary; drafts read the hidden-width mix of them
+            # that the following block passes from its attn_hyper_connection into its attention.
+            next_layer = scope_prefix + decoder_modules[layer_id + 1]
+            outputs = [
+                _boundary_output(ops, next_layer + ".attn_hyper_connection", next_layer + attention, hidden_size)
+                for attention in (".self_attn", ".linear_attn")
+            ]
+            outputs = [output for output in outputs if output is not None]
+            output = outputs[0] if len(outputs) == 1 else None
+        else:
+            # Each non-final hidden state crosses from this block into the following block.
+            output = _boundary_output(
+                ops,
+                scope_prefix + decoder_modules[layer_id],
+                scope_prefix + decoder_modules[layer_id + 1],
+                hidden_size,
+            )
         # Friendly names are the persistent locator; duplicate producers are unsafe.
         if output is None or producer_counts[output.get_node().get_friendly_name()] != 1:
             return None
@@ -201,6 +213,7 @@ def discover_hidden_state_rt_info(source_model, ov_model, decoder_config) -> Dic
         lm_heads[0],
         hidden_size,
         scope_prefix,
+        hyper_connections=getattr(decoder_config, "hc_count", 1) > 1,
     )
     if locators is None:
         raise ValueError("Could not resolve unambiguous hidden-state boundaries.")
