@@ -379,6 +379,7 @@ class OVModelForFeatureExtraction(OVModel):
         input_ids: Union[torch.Tensor, np.ndarray],
         attention_mask: Union[torch.Tensor, np.ndarray],
         token_type_ids: Optional[Union[torch.Tensor, np.ndarray]] = None,
+        position_ids: Optional[Union[torch.Tensor, np.ndarray]] = None,
         **kwargs,
     ):
         self.compile()
@@ -388,6 +389,7 @@ class OVModelForFeatureExtraction(OVModel):
         input_ids = ensure_numpy(input_ids)
         attention_mask = ensure_numpy(attention_mask)
         token_type_ids = ensure_numpy(token_type_ids)
+        position_ids = ensure_numpy(position_ids)
 
         inputs = {
             "input_ids": input_ids,
@@ -397,6 +399,15 @@ class OVModelForFeatureExtraction(OVModel):
         # Add the token_type_ids when needed
         if "token_type_ids" in self.input_names:
             inputs["token_type_ids"] = token_type_ids if token_type_ids is not None else np.zeros_like(input_ids)
+
+        # Add position_ids when needed, matching transformers' default arange for decoders
+        if "position_ids" in self.input_names:
+            if position_ids is not None:
+                inputs["position_ids"] = position_ids
+            else:
+                inputs["position_ids"] = np.broadcast_to(
+                    np.arange(input_ids.shape[1], dtype=np.int64), input_ids.shape
+                ).copy()
 
         if "decoder_input_ids" in self.input_names:
             inputs["decoder_input_ids"] = input_ids

@@ -1193,6 +1193,48 @@ class OVModelForFeatureExtractionIntegrationTest(unittest.TestCase):
                 OVModelForFeatureExtraction.from_pretrained(save_dir, device=OPENVINO_DEVICE)
             self.assertIn("Please use `OVSentenceTransformer`", str(context.exception))
 
+    @parameterized.expand(("llama", "qwen2"))
+    def test_decoder_position_ids(self, model_arch):
+        model_id = MODEL_NAMES[model_arch]
+        set_seed(SEED)
+        ov_model = OVModelForFeatureExtraction.from_pretrained(
+            model_id, export=True, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
+        )
+        self.assertIn("position_ids", ov_model.input_names)
+        transformers_model = AutoModel.from_pretrained(model_id, dtype=torch.float32)
+
+        input_ids = torch.tensor([[1, 2, 3, 0, 0], [1, 2, 3, 4, 5]], dtype=torch.long)
+        attention_mask = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]], dtype=torch.long)
+        explicit_position_ids = (
+            torch.arange(input_ids.shape[1], dtype=torch.long).unsqueeze(0).expand_as(input_ids) + 3
+        )
+
+        with torch.no_grad():
+            expected = transformers_model(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+            expected_explicit = transformers_model(
+                input_ids=input_ids, attention_mask=attention_mask, position_ids=explicit_position_ids
+            ).last_hidden_state
+
+        for input_type in ["pt", "np"]:
+            ids = input_ids if input_type == "pt" else input_ids.numpy()
+            mask = attention_mask if input_type == "pt" else attention_mask.numpy()
+            pos = explicit_position_ids if input_type == "pt" else explicit_position_ids.numpy()
+
+            ov_outputs = ov_model(input_ids=ids, attention_mask=mask)
+            actual = torch.as_tensor(ov_outputs.last_hidden_state)
+            self.assertIsInstance(ov_outputs.last_hidden_state, TENSOR_ALIAS_TO_TYPE[input_type])
+            self.assertFalse(torch.isnan(actual).any())
+            self.assertTrue(torch.allclose(actual, expected, atol=1e-4))
+
+            ov_outputs_explicit = ov_model(input_ids=ids, attention_mask=mask, position_ids=pos)
+            actual_explicit = torch.as_tensor(ov_outputs_explicit.last_hidden_state)
+            self.assertFalse(torch.isnan(actual_explicit).any())
+            self.assertTrue(torch.allclose(actual_explicit, expected_explicit, atol=1e-4))
+
+        del transformers_model
+        del ov_model
+        gc.collect()
+
 
 class OVModelForMaskedLMIntegrationTest(unittest.TestCase):
     SUPPORTED_ARCHITECTURES = (
