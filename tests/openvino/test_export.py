@@ -768,3 +768,89 @@ class CustomExportModelTest(unittest.TestCase):
         ov_outputs = ov_model(**tokens)
         self.assertTrue(torch.allclose(ov_outputs.token_embeddings, model_outputs.token_embeddings, atol=1e-4))
         self.assertTrue(torch.allclose(ov_outputs.sentence_embedding, model_outputs.sentence_embedding, atol=1e-4))
+
+    @parameterized.expand(("phi3", "phimoe", "codegen", "falcon", "gptj", "gpt_neo"))
+    def test_export_bare_decoder_feature_extraction(self, model_arch):
+        from transformers import (
+            CodeGenConfig,
+            CodeGenModel,
+            FalconConfig,
+            FalconModel,
+            GPTJConfig,
+            GPTJModel,
+            GPTNeoConfig,
+            GPTNeoModel,
+            Phi3Config,
+            Phi3Model,
+            PhimoeConfig,
+            PhimoeModel,
+        )
+
+        builders = {
+            "phi3": lambda: Phi3Model(
+                Phi3Config(
+                    vocab_size=64,
+                    hidden_size=16,
+                    intermediate_size=32,
+                    num_hidden_layers=1,
+                    num_attention_heads=2,
+                    num_key_value_heads=2,
+                    pad_token_id=0,
+                    eos_token_id=1,
+                )
+            ),
+            "phimoe": lambda: PhimoeModel(
+                PhimoeConfig(
+                    vocab_size=64,
+                    hidden_size=16,
+                    intermediate_size=32,
+                    num_hidden_layers=1,
+                    num_attention_heads=2,
+                    num_key_value_heads=2,
+                    num_local_experts=2,
+                    num_experts_per_tok=1,
+                    pad_token_id=0,
+                    eos_token_id=1,
+                )
+            ),
+            "codegen": lambda: CodeGenModel(
+                CodeGenConfig(vocab_size=64, n_embd=32, n_layer=1, n_head=4, rotary_dim=4)
+            ),
+            "falcon": lambda: FalconModel(
+                FalconConfig(vocab_size=64, hidden_size=16, num_hidden_layers=1, num_attention_heads=2)
+            ),
+            "gptj": lambda: GPTJModel(GPTJConfig(vocab_size=64, n_embd=16, n_layer=1, n_head=2, rotary_dim=4)),
+            "gpt_neo": lambda: GPTNeoModel(
+                GPTNeoConfig(
+                    vocab_size=64,
+                    hidden_size=16,
+                    num_layers=1,
+                    num_heads=2,
+                    attention_types=[[["global"], 1]],
+                )
+            ),
+        }
+
+        model = builders[model_arch]().eval()
+        input_ids = torch.tensor([[1, 5, 7, 9, 11], [2, 6, 8, 0, 0]], dtype=torch.long)
+        attention_mask = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 0, 0]], dtype=torch.long)
+        position_ids = torch.arange(input_ids.shape[1], dtype=torch.long).unsqueeze(0).expand_as(input_ids)
+
+        with torch.no_grad():
+            expected = model(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+
+        with TemporaryDirectory() as tmpdirname:
+            export_from_model(model, output=tmpdirname, task="feature-extraction")
+            ov_model = OVModelForFeatureExtraction.from_pretrained(
+                tmpdirname, device=OPENVINO_DEVICE, ov_config=F32_CONFIG
+            )
+            ov_inputs = {
+                "input_ids": input_ids.numpy(),
+                "attention_mask": attention_mask.numpy(),
+            }
+            if "position_ids" in ov_model.input_names:
+                ov_inputs["position_ids"] = position_ids.numpy()
+            outputs = ov_model.request(ov_inputs)
+            actual = torch.from_numpy(outputs["last_hidden_state"])
+
+        self.assertTrue(torch.allclose(actual, expected, atol=1e-4))

@@ -1706,7 +1706,7 @@ class Phi3ModelPatcher(OVDecoderModelPatcher):
         # https://github.com/huggingface/transformers/blob/30ee508c6c92a1c0aa0281d193c7c0fb815b8d2f/src/transformers/models/phi3/modeling_phi3.py#L113
         # init inv_freq for torchscript tracing
         # 4.48 transformers version phi3 fixed, but issue still visible with trust_remote_true=True (trust_remote_code has _support_sdpa = False)
-        for layer in self._model.model.layers:
+        for layer in self._model.base_model.layers:
             if not getattr(self._model, "_supports_sdpa", False):
                 orig_self_attn_fwd = layer.self_attn.forward
                 layer.self_attn.forward = types.MethodType(_phi3_self_attn_sdpa_forward, layer.self_attn)
@@ -1723,11 +1723,12 @@ class Phi3ModelPatcher(OVDecoderModelPatcher):
 
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
-        if hasattr(self._model.model, "_orig_forward"):
-            self._model.model.forward = self._model.model._orig_forward
-        if hasattr(self._model.model, "_orig_update_causal_mask"):
-            self._model.model._update_causal_mask = self._model.model._orig_update_causal_mask
-        for layer in self._model.model.layers:
+        base_model = self._model.base_model
+        if hasattr(base_model, "_orig_forward"):
+            base_model.forward = base_model._orig_forward
+        if hasattr(base_model, "_orig_update_causal_mask"):
+            base_model._update_causal_mask = base_model._orig_update_causal_mask
+        for layer in base_model.layers:
             if hasattr(layer.self_attn, "_orig_forward"):
                 layer.self_attn.forward = layer.self_attn._orig_forward
 
@@ -1785,7 +1786,7 @@ class PhiMoEModelPatcher(Phi3ModelPatcher):
         super().__enter__()
 
         if is_transformers_version("<", "5"):
-            for layer in self._model.model.layers:
+            for layer in self._model.base_model.layers:
                 layer.block_sparse_moe._orig_forward = layer.block_sparse_moe.forward
                 layer.block_sparse_moe.forward = types.MethodType(
                     _phi_moe_sparse_moe_block_forward, layer.block_sparse_moe
@@ -1798,18 +1799,15 @@ class PhiMoEModelPatcher(Phi3ModelPatcher):
 
         # fixed in https://github.com/huggingface/transformers/pull/43445, still needed for v5.0
         if is_transformers_version("==", "5.0"):
-            self._model.model.rotary_emb.short_mscale = self._model.model.rotary_emb.config.rope_parameters.get(
-                "short_mscale", None
-            )
-            self._model.model.rotary_emb.long_mscale = self._model.model.rotary_emb.config.rope_parameters.get(
-                "long_mscale", None
-            )
+            rotary_emb = self._model.base_model.rotary_emb
+            rotary_emb.short_mscale = rotary_emb.config.rope_parameters.get("short_mscale", None)
+            rotary_emb.long_mscale = rotary_emb.config.rope_parameters.get("long_mscale", None)
 
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
 
         if is_transformers_version("<", "5"):
-            for layer in self._model.model.layers:
+            for layer in self._model.base_model.layers:
                 layer.block_sparse_moe.forward = layer.block_sparse_moe._orig_forward
         else:
             from transformers.models.phimoe.modeling_phimoe import PhimoeExperts
@@ -2201,14 +2199,15 @@ class CodeGenModelPatcher(OVDecoderModelPatcher):
         super().__enter__()
 
         # TODO: why is this needed again ? it's too convoluted
+        base_model = self._model.base_model
         attn_fn = codegen_wrapped_scaled_dot_product
         if is_torch_version(">=", "2.1.0"):
             # in transformers 4.45 causal_mask const buffer was removed from the model
             # if it still exists, it means legacy remote code was loaded
-            if hasattr(self._model.transformer.h[0].attn, "causal_mask"):
+            if hasattr(base_model.h[0].attn, "causal_mask"):
                 attn_fn = _codegen_wrapped_scaled_dot_product_legacy
 
-        for layer in self._model.transformer.h:
+        for layer in base_model.h:
             if is_torch_version(">=", "2.1.0") and not self._model.config.output_attentions:
                 orig_self_attn_fwd = layer.attn._attn
                 layer.attn._attn = types.MethodType(attn_fn, layer.attn)
@@ -2217,7 +2216,7 @@ class CodeGenModelPatcher(OVDecoderModelPatcher):
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
 
-        for layer in self._model.transformer.h:
+        for layer in self._model.base_model.h:
             if hasattr(layer.attn, "_orig_attn"):
                 layer.attn._attn = layer.attn._orig_attn
 
@@ -2525,7 +2524,7 @@ class JaisModelPatcher(OVDecoderModelPatcher):
 class FalconModelPatcher(OVDecoderModelPatcher):
     def __enter__(self):
         super().__enter__()
-        patch_cos_sin_cached_fp32(self._model.transformer)
+        patch_cos_sin_cached_fp32(self._model.base_model)
 
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
@@ -2615,7 +2614,7 @@ class GptJModelPatcher(OVDecoderModelPatcher):
 
         self._model.config._orig_attn_implementation = self._model.config._attn_implementation
         self._model.config._attn_implementation = "sdpa"
-        for block in self._model.transformer.h:
+        for block in self._model.base_model.h:
             block.attn._orig_forward = block.attn.forward
             block.attn.forward = types.MethodType(gptj_attn_forward, block.attn)
             block.attn._orig_attn = block.attn._attn
@@ -2624,7 +2623,7 @@ class GptJModelPatcher(OVDecoderModelPatcher):
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
         self._model.config._attn_implementation = self._model.config._orig_attn_implementation
-        for block in self._model.transformer.h:
+        for block in self._model.base_model.h:
             block.attn.forward = block.attn._orig_forward
             block.attn._attn = block.attn._orig_attn
 
@@ -2793,7 +2792,7 @@ class GptNeoModelPatcher(OVDecoderModelPatcher):
         if is_torch_version(">=", "2.1.0"):
             self._model.config._orig_attn_implementation = self._model.config._attn_implementation
             self._model.config._attn_implementation = "sdpa"
-            for layer in self._model.transformer.h:
+            for layer in self._model.base_model.h:
                 self_attn = layer.attn.attention
                 self_attn._orig_attn = self_attn._attn
                 self_attn._attn = types.MethodType(_gpt_neo_attn_sdpa, self_attn)
@@ -2803,8 +2802,8 @@ class GptNeoModelPatcher(OVDecoderModelPatcher):
         super().__exit__(exc_type, exc_value, traceback)
         if hasattr(self._model.config, "_orig_attn_implementation"):
             self._model.config._attn_implementation = self._model.config._orig_attn_implementation
-            for layer in self._model.transformer.h:
-                for layer in self._model.transformer.h:
+            for layer in self._model.base_model.h:
+                for layer in self._model.base_model.h:
                     layer.attn.attention.forward = layer.attn.attention._orig_forward
                     layer.attn.attention._attn = layer.attn.attention._orig_attn
 
