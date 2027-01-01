@@ -13,6 +13,7 @@
 #  limitations under the License.
 
 import gc
+import glob
 import os
 import tempfile
 import unittest
@@ -94,7 +95,7 @@ from optimum.intel import (
 )
 from optimum.intel.openvino import OV_DECODER_NAME, OV_DECODER_WITH_PAST_NAME, OV_ENCODER_NAME, OV_XML_FILE_NAME
 from optimum.intel.openvino.modeling_base import OVBaseModel
-from optimum.intel.openvino.modeling_timm import TimmImageProcessor
+from optimum.intel.openvino.modeling_timm import TimmConfig, TimmImageProcessor
 from optimum.intel.openvino.modeling_visual_language import MODEL_PARTS_CLS_MAPPING, MODEL_TYPE_TO_CLS_MAPPING
 from optimum.intel.openvino.utils import (
     OV_LANGUAGE_MODEL_NAME,
@@ -1393,6 +1394,29 @@ class OVModelForImageClassificationIntegrationTest(unittest.TestCase):
             self.assertEqual(model.ov_config["INFERENCE_PRECISION_HINT"], F32_CONFIG["INFERENCE_PRECISION_HINT"])
             model(pixel_values=torch.zeros((5, 3, model.config.image_size, model.config.image_size)))
             self.assertEqual(model.request.get_property("INFERENCE_PRECISION_HINT").to_string(), "f32")
+        gc.collect()
+
+    @parameterized.expand(("openvino_config.json", "preprocessor_config.json"))
+    def test_timm_local_load_with_extra_config(self, extra_config_name):
+        # A dummy IR stands in for an exported timm model so that the test doesn't need the hub
+        pixel_values = ov.opset13.parameter([-1, 3, 8, 8], np.float32, name="pixel_values")
+        pixel_values.output(0).set_names({"pixel_values"})
+        logits = ov.opset13.reduce_mean(pixel_values, np.array([2, 3]))
+        logits.output(0).set_names({"logits"})
+        ov_model = OVModelForImageClassification(
+            ov.Model([logits], [pixel_values]), config=TimmConfig(hf_hub_id="timm/dummy"), device=OPENVINO_DEVICE
+        )
+        with TemporaryDirectory() as tmpdirname:
+            ov_model.save_pretrained(tmpdirname)
+            Path(tmpdirname, extra_config_name).write_text("{}")
+            # glob order depends on the file system, sort it so that the extra config always comes after config.json
+            with patch("optimum.intel.openvino.utils.model_info") as mock_model_info, patch(
+                "optimum.intel.openvino.utils.glob", side_effect=lambda pattern: sorted(glob.glob(pattern))
+            ):
+                mock_model_info.return_value.library_name = "timm"
+                model = OVModelForImageClassification.from_pretrained(tmpdirname, device=OPENVINO_DEVICE)
+            self.assertIsInstance(model.config, TimmConfig)
+            self.assertEqual(model(pixel_values=torch.zeros((2, 3, 8, 8))).logits.shape, (2, 3))
         gc.collect()
 
 

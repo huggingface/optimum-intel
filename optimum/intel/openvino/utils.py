@@ -273,7 +273,7 @@ def _is_timm_ov_dir(model_dir):
                 has_xml = True
             if filename.endswith(".bin"):
                 has_bin = True
-            if filename.endswith("config.json"):
+            if os.path.basename(filename) == "config.json":
                 config_file = filename
     if config_file and has_xml and has_bin:
         with open(config_file) as conf:
