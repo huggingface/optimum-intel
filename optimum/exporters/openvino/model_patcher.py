@@ -2708,14 +2708,15 @@ class BloomModelPatcher(OVDecoderModelPatcher):
         super().__enter__()
         self._model.config._orig_attn_implementation = self._model.config._attn_implementation
         self._model.config._attn_implementation = "sdpa"
-        for block in self._model.transformer.h:
+        # `base_model` is the model itself for the bare `BloomModel` used for feature-extraction
+        for block in self._model.base_model.h:
             block.self_attention._orig_forward = block.self_attention.forward
             block.self_attention.forward = types.MethodType(_bloom_attn_forward, block.self_attention)
 
     def __exit__(self, exc_type, exc_value, traceback):
         super().__exit__(exc_type, exc_value, traceback)
         self._model.config._attn_implementation = self._model.config._orig_attn_implementation
-        for block in self._model.transformer.h:
+        for block in self._model.base_model.h:
             block.self_attention.forward = block.self_attention._orig_forward
 
 
@@ -3007,10 +3008,8 @@ class IBertModelPatcher(ModelPatcher):
     ):
         super().__init__(config, model, model_kwargs)
 
-        if getattr(self._model, "ibert"):
-            embeddings = self._model.ibert.embeddings
-        else:
-            embeddings = self._model.embeddings
+        # `base_model` is the model itself for the bare `IBertModel` used for feature-extraction
+        embeddings = self._model.base_model.embeddings
         # model has first inference buffers initialization, it may breaks tracing
         if getattr(embeddings.LayerNorm, "dim_sqrt") is None:
             self._model(torch.ones([1, 1], dtype=torch.long))
