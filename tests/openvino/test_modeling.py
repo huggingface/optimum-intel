@@ -1105,7 +1105,9 @@ class OVModelForTokenClassificationIntegrationTest(unittest.TestCase):
 class OVModelForFeatureExtractionIntegrationTest(unittest.TestCase):
     SUPPORTED_ARCHITECTURES = (
         "bert",
+        "bloom",
         "distilbert",
+        "ibert",
         "roberta",
         "sentence-transformers-bert",
         "qwen3",
