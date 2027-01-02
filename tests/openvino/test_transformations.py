@@ -689,6 +689,23 @@ ARCH_TO_EXPECTED_TRANSFORMATIONS = {
     },
 }
 
+ARCH_TO_EXPECTED_TRANSFORMATIONS["mistral5_nemochonk"] = {
+    # Gated Delta Product + indexed attention without positional encoding, with a MoE of non-gated experts
+    "model_class": "OVModelForVisualCausalLM",
+    "convert": [
+        "MakeStateful",
+    ],
+    "compile": [
+        "GatedDeltaNetFusion",
+        "FuseGDNLoop",
+        "FuseL2NormIntoGDN",
+        "SparseAttentionKVCacheFusion",
+        "RoPEFusion",  # vision model
+        "RMSFusion",
+        "ConvertGroupedMatMulToGatherMatmul",
+        "ConvertMatMulToFC",
+    ],
+}
 ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4_moe"] = ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen4_exp"]
 # dense MLP: without the transformations of MoE
 _QWEN4_MOE_TRANSFORMATIONS = (

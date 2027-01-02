@@ -247,6 +247,7 @@ def _save_model(
             "qwen4_moe",
             "qwen4_text",
             "qwen4_moe_text",
+            "mistral5_nemochonk",
         }
     ):
         add_hidden_states_rt_info(source_model, model, config)
@@ -257,8 +258,9 @@ def _save_model(
         "qwen4_exp_text",
         "qwen4_moe_text",
         "qwen4_text",
+        "mistral5_nemochonk_text",
     }:
-        add_mtp_hidden_states_rt_info(model, config)
+        add_mtp_hidden_states_rt_info(source_model, model, config)
 
     save_model(model, path, compress_to_fp16)
     del model

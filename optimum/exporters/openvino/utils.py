@@ -666,6 +666,7 @@ MULTI_MODAL_TEXT_GENERATION_MODELS = [
     "qwen4",
     "lfm3_vl",
     "lfm3_omni",
+    "mistral5_nemochonk",
 ]
 
 
@@ -685,6 +686,7 @@ SSM_MODELS = [
     "qwen4_moe_text",
     "qwen4_text",
     "qwen4_exp_mtp",
+    "mistral5_nemochonk_text",
 ]
 
 # GraniteMoeHybrid's `config.layer_types` used "mamba"/"attention" for transformers < 5.13 and later
@@ -963,6 +965,17 @@ def load_preprocessors(
             preprocessors.append(AutoTokenizer.from_pretrained(src_name_or_path, trust_remote_code=trust_remote_code))
         except Exception as ex:
             logger.warning(f"Tokenizer could not be loaded from {src_name_or_path}, saving failed with {ex}")
+    if model_type == "mistral5_nemochonk" and not subfolder:
+        # The checkpoints ship only tekken.json, and transformers has no tokenizer class for this model type:
+        # AutoTokenizer returns a tokenizer without BOS token, special tokens and chat template, that pads on the right.
+        # `test_mistral5_nemochonk_tokenizer_mapping` fails once transformers selects the right class.
+        from transformers import MistralCommonBackend
+
+        preprocessors = []
+        try:
+            preprocessors.append(MistralCommonBackend.from_pretrained(src_name_or_path))
+        except Exception as ex:
+            logger.warning(f"The tokenizer of {src_name_or_path} is not saved: {ex}")
     if model_type == "phi4mm":
         # audio feature extractor config overrides image processor config during saving, need to save it explicitly
         try:

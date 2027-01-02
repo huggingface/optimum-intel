@@ -44,6 +44,17 @@ DFLASH_COMMON_CONFIG_FIELDS = (
     "mask_token_id",
     "target_layer_ids",
 )
+# `no_rope_layers` lists the indices of the draft layers whose attention has no position embeddings. `tap_mode`
+# and `feature_tap_mode` name the target states that the draft reads.
+DFLASH_COMMON_OPTIONAL_CONFIG_FIELDS = (
+    "feature_tap_mode",
+    "no_rope_layers",
+    "tap_mode",
+)
+# "block_readout": the normalized attention input of the block after each target layer, or the final normalized state
+# for the last layer, as annotated in `hidden_states_decoder_layers` for Mistral 5 Nano.
+# "attn_mix": the attention input mixed from the hyper-connection streams, as annotated for Qwen4.
+DFLASH_SUPPORTED_TAP_MODES = {"feature_tap_mode": "attn_mix", "tap_mode": "block_readout"}
 DFLASH2_REQUIRED_CONFIG_FIELDS = (
     "conv_group_size",
     "conv_kernel_size",
@@ -99,7 +110,7 @@ def _normalize_dflash_config(config: PretrainedConfig, version: int) -> Dict[str
     else:
         raise ValueError("DFlash dflash_config must be a mapping.")
 
-    config_fields = DFLASH_COMMON_CONFIG_FIELDS
+    config_fields = DFLASH_COMMON_CONFIG_FIELDS + DFLASH_COMMON_OPTIONAL_CONFIG_FIELDS
     if version == 2:
         config_fields += DFLASH2_REQUIRED_CONFIG_FIELDS + DFLASH2_OPTIONAL_CONFIG_FIELDS
     for name in config_fields:
@@ -139,6 +150,27 @@ def _validate_common_dflash_config(config: PretrainedConfig, dflash_config: Dict
             f"DFlash v{version} dflash_config['target_layer_ids'] must be a non-empty sequence "
             "of unique non-negative integers."
         )
+
+    no_rope_layers = dflash_config.get("no_rope_layers") or []
+    num_layers = config.num_hidden_layers
+    if (
+        not isinstance(no_rope_layers, (list, tuple))
+        or any(
+            not isinstance(layer_id, int) or isinstance(layer_id, bool) or not 0 <= layer_id < num_layers
+            for layer_id in no_rope_layers
+        )
+        or len(set(no_rope_layers)) != len(no_rope_layers)
+    ):
+        raise ValueError(
+            f"DFlash v{version} no_rope_layers must be a sequence of unique draft layer indices in [0, {num_layers}), "
+            f"got {no_rope_layers!r}."
+        )
+
+    for name, supported in DFLASH_SUPPORTED_TAP_MODES.items():
+        if dflash_config.get(name) not in (None, supported):
+            raise ValueError(
+                f"DFlash v{version} export does not support {name}={dflash_config[name]!r}, only {supported!r}."
+            )
 
 
 def _validate_dflash2_config(config: PretrainedConfig, dflash_config: Dict[str, Any]) -> None:
