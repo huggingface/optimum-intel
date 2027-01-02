@@ -4893,9 +4893,11 @@ class _OVQwen3OmniMoeForCausalLM(OVModelForVisualCausalLM):
         audio_features=None,
         audio_feature_lens=None,
         cache_position=None,
+        inputs_embeds=None,
         **kwargs,
     ):
-        inputs_embeds = torch.from_numpy(self.get_text_embeddings(input_ids))
+        if inputs_embeds is None:
+            inputs_embeds = torch.from_numpy(self.get_text_embeddings(input_ids))
         thinker_config = getattr(self.config, "thinker_config", self.config)
 
         visual_pos_masks = None
@@ -4958,6 +4960,15 @@ class _OVQwen3OmniMoeForCausalLM(OVModelForVisualCausalLM):
         audio_feature_lens=None,
         **kwargs,
     ):
+        past_length = self.language_model._get_past_length(past_key_values)
+        if cache_position is None or (past_length > 0 and cache_position[0] == 0):
+            # `generate` passes the positions of the whole sequence in transformers 5.3, and none since 5.4
+            new_length = kwargs.get("next_sequence_length")
+            if new_length is None:
+                prompt = inputs_embeds if inputs_embeds is not None and input_ids.shape[1] == 0 else input_ids
+                new_length = prompt.shape[1] - past_length if prompt.shape[1] > past_length else prompt.shape[1]
+            cache_position = torch.arange(past_length, past_length + new_length, device=input_ids.device)
+
         if past_key_values is not None and cache_position is not None:
             if inputs_embeds is not None and input_ids.shape[1] == 0:
                 inputs_embeds = inputs_embeds[:, -cache_position.shape[0] :]
