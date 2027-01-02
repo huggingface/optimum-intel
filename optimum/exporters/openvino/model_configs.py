@@ -2750,6 +2750,8 @@ class MuseGlimmerOpenVINOConfig(BaseVLMOpenVINOConfig):
         if behavior == VLMConfigBehavior.TEXT_EMBEDDINGS:
             export_config._MODEL_PATCHER = MuseGlimmerTextEmbeddingsModelPatcher
             export_config.MIN_TRANSFORMERS_VERSION = self.MIN_TRANSFORMERS_VERSION
+        elif behavior == VLMConfigBehavior.VISION_EMBEDDINGS:
+            export_config.runtime_options = {"ACTIVATIONS_SCALE_FACTOR": "8.0"}
         return export_config
 
     @property

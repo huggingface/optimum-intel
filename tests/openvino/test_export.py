@@ -467,6 +467,40 @@ class ExportModelTest(unittest.TestCase):
                     ov_model.model.get_rt_info()["optimum"]["transformers_version"], _transformers_version
                 )
 
+    @unittest.skipIf("muse_glimmer" not in SUPPORTED_ARCHITECTURES, "MuseGlimmer requires transformers 5.15")
+    def test_export_muse_glimmer_fractional_q4(self):
+        import numpy as np
+        from PIL import Image
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+
+        model_id = MODEL_NAMES["muse_glimmer_fractional_q4"]
+        model = AutoModelForImageTextToText.from_pretrained(model_id)
+        for module in model.modules():
+            if hasattr(module, "q_zero_point"):
+                module.q_scale, module.q_zero_point = module.q_scale.float(), module.q_zero_point.float()
+        processor = AutoProcessor.from_pretrained(model_id)
+        ov_model = OVModelForVisualCausalLM.from_pretrained(
+            model_id,
+            export=True,
+            device=OPENVINO_DEVICE,
+            ov_config={**F32_CONFIG, "DYNAMIC_QUANTIZATION_GROUP_SIZE": "0"},
+        )
+        num_u4 = sum(
+            op.get_type_name() == "Constant" and op.get_element_type() == ov.Type.u4
+            for ov_submodel in ov_model.ov_models.values()
+            for op in ov_submodel.get_ops()
+        )
+        self.assertEqual(num_u4, 34)
+        vision_model = ov_model.vision_embeddings.model
+        self.assertEqual(vision_model.get_rt_info()["runtime_options"]["ACTIVATIONS_SCALE_FACTOR"], "8.0")
+        self.assertNotIn("FloorMod", {op.get_type_name() for op in vision_model.get_ops()})
+
+        image = Image.fromarray(np.random.default_rng(0).integers(0, 256, (64, 64, 3), dtype=np.uint8))
+        inputs = ov_model.preprocess_inputs(text="What is shown in this image?", image=image, processor=processor)
+        with torch.no_grad():
+            expected = model(**inputs).logits
+        torch.testing.assert_close(ov_model(**inputs).logits, expected, rtol=1e-3, atol=1e-3)
+
     @parameterized.expand(["text-to-audio", "automatic-speech-recognition"])
     @unittest.skipUnless(is_transformers_version(">=", "5.0"), "qwen3_omni_moe requires transformers >= 5.0")
     def test_qwen3_omni_moe_export_task(self, task):
