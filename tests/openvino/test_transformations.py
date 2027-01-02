@@ -763,6 +763,8 @@ _DFLASH_DRAFT_TRANSFORMATIONS = {
 }
 ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen3_dflash"] = _DFLASH_DRAFT_TRANSFORMATIONS
 ARCH_TO_EXPECTED_TRANSFORMATIONS["qwen3_dflash2"] = _DFLASH_DRAFT_TRANSFORMATIONS
+# a DSpark draft with a pruned vocabulary, whose backbone emits its own logits
+ARCH_TO_EXPECTED_TRANSFORMATIONS["minicpm_ocr_dspark"] = _DFLASH_DRAFT_TRANSFORMATIONS
 # The Gemma4 MTP assistant is a stateless graph (the key/value states of the target are its inputs), so it has no
 # MakeStateful/StatefulSDPAFusion; its attention is matched as a plain SDPA subgraph. The tiny assistant needs
 # the Gemma4 assistant classes of transformers 5.8.
