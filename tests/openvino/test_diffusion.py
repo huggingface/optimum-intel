@@ -18,8 +18,11 @@ import json
 import logging
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
+import openvino as ov
 import torch
 from diffusers import (
     AutoPipelineForImage2Image,
@@ -118,6 +121,29 @@ def _record_ltx2_timestep_shapes(pipeline):
 
     pipeline.transformer.request = recording_request
     return shapes
+
+
+class OVVAEDecoderReshapeTest(unittest.TestCase):
+    @parameterized.expand([(2, 4, 8), (-1, 4, -1), (2, -1, -1)])
+    def test_decoder_batch(self, batch_size, num_images_per_prompt, expected_batch):
+        latent = ov.opset13.parameter([1, 4, 8, 8], np.float32, name="latent_sample")
+        decoder = ov.Model([ov.opset13.relu(latent)], [latent])
+        pipeline = OVDiffusionPipeline.__new__(OVDiffusionPipeline)
+        pipeline._compile_only = False
+        pipeline.vae_scale_factor = 8
+        pipeline.vae_decoder = SimpleNamespace(model=decoder, config={"latent_channels": 4})
+        pipeline.tokenizer = pipeline.tokenizer_2 = None
+        pipeline.unet = pipeline.transformer = pipeline.vae_encoder = None
+        pipeline.text_encoder = pipeline.text_encoder_2 = pipeline.text_encoder_3 = None
+        pipeline.clear_requests = Mock()
+
+        pipeline.reshape(batch_size, 128, 64, num_images_per_prompt)
+
+        decoder = pipeline.vae_decoder.model
+        self.assertEqual(decoder.input().partial_shape, ov.PartialShape([expected_batch, 4, 16, 8]))
+        latents = np.ones((8, 4, 16, 8), dtype=np.float32)
+        output = ov.Core().compile_model(decoder, "CPU")([latents])[0]
+        self.assertEqual(output.shape, latents.shape)
 
 
 class OVPipelineForText2ImageTest(unittest.TestCase):
