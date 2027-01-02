@@ -473,10 +473,11 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
             max_new_tokens=30,
             min_new_tokens=30,
             # LFM2 fails with beam search, issue link: https://github.com/huggingface/transformers/issues/42257
-            # CVS-177964 GraniteMoeHybrid, Qwen3-Next fail due to lack of support for beam search for hybrid models in OpenVINO
-            # For this support, we expect changes in IRs to have connected beam_idx with Mamba/Linear attention states
+            # CVS-177964 Qwen3-Next: beam search of transformers < 5.13 only reorders the cache named `past_key_values`,
+            # the hybrid models use `cache_params`
             num_beams=1
-            if model_arch in ["chatglm4", "lfm2", "lfm3", "granitemoehybrid", "qwen3_next", "nemotron_h"]
+            if model_arch in ["chatglm4", "lfm2", "lfm3", "qwen3_next"]
+            or (model_arch in self.MAMBA2_HYBRID_ARCHITECTURES and is_transformers_version("<", "5.13"))
             else 2,
             do_sample=False,
         )
@@ -724,9 +725,9 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
         if model_arch in ["qwen", "chatglm", "chatglm4"]:
             return
 
-        # LFM2, LFM2-MoE and GraniteMoeHybrid generate wrong output with beam search, ticket: CVS-185664
-        # Hybrid recurrent/attention models lack beam search support in OpenVINO (beam_idx not connected
-        # to the Mamba/recurrent states), see CVS-177964.
+        # LFM2 and LFM2-MoE generate wrong output with beam search, ticket: CVS-185664
+        # GraniteMoeHybrid, Qwen3-Next and Nemotron-H: the stateless models do not support beam search, see CVS-177964.
+        # `test_mamba2_hybrid_beam_search` covers the stateful GraniteMoeHybrid and Nemotron-H.
         if model_arch in ["lfm2", "lfm2_moe", "lfm3", "granitemoehybrid", "qwen3_next", "nemotron_h"]:
             return
 
@@ -1063,6 +1064,42 @@ class OVModelForCausalLMIntegrationTest(unittest.TestCase):
     MAMBA2_HYBRID_ARCHITECTURES = [
         arch for arch in ["granitemoehybrid", "nemotron_h"] if arch in get_supported_model_for_library("transformers")
     ]
+
+    @parameterized.expand(MAMBA2_HYBRID_ARCHITECTURES, skip_on_empty=True)
+    def test_mamba2_hybrid_beam_search(self, model_arch):
+        """The attention and Mamba states follow the beams."""
+        if is_transformers_version("<", "5.13"):
+            self.skipTest("Beam search of transformers < 5.13 only reorders the cache named `past_key_values`")
+        model_id = MODEL_NAMES[model_arch]
+        tokens = self.get_tokenizer(model_arch)("Today is a nice day and I am longer", return_tensors="pt")
+        tokens.pop("token_type_ids", None)
+        ov_model = OVModelForCausalLM.from_pretrained(
+            model_id, export=True, ov_config=F32_CONFIG, device=OPENVINO_DEVICE
+        )
+        transformers_model = AutoModelForCausalLM.from_pretrained(model_id)
+        for model in (ov_model, transformers_model):
+            model.generation_config.eos_token_id = None
+            model.config.eos_token_id = None
+        for num_beams in (2, 3):
+            gen_config = GenerationConfig(
+                max_new_tokens=8,
+                min_new_tokens=8,
+                num_beams=num_beams,
+                do_sample=False,
+                eos_token_id=None,
+                pad_token_id=0,
+                output_scores=True,
+                return_dict_in_generate=True,
+            )
+            with torch.no_grad():
+                expected = transformers_model.generate(**tokens, generation_config=gen_config)
+            outputs = ov_model.generate(**tokens, generation_config=gen_config)
+            self.assertTrue(torch.equal(outputs.sequences, expected.sequences))
+            torch.testing.assert_close(outputs.sequences_scores, expected.sequences_scores, atol=1e-4, rtol=0)
+
+        del transformers_model
+        del ov_model
+        gc.collect()
 
     @parameterized.expand(MAMBA2_HYBRID_ARCHITECTURES, skip_on_empty=True)
     def test_mamba2_hybrid_padded_batch_without_cache(self, model_arch):
