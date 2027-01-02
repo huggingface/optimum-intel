@@ -2792,6 +2792,7 @@ class OVQuantizationConfigTest(unittest.TestCase):
 
         with unittest.mock.patch(mock_method_name) as mock_method:
             mock_model = unittest.mock.Mock([])
+            mock_model.get_ops = unittest.mock.Mock(return_value=[])
             mock_model.get_rt_info = unittest.mock.Mock(return_value={})
             mock_model.set_rt_info = unittest.mock.Mock(return_value={})
 
