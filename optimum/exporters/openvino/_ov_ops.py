@@ -25,6 +25,7 @@ import torch
 
 import openvino as ov
 import openvino.opset14 as ops
+from optimum.intel.utils.import_utils import is_openvino_version
 
 
 def convert_recurrent_attention_cell(context):
@@ -109,12 +110,13 @@ def convert_recurrent_attention_cell(context):
     core_attn_out_new = loop.get_iter_value(core_attn_out_res.output(0), -1)
     last_recurrent_state_new = loop.get_iter_value(last_recurrent_state_res.output(0), -1)
 
+    if is_openvino_version(">=", "2027.0.0"):
+        return [core_attn_out_new, last_recurrent_state_new]
+
     flatten_shape = ops.constant([-1], dtype=np.int32)
     core_attn_out_new = ops.reshape(core_attn_out_new, flatten_shape, False)
     last_recurrent_state_new = ops.reshape(last_recurrent_state_new, flatten_shape, False)
-
     final_output = ops.concat([core_attn_out_new, last_recurrent_state_new], 0)
-
     return [final_output.output(0)]
 
 
@@ -264,12 +266,13 @@ def convert_recurrent_selective_ssm_cell(context):
     output_new = loop.get_iter_value(output_res.output(0), -1)
     output_recurrent_state_new = loop.get_iter_value(recurrent_state_res.output(0), -1)
 
+    if is_openvino_version(">=", "2027.0.0"):
+        return [output_new, output_recurrent_state_new]
+
     flatten_shape = ops.constant([-1], dtype=np.int32)
     output_new = ops.reshape(output_new, flatten_shape, False)
     output_recurrent_state_new = ops.reshape(output_recurrent_state_new, flatten_shape, False)
-
     final_output = ops.concat([output_new, output_recurrent_state_new], 0)
-
     return [final_output.output(0)]
 
 
